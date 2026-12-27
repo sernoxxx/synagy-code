@@ -9,6 +9,7 @@ Your agents keep running in real terminals inside [herdr](https://herdr.dev). Sy
 - **The stage.** Click a small session and it swaps places with the large one. Drag it onto the stage to see both, beside or below each other.
 - **You see who needs you.** A spinning ring works, a blue **?** asks, a white **1** is finished. Questions come with buttons, so you can answer without switching.
 - **You see what still runs.** Every command an agent has running stands there with its time, also those in the background. Click it for the whole command.
+- **Model and effort** stand in the text field. Click them to pick another, always from what this agent offers: Claude Code, Codex, Antigravity, OpenCode and Hermes.
 - **One text field** for every agent. It writes into the real agent, `/` opens the agent's own commands.
 - **Pictures** show up beside the line that mentions them. Click for large, drag into the text field, or make new ones with your ChatGPT or Gemini plan or OpenRouter.
 - **Speak** instead of typing, with a free model on your own computer or with your API key.
@@ -150,6 +151,7 @@ Finished pictures are saved in `Synagy Code` inside your pictures folder.
 
 - A large session gets the size of the stage. If the same session is open in the herdr terminal interface at the same time, the window that connected last decides its size.
 - The text field replaces the agent's own input box while that is empty. This is tested with Claude Code and Codex. Other agents may keep showing theirs, OpenCode does on its start screen. For everything the field cannot do there is `Alt` `T`.
+- The model is changed with the agent's own command. Claude Code and Antigravity also keep it for new sessions, Codex and Hermes only change the running one. In OpenCode its own list is opened for a moment. Claude Code may ask first, because a switch reads the whole conversation again.
 - Running commands are read from the list of processes. One appears after two to four seconds, and one that an agent cuts loose completely (`nohup … &`) is not found.
 - Dropping files from a file manager does not work on Wayland yet. Paste them or use the plus button.
 
@@ -161,6 +163,7 @@ Finished pictures are saved in `Synagy Code` inside your pictures folder.
 | `src/term.rs` | reads the frames, finds new words, questions and input boxes |
 | `src/app.rs` | sessions, places, mouse and keys |
 | `src/view.rs`, `src/light.rs` | drawing and light |
+| `src/models.rs` | what models and efforts an agent has, which one it uses, and how to change it |
 | `src/runs.rs` | finds the commands that agents have running |
 | `src/settings.rs`, `src/theme.rs` | the settings window, colours |
 | `src/limits.rs` | asks for the limits and reads the answers |

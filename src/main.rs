@@ -11,6 +11,7 @@ mod lang;
 mod light;
 mod limits;
 mod pictures;
+mod models;
 mod runs;
 mod session;
 mod settings;

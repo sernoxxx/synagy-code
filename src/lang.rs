@@ -91,6 +91,12 @@ words! {
     size: "Text size", "Schrift";
     new_in: "New session in", "Neue Session in";
     runs: "Running now", "Läuft gerade";
+    model: "Model", "Modell";
+    effort: "Effort", "Effort";
+    search: "Type to search", "Tippen zum Suchen";
+    no_model: "Not found", "Nicht gefunden";
+    models_loading: "Loading", "Lädt";
+    answer_first: "Answer its question first", "Beantworte zuerst seine Frage";
     other_folder: "Another folder…", "Anderer Ordner …";
     home: "Home", "Persönlicher Ordner";
     beside: "New session beside it", "Neue Session daneben";

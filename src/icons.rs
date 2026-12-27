@@ -26,6 +26,7 @@ pub const GAUGE: &str = "M5.6 18.4 C2.1 14.9 2.1 9.1 5.6 5.6 C9.1 2.1 14.9 2.1 1
 pub const BACK: &str = "M14.5 6 L8.5 12 L14.5 18";
 pub const RESET: &str = "M5 5 L5 10 L10 10 M5.6 10 C7 6.8 9.3 5.5 12.2 5.5 C16.2 5.5 19 8.4 19 12.2 C19 16 16.2 18.8 12.4 18.8 C9.6 18.8 7.3 17.4 6.2 15";
 pub const NEXT: &str = "M9.5 6 L15.5 12 L9.5 18";
+pub const DOWN: &str = "M6 9.5 L12 15.5 L18 9.5";
 pub const TERMINAL: &str = "M5 7 L10 12 L5 17 M12.5 17 L19 17";
 
 /// Logo of an agent by the name herdr gives it.

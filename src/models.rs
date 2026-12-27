@@ -1,0 +1,509 @@
+//! The model and the effort of an agent: what it offers, what a session uses, and how to change it. Every agent has
+//! its own way for each of these, and all of them stand here.
+
+use crate::herdr::{Herdr, Msg, Send};
+use crate::runs::Agents;
+use crate::{config, limits};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    /// Who offers it, for agents with several sources.
+    pub by: String,
+    pub efforts: Vec<String>,
+}
+
+/// What a session uses. An empty effort means that the agent decides, or that the model has none.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Used {
+    pub model: String,
+    pub effort: String,
+}
+
+/// The models of each agent, and when they were asked for.
+pub type Lists = Arc<Mutex<HashMap<String, (Instant, Vec<Model>)>>>;
+
+/// Agents whose model can be changed while they run.
+pub const AGENTS: [&str; 5] = ["claude", "codex", "agy", "opencode", "hermes"];
+const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The name an agent is known by here.
+pub fn known(agent: &str) -> Option<&'static str> {
+    let a = if agent == "antigravity" { "agy" } else { agent };
+    AGENTS.into_iter().find(|k| *k == a)
+}
+
+/// Whether `used`, as an agent shows it, is this model. Claude Code lists "Opus" and shows "Opus 5.6".
+pub fn same(m: &Model, used: &str) -> bool {
+    used.strip_prefix(m.name.as_str()).is_some_and(|r| r.is_empty() || (m.by.is_empty() && r.starts_with(' ')))
+}
+
+pub fn label(effort: &str) -> String {
+    let mut c = effort.chars();
+    match effort {
+        "xhigh" => "XHigh".into(),
+        _ => c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect()),
+    }
+}
+
+// ── What there is ──
+
+/// Asks an agent for its models, unless that was done a short while ago.
+pub fn load(lists: &Lists, agent: &'static str, send: &Send) {
+    {
+        let mut l = lists.lock().unwrap();
+        if l.get(agent).is_some_and(|l| l.0.elapsed() < Duration::from_secs(if l.1.is_empty() { 20 } else { 900 })) {
+            return;
+        }
+        let old = l.remove(agent).map_or(vec![], |l| l.1);
+        l.insert(agent.into(), (Instant::now(), old));
+    }
+    let (lists, send) = (lists.clone(), send.clone());
+    std::thread::spawn(move || {
+        let got = match agent {
+            "claude" => claude(),
+            "codex" => limits::ask_codex("model/list").map(|v| codex(&v)).unwrap_or_default(),
+            "agy" => agy(&output("agy", &["--log-file", "/dev/null", "models"])),
+            "opencode" => opencode(&output("opencode", &["models", "--verbose"])),
+            _ => hermes(),
+        };
+        if !got.is_empty() {
+            lists.lock().unwrap().insert(agent.into(), (Instant::now(), got));
+            send(Msg::Models);
+        }
+    });
+}
+
+fn output(name: &str, args: &[&str]) -> String {
+    let mut c = limits::program(name);
+    c.args(args);
+    limits::run(c, "", 25).unwrap_or_default()
+}
+
+fn model(id: &str, name: &str, by: &str, efforts: &[&str]) -> Model {
+    Model { id: id.into(), name: name.into(), by: by.into(), efforts: efforts.iter().map(|e| e.to_string()).collect() }
+}
+
+/// Claude Code has no list to ask for. These names always mean the newest version of each.
+fn claude() -> Vec<Model> {
+    [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")].map(|(i, n)| model(i, n, "", &LEVELS)).into()
+}
+
+fn codex(v: &Value) -> Vec<Model> {
+    let l = v["data"].as_array().cloned().unwrap_or_default();
+    l.iter()
+        .filter(|m| m["hidden"] != true)
+        .filter_map(|m| {
+            // "persistent" is a way of working with a command of its own, not a level.
+            let e: Vec<&str> = m["supportedReasoningEfforts"].as_array()?.iter().filter_map(|e| e["reasoningEffort"].as_str()).filter(|e| *e != "persistent").collect();
+            Some(model(m["model"].as_str()?, m["displayName"].as_str()?, "", &e))
+        })
+        .collect()
+}
+
+/// One line for each model and level: "gemini-4-neon-high<tab>Gemini Neon (High)".
+fn agy(t: &str) -> Vec<Model> {
+    let mut out: Vec<Model> = vec![];
+    for (id, name) in t.lines().filter_map(|l| l.trim().split_once('\t')) {
+        let cut = name.trim().strip_suffix(')').and_then(|n| n.rsplit_once(" (")).map(|(n, e)| (n, e.to_lowercase()));
+        let Some((name, e)) = cut.filter(|(_, e)| LEVELS.contains(&e.as_str()) && id.ends_with(&format!("-{e}"))) else {
+            out.push(model(id, name.trim(), "", &[]));
+            continue;
+        };
+        let id = &id[..id.len() - e.len() - 1];
+        match out.iter_mut().find(|m| m.id == id) {
+            Some(m) => m.efforts.push(e),
+            None => out.push(model(id, name, "", &[&e])),
+        }
+    }
+    for m in &mut out {
+        m.efforts.sort_by_key(|e| LEVELS.iter().position(|l| l == e));
+    }
+    out
+}
+
+/// A line with the id, then the model as JSON over several lines.
+fn opencode(t: &str) -> Vec<Model> {
+    let mut out = vec![];
+    let mut rest = t;
+    while let Some(i) = rest.find("\n{") {
+        let mut s = serde_json::Deserializer::from_str(&rest[i + 1..]).into_iter::<Value>();
+        let Some(Ok(v)) = s.next() else { break };
+        rest = &rest[i + 1 + s.byte_offset()..];
+        let e: Vec<&str> = v["variants"].as_object().map_or(vec![], |o| o.keys().map(String::as_str).collect());
+        if let (Some(id), Some(name), Some(by)) = (v["id"].as_str(), v["name"].as_str(), v["providerID"].as_str()) {
+            let mut m = model(id, name, by, &e);
+            m.efforts.sort_by_key(|e| LEVELS.iter().position(|l| l == e).map_or(0, |n| n + 1));
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// Hermes keeps a list for each provider, and says in its settings which one it uses.
+fn hermes() -> Vec<Model> {
+    let dir = std::env::var_os("HERMES_HOME").map(PathBuf::from).unwrap_or_else(|| config::home().join(".hermes"));
+    let set = std::fs::read_to_string(dir.join("config.yaml")).unwrap_or_default();
+    let list = std::fs::read_to_string(dir.join("cache/model_catalog.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    hermes_list(&set, &list)
+}
+fn hermes_list(set: &str, list: &Value) -> Vec<Model> {
+    let block = set.lines().skip_while(|l| !l.starts_with("model:")).skip(1).take_while(|l| l.starts_with([' ', '#']));
+    let of = |k: &str| block.clone().find_map(|l| l.trim().strip_prefix(k)?.strip_prefix(':')).map(|v| v.trim().trim_matches(['"', '\'']).to_string()).unwrap_or_default();
+    let (own, by) = (of("default"), of("provider"));
+    let mut ids: Vec<&str> = list["providers"][by.as_str()]["models"].as_array().map_or(vec![], |l| l.iter().filter_map(|m| m["id"].as_str()).collect());
+    if !own.is_empty() && !ids.contains(&own.as_str()) {
+        ids.insert(0, &own);
+    }
+    ids.into_iter().map(|i| model(i, i.rsplit('/').next().unwrap_or(i), "", &LEVELS)).collect()
+}
+
+// ── What a session uses ──
+
+pub fn watch(h: Herdr, agents: Agents, lists: Lists, send: Send) {
+    std::thread::spawn(move || {
+        let mut last: HashMap<String, Used> = HashMap::new();
+        let mut notes: HashMap<String, Notes> = HashMap::new();
+        loop {
+            let list = agents.lock().unwrap().clone();
+            last.retain(|id, _| list.iter().any(|a| a.0 == *id));
+            notes.retain(|id, _| list.iter().any(|a| a.0 == *id));
+            for (id, agent) in list {
+                let Some(agent) = known(&agent) else { continue };
+                load(&lists, agent, &send);
+                let now = if agent == "claude" { notes.entry(id.clone()).or_default().look(&h, &id) } else { seen(&h, &id, &of(&lists, agent)) };
+                if let Some(u) = now.filter(|u| last.get(&id) != Some(u)) {
+                    last.insert(id.clone(), u.clone());
+                    send(Msg::Used(id, u));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    });
+}
+
+pub fn of(lists: &Lists, agent: &str) -> Vec<Model> {
+    lists.lock().unwrap().get(agent).map_or(vec![], |l| l.1.clone())
+}
+
+fn screen(h: &Herdr, id: &str) -> String {
+    h.ask("pane.read", json!({"pane_id": id, "source": "visible"})).ok().and_then(|v| v["read"]["text"].as_str().map(String::from)).unwrap_or_default()
+}
+
+fn seen(h: &Herdr, id: &str, list: &[Model]) -> Option<Used> {
+    if list.is_empty() { None } else { on_screen(&screen(h, id), list) }
+}
+
+/// Most agents show it at the foot of their screen: "Gemini Neon · low", "GPT-6-Luna high fast · ~/app".
+fn on_screen(t: &str, list: &[Model]) -> Option<Used> {
+    let rows: Vec<&str> = t.lines().map(str::trim).filter(|l| l.chars().any(char::is_alphanumeric)).collect();
+    rows.iter().rev().take(5).find_map(|row| {
+        let mut hit: Option<(&Model, usize)> = None;
+        for m in list {
+            let Some(i) = row.find(m.name.as_str()) else { continue };
+            let end = i + m.name.len();
+            let free = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || c == '·');
+            if free(row[..i].chars().next_back()) && free(row[end..].chars().next()) && hit.is_none_or(|h| h.0.name.len() < m.name.len()) {
+                hit = Some((m, end));
+            }
+        }
+        let (m, end) = hit?;
+        let effort = row[end..].split([' ', '·']).map(str::to_lowercase).find(|w| m.efforts.contains(w)).unwrap_or_default();
+        Some(Used { model: m.name.clone(), effort })
+    })
+}
+
+/// Claude Code writes the model and the effort of every answer into the record of a conversation.
+#[derive(Default)]
+struct Notes {
+    pid: Option<(i64, Instant)>,
+    file: PathBuf,
+    read: u64,
+    model: String,
+    effort: String,
+    /// An effort picked in the session stays when the model changes.
+    picked: bool,
+}
+
+fn claude_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| config::home().join(".claude"))
+}
+
+impl Notes {
+    fn look(&mut self, h: &Herdr, id: &str) -> Option<Used> {
+        if self.pid.is_none_or(|p| p.1.elapsed() > Duration::from_secs(15)) {
+            let v = h.ask("pane.process_info", json!({"pane_id": id})).ok()?;
+            self.pid = Some((v["process_info"]["foreground_process_group_id"].as_i64()?, Instant::now()));
+        }
+        let dir = claude_dir();
+        let me: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("sessions/{}.json", self.pid?.0))).ok()?).ok()?;
+        let name = format!("{}.jsonl", me["sessionId"].as_str()?);
+        if !self.file.ends_with(&name) {
+            // A new conversation goes on with what was picked before.
+            match std::fs::read_dir(dir.join("projects")).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.is_file()) {
+                Some(p) => (self.file, self.read) = (p, 0),
+                None if !self.model.is_empty() => {}
+                None => {
+                    let set = settings();
+                    self.model = title(set["model"].as_str().unwrap_or("opus"));
+                    self.effort = saved(&set, &self.model);
+                }
+            }
+        }
+        if let Some(t) = self.more() {
+            self.take(&t, &settings());
+        }
+        (!self.model.is_empty()).then(|| Used { model: self.model.clone(), effort: self.effort.clone() })
+    }
+
+    /// The whole lines that were added since the last look. A long record is only read from near its end.
+    fn more(&mut self) -> Option<String> {
+        let mut f = std::fs::File::open(&self.file).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len < self.read {
+            self.read = 0;
+        }
+        if len == self.read {
+            return None;
+        }
+        let from = self.read.max(len.saturating_sub(6 << 20));
+        f.seek(SeekFrom::Start(from)).ok()?;
+        let mut b = vec![];
+        f.take(len - from).read_to_end(&mut b).ok()?;
+        let end = b.iter().rposition(|c| *c == b'\n')? + 1;
+        self.read = from + end as u64;
+        Some(String::from_utf8_lossy(&b[..end]).into_owned())
+    }
+
+    fn take(&mut self, t: &str, set: &Value) {
+        for l in t.lines().filter(|l| l.contains("\"assistant\"") || l.contains("<local-command-stdout>Set ")) {
+            let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+            if v["isSidechain"] == true {
+                continue;
+            }
+            if v["type"] == "assistant" {
+                let id = v["message"]["model"].as_str().unwrap_or("");
+                if id.starts_with("claude") {
+                    self.model = title(id);
+                    self.effort = v["effort"].as_str().unwrap_or("").into();
+                }
+                continue;
+            }
+            let said = v["message"]["content"].as_str().or(v["content"].as_str()).and_then(|c| c.strip_prefix("<local-command-stdout>Set "));
+            let word = |t: &str| t.trim_start_matches(['`', ' ']).chars().take_while(char::is_ascii_alphanumeric).collect::<String>();
+            if let Some(m) = said.and_then(|s| s.strip_prefix("model to ")) {
+                let name = m.trim_start_matches('`').split(['`', '(']).next().unwrap_or("").split(" and ").next().unwrap_or("").trim();
+                self.model = title(name);
+                let with = m.split(" with ").nth(1).map(word).filter(|w| LEVELS.contains(&w.as_str()));
+                match with {
+                    Some(e) => (self.effort, self.picked) = (e, true),
+                    None if !self.picked => self.effort = saved(set, &self.model),
+                    None => {}
+                }
+            } else if let Some(e) = said.and_then(|s| s.strip_prefix("effort level to ")).map(word) {
+                (self.effort, self.picked) = (e, true);
+            }
+        }
+    }
+}
+
+fn settings() -> Value {
+    std::fs::read_to_string(claude_dir().join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// "claude-opus-5-6" becomes "Opus 5.6", "opus" becomes "Opus".
+fn title(id: &str) -> String {
+    let id = id.split('[').next().unwrap_or(id);
+    let Some(rest) = id.strip_prefix("claude-") else { return label(id) };
+    let mut p = rest.split('-').filter(|w| w.len() < 8);
+    let name = label(p.next().unwrap_or(""));
+    let version = p.collect::<Vec<_>>().join(".");
+    if version.is_empty() { name } else { format!("{name} {version}") }
+}
+
+/// The level that the settings hold for a model, otherwise the one that Claude Code starts with.
+fn saved(set: &Value, name: &str) -> String {
+    let own = set["modelSettings"].as_object().and_then(|o| o.iter().rev().find(|(k, _)| title(k) == name).and_then(|(_, v)| v["effortLevel"].as_str()));
+    own.unwrap_or("medium").into()
+}
+
+// ── Changing it ──
+
+/// One change at a time, so that the keys of two never mix.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// Gives a session another model, another effort or both. `whole` says that the model changes too.
+pub fn change(h: &Herdr, id: &str, agent: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let say = |t: String| h.ask("agent.prompt", json!({"target": id, "text": t})).map(|_| ());
+    match agent {
+        "claude" => {
+            // While it asks whether to switch, Enter would say yes.
+            let asks = |h: &Herdr| ["Switch model?", "Change effort level?"].iter().any(|q| screen(h, id).lines().any(|l| l.trim() == *q));
+            let from = Instant::now();
+            while asks(h) {
+                if from.elapsed() > Duration::from_secs(30) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            say(if whole { format!("/model {}", m.id) } else { format!("/effort {effort}") })?;
+            // The question comes a moment later, and what was picked next has to wait for it.
+            let from = Instant::now();
+            while from.elapsed() < Duration::from_millis(1500) && !asks(h) {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Ok(())
+        }
+        "codex" if effort.is_empty() => say(format!("/model {}", m.id)),
+        "codex" => say(format!("/model {} --reasoning={effort}", m.id)),
+        "agy" if effort.is_empty() => say(format!("/model {}", m.id)),
+        "agy" => say(format!("/model {}-{effort}", m.id)),
+        "hermes" if whole => say(format!("/model {} --session", m.id)),
+        "hermes" => say(format!("/reasoning {effort}")),
+        _ => by_hand(h, id, m, effort, whole),
+    }
+}
+
+/// OpenCode has no command for it. Its own list is opened, and the row picked that really is this model:
+/// the first one it finds may be a newer version.
+fn by_hand(h: &Herdr, id: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
+    let put = |t: &str| h.ask("pane.send_text", json!({"pane_id": id, "text": t}));
+    let press = |k: &[&str]| h.ask("pane.send_keys", json!({"pane_id": id, "keys": k}));
+    let wait = |ok: &dyn Fn(&str) -> bool| {
+        (0..30).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            ok(&screen(h, id))
+        })
+    };
+    let one = std::slice::from_ref(m);
+    let miss = || format!("OpenCode: {}?", m.name);
+    if whole {
+        put("/models")?;
+        std::thread::sleep(Duration::from_millis(500));
+        press(&["enter"])?;
+        if !wait(&|t| t.contains("Select model")) {
+            return Err(miss());
+        }
+        put(&m.name)?;
+        if !wait(&|t| row_of(t, m).is_some()) {
+            press(&["esc"])?;
+            return Err(miss());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let Some(n) = row_of(&screen(h, id), m) else {
+            press(&["esc"])?;
+            return Err(miss());
+        };
+        for _ in 0..n {
+            press(&["down"])?;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        press(&["enter"])?;
+        // It may ask for the effort next.
+        if wait(&|t| t.contains("Select variant") || (!t.contains("Select model") && on_screen(t, one).is_some())) {
+            std::thread::sleep(Duration::from_millis(250));
+            if screen(h, id).contains("Select variant") {
+                press(&["esc"])?;
+            }
+        }
+        if !wait(&|t| on_screen(t, one).is_some()) {
+            return Err(miss());
+        }
+    }
+    if effort.is_empty() || !m.efforts.iter().any(|e| e == effort) {
+        return Ok(());
+    }
+    let there = |t: &str| on_screen(t, one).is_some_and(|u| u.effort == effort);
+    for _ in 0..m.efforts.len() + 2 {
+        if there(&screen(h, id)) {
+            return Ok(());
+        }
+        press(&["ctrl+t"])?;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if there(&screen(h, id)) { Ok(()) } else { Err(miss()) }
+}
+
+/// How many rows below the first result of the open list this model stands.
+fn row_of(t: &str, m: &Model) -> Option<usize> {
+    let mut rows = t.lines().skip_while(|l| !l.contains("Select model")).skip(1).filter(|l| !l.trim_matches([' ', '┃', '│']).is_empty());
+    // The first one holds what was typed.
+    rows.next().filter(|l| l.contains(m.name.as_str()))?;
+    let l: Vec<&str> = rows.take_while(|l| !l.contains("Connect provider")).collect();
+    let is = |l: &str| l.find(m.name.as_str()).is_some_and(|i| (l[..i].ends_with("  ") || l[..i].ends_with("● ")) && (l[i + m.name.len()..].starts_with("  ") || l[i + m.name.len()..].is_empty()));
+    let by = m.by.to_lowercase();
+    l.iter().position(|l| is(l) && l.to_lowercase().split_whitespace().any(|w| w == by)).or_else(|| {
+        let mut all = l.iter().enumerate().filter(|l| is(l.1));
+        let one = all.next();
+        // Two of the same name from sources that cannot be told apart are not guessed at.
+        one.filter(|_| all.next().is_none()).map(|l| l.0)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_lists() {
+        let v = json!({"data": [{"model": "gpt-6-luna", "displayName": "GPT-6-Luna", "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "persistent"}]}, {"model": "x", "displayName": "X", "hidden": true, "supportedReasoningEfforts": []}]});
+        assert_eq!(codex(&v), [model("gpt-6-luna", "GPT-6-Luna", "", &["low"])]);
+        let t = "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-xhigh\tGemini Neon (XHigh)\ngemini-4-neon-low\tGemini Neon (Low)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\n";
+        assert_eq!(agy(t), [model("gemini-4-neon", "Gemini Neon", "", &["low", "high", "xhigh"]), model("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "", &[])]);
+        let t = "opencode/a\n{\n  \"id\": \"a\",\n  \"providerID\": \"opencode\",\n  \"name\": \"A 1\",\n  \"variants\": {\"max\": {}, \"low\": {}}\n}\nopencode/b\n{\n  \"id\": \"b\", \"providerID\": \"opencode\", \"name\": \"B\"\n}\n";
+        assert_eq!(opencode(t), [model("a", "A 1", "opencode", &["low", "max"]), model("b", "B", "opencode", &[])]);
+        let l = json!({"providers": {"openrouter": {"models": [{"id": "openai/gpt-6-luna"}]}}});
+        let h = hermes_list("x: 1\nmodel:\n  default: own/tiny\n  provider: openrouter\nagent:\n  provider: no\n", &l);
+        assert_eq!(h.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["tiny", "gpt-6-luna"]);
+    }
+
+    #[test]
+    fn sees_what_is_used() {
+        let l = [model("a", "GPT-6-Luna", "", &["low", "high"]), model("b", "Gemini Neon", "", &["low"]), model("c", "Claude Sonnet 5", "anthropic", &["low"]), model("d", "Claude Sonnet 5.5", "anthropic", &["low"])];
+        let see = |t: &str| on_screen(t, &l).map(|u| (u.model, u.effort));
+        let is = |m: &str, e: &str| Some((m.to_string(), e.to_string()));
+        assert_eq!(see("text\n› Ask\n────\n  GPT-6-Luna high fast · /tmp/low\n  ← for agents"), is("GPT-6-Luna", "high"));
+        assert_eq!(see("? for shortcuts              Gemini Neon · low\n"), is("Gemini Neon", "low"));
+        assert_eq!(see("┃  Build · Claude Sonnet 5.5 Anthropic · low\n╹▀▀▀\n  tab agents"), is("Claude Sonnet 5.5", "low"));
+        assert_eq!(see("┃  Build · Claude Sonnet 5 Anthropic\n"), is("Claude Sonnet 5", ""));
+        assert_eq!(see("Gemini Neon · low\n1\n2\n3\n4\n5\n6"), None);
+    }
+
+    #[test]
+    fn follows_the_record_of_claude() {
+        let mut n = Notes::default();
+        let set = json!({"modelSettings": {"claude-sonnet-5-6": {"effortLevel": "high"}}});
+        let said = |t: &str| json!({"type": "user", "message": {"content": format!("<local-command-stdout>{t}</local-command-stdout>")}}).to_string();
+        let answer = |m: &str, e: &str| json!({"type": "assistant", "effort": e, "message": {"model": m}}).to_string();
+        let mut after = |l: String| {
+            n.take(&l, &set);
+            (n.model.clone(), n.effort.clone())
+        };
+        let is = |m: &str, e: &str| (m.to_string(), e.to_string());
+        assert_eq!(after(answer("claude-opus-5-6", "xhigh")), is("Opus 5.6", "xhigh"));
+        assert_eq!(after(said("Set model to `Sonnet 5.6` and saved as your default for new sessions")), is("Sonnet 5.6", "high"));
+        assert_eq!(after(said("Set effort level to max (this session only): Maximum")), is("Sonnet 5.6", "max"));
+        assert_eq!(after(said("Set model to `Fable 5.2 (default)` and saved")), is("Fable 5.2", "max"));
+        assert_eq!(after(answer("<synthetic>", "")), is("Fable 5.2", "max"));
+        // The same words in a message or in the output of a command mean nothing.
+        assert_eq!(after(json!({"type": "user", "message": {"content": "say <local-command-stdout>Set model to `Haiku`"}}).to_string()), is("Fable 5.2", "max"));
+        assert_eq!(title("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert!(same(&model("opus", "Opus", "", &[]), "Opus 5.6") && !same(&model("x", "Claude Sonnet 5", "a", &[]), "Claude Sonnet 5 Fast"));
+    }
+
+    #[test]
+    fn finds_the_row_in_opencode() {
+        let t = "   Select model          esc\n\n   Claude Sonnet 5       \n\n   Claude Sonnet 5.5              Anthropic\n ┃ Claude Sonnet 5.6    Other\n   Claude Sonnet 5                Other\n ● Claude Sonnet 5                Anthropic\n\n   Connect provider ctrl+a\n";
+        assert_eq!(row_of(t, &model("x", "Claude Sonnet 5", "anthropic", &[])), Some(3));
+        assert_eq!(row_of(t, &model("x", "Claude Sonnet 5", "nobody", &[])), None);
+        assert_eq!(row_of(t, &model("x", "Claude Sonnet 5.5", "nobody", &[])), None);
+    }
+}

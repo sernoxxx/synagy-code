@@ -206,7 +206,7 @@ fn look(s: &Source, command: &str) -> Result<Vec<Limit>, Problem> {
             }
             let mut l = match s.id {
                 "claude" => claude(&run(ask_claude(), "", 60)?),
-                "codex" => codex(&ask_codex()?),
+                "codex" => codex(&ask_codex("account/rateLimits/read")?),
                 "gemini" => gemini(&read(&run(ask_agy(), "", 40)?)?),
                 "openrouter" => openrouter(&get(s, "https://openrouter.ai/api/v1/credits", "Bearer ")?),
                 // Its documentation does not mention this address, and tools disagree about the header.
@@ -224,7 +224,7 @@ fn look(s: &Source, command: &str) -> Result<Vec<Limit>, Problem> {
 
 // ── Asking ──
 
-fn program(name: &str) -> Command {
+pub fn program(name: &str) -> Command {
     let mut c = Command::new(config::find(name).unwrap_or_else(|| name.into()));
     // Not in the folder of a project: agents look around where they are started.
     c.current_dir(std::env::temp_dir());
@@ -263,7 +263,7 @@ fn wait(mut c: Child, secs: u64) -> bool {
     }
 }
 
-fn run(mut c: Command, input: &str, secs: u64) -> Result<String, Problem> {
+pub fn run(mut c: Command, input: &str, secs: u64) -> Result<String, Problem> {
     let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Problem::Missing)?;
     if let Some(mut i) = c.stdin.take() {
         let _ = i.write_all(input.as_bytes());
@@ -308,7 +308,7 @@ fn get(s: &Service, url: &str, word: &str) -> Result<Value, Problem> {
 }
 
 /// Codex answers over its app server: one request per line.
-fn ask_codex() -> Result<Value, Problem> {
+pub fn ask_codex(what: &str) -> Result<Value, Problem> {
     let mut c = program("codex").arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Problem::Missing)?;
     let (Some(mut i), Some(o)) = (c.stdin.take(), c.stdout.take()) else { return Err(Problem::Missing) };
     let (tx, rx) = channel();
@@ -326,7 +326,7 @@ fn ask_codex() -> Result<Value, Problem> {
     while let Ok(l) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
         let v: Value = serde_json::from_str(&l).unwrap_or_default();
         if v["id"] == 1 {
-            let _ = writeln!(i, "{}\n{}", json!({"method": "initialized"}), json!({"id": 2, "method": "account/rateLimits/read"}));
+            let _ = writeln!(i, "{}\n{}", json!({"method": "initialized"}), json!({"id": 2, "method": what, "params": {}}));
         } else if v["id"] == 2 {
             r = if v["error"].is_null() { Ok(v["result"].clone()) } else { Err(Problem::Refused) };
             break;

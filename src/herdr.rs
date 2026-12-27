@@ -86,6 +86,12 @@ pub enum Msg {
     Ended(String, u64),
     /// Everything that agents have running, by session.
     Runs(Vec<(String, Vec<crate::runs::Run>)>),
+    /// The model and effort of a session.
+    Used(String, crate::models::Used),
+    /// A change of the model is over, whether it worked or not.
+    Settled(String),
+    /// An agent said which models it has.
+    Models,
     Limits(crate::limits::Source, Result<Vec<crate::limits::Limit>, crate::limits::Problem>),
     Picture(PathBuf, u32, u32, Vec<u8>),
     NoPicture(PathBuf),

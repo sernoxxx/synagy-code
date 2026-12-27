@@ -8,6 +8,7 @@ use crate::keys;
 use crate::lang::{self, Lang, T};
 use crate::light::Light;
 use crate::limits::{self, Limit, Order, Plan, Problem, Source};
+use crate::models::{self, Model, Used};
 use crate::pictures;
 use crate::runs;
 use crate::session::{Role, Session, Shot};
@@ -70,6 +71,11 @@ pub enum Act {
     AskClose(String),
     /// Shows what runs in this session.
     Runs(String),
+    /// Shows the models of the agent.
+    Models(String),
+    /// Gives a session this model, by its id and source.
+    Model(String, String, String),
+    Effort(String, String),
     Close(String),
     Answer(String, u8),
     Field,
@@ -135,6 +141,7 @@ pub enum Card {
     Menu { id: String, x: f32, y: f32 },
     Sure { id: String, x: f32, y: f32 },
     Runs { id: String, x: f32, y: f32 },
+    Models(String),
 }
 
 pub enum Drag {
@@ -255,6 +262,11 @@ pub struct App {
     pub limits_to: Sender<Order>,
     owned: Owned,
     running: runs::Agents,
+    pub models: models::Lists,
+    /// What was typed to find a model, and the room that its button takes in the text field.
+    pub find: String,
+    pub pill: f32,
+    pub pill_text: Option<(String, String, String)>,
     pub note: Option<(String, f64)>,
     pub select: Option<Select>,
     pub agents: Vec<usize>,
@@ -296,6 +308,8 @@ impl App {
         herdr.tend(owned.clone());
         let running = runs::Agents::default();
         runs::watch(herdr.clone(), running.clone(), send.clone());
+        let models = models::Lists::default();
+        models::watch(herdr.clone(), running.clone(), models.clone(), send.clone());
         let limits_to = limits::watch(send.clone());
         let _ = limits_to.send(Order::Plan(Plan::of(&cfg)));
         let agents = (0..AGENTS.len()).filter(|&i| config::find(AGENTS[i].1).is_some()).collect();
@@ -359,6 +373,10 @@ impl App {
             limits_to,
             owned,
             running,
+            models,
+            find: String::new(),
+            pill: 0.0,
+            pill_text: None,
             note: None,
             select: None,
             agents,
@@ -451,6 +469,10 @@ impl App {
             s.role = Role::Hidden;
             self.sessions.push(s);
         }
+        // An agent that asks something wants an answer first.
+        if matches!(&self.card, Some(Card::Models(id)) if self.session(id).is_none_or(Session::asks)) {
+            self.card = None;
+        }
         *self.running.lock().unwrap() = self.sessions.iter().filter(|s| !s.gone).filter_map(|s| Some((s.id().to_string(), s.pane.agent.clone()?))).collect();
         *self.owned.lock().unwrap() = self.sessions.iter().filter(|s| !s.gone).filter_map(|s| s.pane.tokens.get(herdr::OWN).map(|n| (s.id().to_string(), n.clone(), s.pane.agent.as_ref().is_some_and(|a| a != n)))).collect();
         self.order.retain(|o| ids.contains(o));
@@ -499,6 +521,8 @@ impl App {
             }
         }
         if changed {
+            // A question may have come or gone, and its answers need room in the text field.
+            self.fold();
             self.arrange(false);
         }
         self.look();
@@ -613,8 +637,55 @@ impl App {
         self.save();
     }
 
+    /// The models that the agent of a session has.
+    pub fn models_of(&self, id: &str) -> Vec<Model> {
+        self.session(id).and_then(|s| models::known(s.pane.agent.as_deref()?)).map_or(vec![], |a| models::of(&self.models, a))
+    }
+
+    /// Changes the model or the effort of a session.
+    fn use_model(&mut self, id: &str, to: Option<(String, String)>, effort: Option<String>) {
+        let Some(i) = self.at(id) else { return };
+        let s = &self.sessions[i];
+        let Some(agent) = s.pane.agent.as_deref().and_then(models::known) else { return };
+        if s.asks() {
+            self.card = None;
+            self.note = Some((self.lang.t(T::answer_first).into(), self.now + 5.0));
+            return;
+        }
+        let used = s.uses();
+        let list = models::of(&self.models, agent);
+        let whole = to.is_some();
+        let m = list.into_iter().find(|m| to.as_ref().map_or_else(|| models::same(m, &used.model), |t| m.id == t.0 && m.by == t.1));
+        let Some(m) = m.filter(|m| !whole || !models::same(m, &used.model)) else { return };
+        // The effort stays, if the new model has it. Otherwise the agent takes the one it finds right.
+        let e = effort.unwrap_or(used.effort.clone());
+        let e = if m.efforts.contains(&e) { e } else { String::new() };
+        let s = &mut self.sessions[i];
+        let new = Used { model: if whole { m.name.clone() } else { used.model }, effort: e.clone() };
+        if whole {
+            s.wanted = Some((new.clone(), s.uses()));
+        }
+        s.picked = Some(new);
+        s.held = s.busy();
+        let (h, send, id) = (self.herdr.clone(), self.send.clone(), id.to_string());
+        std::thread::spawn(move || {
+            if let Err(e) = models::change(&h, &id, agent, &m, &e, whole) {
+                send(Msg::Note(e));
+            } else {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+            // What the agent shows by now is what counts.
+            send(Msg::Settled(id));
+        });
+    }
+
     fn answer(&mut self, id: &str, n: u8) {
         let Some(i) = self.at(id) else { return };
+        let s = &mut self.sessions[i];
+        if let Some((yes, no)) = s.wanted.take() {
+            s.picked = Some(if n == 1 { yes } else { no });
+            s.held = s.busy();
+        }
         match self.sessions[i].question.as_ref().and_then(|q| q.marked) {
             None => self.herdr.tell(&self.send, "pane.send_text", json!({"pane_id": id, "text": n.to_string()})),
             Some(m) => {
@@ -799,8 +870,8 @@ impl App {
 
     // ── Text field ──
 
-    pub fn field_text_width(&self) -> f32 {
-        (self.field.goal().w - 156.0).max(60.0)
+    pub fn field_text_width(&mut self) -> f32 {
+        (self.field.goal().w - 156.0 - self.pill).max(60.0)
     }
     /// Folds the message into lines and finds the caret.
     pub fn fold(&mut self) {
@@ -1140,6 +1211,30 @@ impl App {
                     s.runs_o.t = !s.runs.is_empty() as u8 as f32;
                 }
             }
+            Msg::Used(id, mut u) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id() == id) {
+                    // Hermes shows its model, but not the effort: the last one picked here stays.
+                    if u.effort.is_empty() && s.pane.agent.as_deref() == Some("hermes") {
+                        u.effort = s.uses().effort;
+                    }
+                    s.used = Some(u);
+                    if !s.held {
+                        s.picked = None;
+                    }
+                }
+            }
+            Msg::Models => {}
+            Msg::Settled(id) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id() == id) {
+                    if !s.asks() {
+                        s.wanted = None;
+                    }
+                    let p = if s.held { None } else { s.picked.take() };
+                    if let (Some(p), Some(u), Some("hermes")) = (p, &mut s.used, s.pane.agent.as_deref()) {
+                        u.effort = p.effort;
+                    }
+                }
+            }
             Msg::Limits(s, r) => self.found(s, r),
             Msg::Picture(p, w, h, data) => {
                 let tex = self.g.add_picture(w, h, &data);
@@ -1347,6 +1442,15 @@ impl App {
             }
             Act::AskClose(id) => self.open(Card::Sure { id, x, y }),
             Act::Runs(id) => self.toggle(Card::Runs { id, x, y }),
+            Act::Models(id) => {
+                self.find.clear();
+                if let Some(a) = self.session(&id).and_then(|s| models::known(s.pane.agent.as_deref()?)) {
+                    models::load(&self.models, a, &self.send);
+                }
+                self.toggle(Card::Models(id))
+            }
+            Act::Model(id, m, by) => self.use_model(&id, Some((m, by)), None),
+            Act::Effort(id, e) => self.use_model(&id, None, Some(e)),
             Act::Close(id) => {
                 self.card = None;
                 self.herdr.tell(&self.send, "pane.close", json!({"pane_id": id}));
@@ -1920,6 +2024,21 @@ impl App {
         }
         if ctrl && letter == Some('v') && matches!(self.card, Some(Card::Key(_))) {
             return self.paste_key();
+        }
+        // While the models are open, letters look for one.
+        if let Some(Card::Models(id)) = self.card.clone().filter(|_| !ctrl && !alt) {
+            if named == Some(NamedKey::Enter) && !self.find.is_empty() {
+                let first = self.card_rows(&Card::Models(id)).into_iter().find_map(|r| if let crate::view::Row::Item { act, .. } = r { Some(act) } else { None });
+                self.card = None;
+                return if let Some(a) = first { self.act(a, 0.0, 0.0) };
+            }
+            if named == Some(NamedKey::Backspace) {
+                self.find.pop();
+            } else if let Some(t) = text.filter(|t| !t.chars().any(char::is_control)) {
+                self.find.push_str(t);
+            }
+            self.card_scroll.snap(0.0);
+            return;
         }
         let raw = self.focused().is_some_and(Session::raw);
         if !raw && self.card.is_none() && !matches!(self.voice, Voice::Off) {

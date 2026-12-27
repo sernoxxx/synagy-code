@@ -2,6 +2,7 @@
 
 use crate::herdr::{Live, Pane, Status};
 use crate::lang::{Lang, T};
+use crate::models::Used;
 use crate::runs::Run;
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
@@ -48,6 +49,15 @@ pub struct Session {
     /// Commands of the agent that have not ended yet, and how far their line is there.
     pub runs: Vec<Run>,
     pub runs_o: Spring,
+    /// Its model and effort, and what the user just picked, until the agent shows it.
+    pub used: Option<Used>,
+    pub picked: Option<Used>,
+    /// It was picked while the agent works, which only shows it with its next task.
+    pub held: bool,
+    /// What it uses after a yes and after a no, in case the agent asks whether it really shall switch.
+    pub wanted: Option<(Used, Used)>,
+    /// Claude Code asks that while it still works.
+    pub switch: bool,
     pub direct: bool,
     /// The user began with "/": the agent's own box is shown with its suggestions until it is empty again.
     /// 1 while the command is being typed, 2 after Enter.
@@ -87,6 +97,11 @@ impl Session {
             shots: vec![],
             runs: vec![],
             runs_o: Spring::unit(0.0, 190.0, 1.0),
+            used: None,
+            picked: None,
+            held: false,
+            wanted: None,
+            switch: false,
             direct: false,
             slash: 0,
             draft: String::new(),
@@ -125,17 +140,33 @@ impl Session {
         self.name = p.label.as_deref().filter(|l| !l.is_empty()).or(title).map_or(folder.clone(), |t| t.trim().to_string());
         let changed = p.agent_status != self.pane.agent_status || p.agent != self.pane.agent;
         if p.agent_status != self.pane.agent_status {
+            if self.pane.agent_status == Status::Blocked {
+                self.unasked();
+            }
             self.seen = false;
             self.pop.x = 0.4;
             if p.agent_status != Status::Blocked {
                 self.question = None;
             }
+            if p.agent_status == Status::Working {
+                self.held = false;
+            } else if self.busy() && !self.held {
+                self.picked = None;
+            }
         }
         self.pane = p;
         changed
     }
+    /// The model and the effort to show.
+    pub fn uses(&self) -> Used {
+        if let Some((_, no)) = self.wanted.as_ref().filter(|_| self.asks()) {
+            return no.clone();
+        }
+        self.picked.as_ref().or(self.used.as_ref()).cloned().unwrap_or_default()
+    }
     pub fn status(&self) -> Status {
         match self.pane.agent_status {
+            _ if self.switch => Status::Blocked,
             Status::Done if self.seen => Status::Idle,
             s => s,
         }
@@ -144,7 +175,7 @@ impl Session {
         self.pane.agent_status == Status::Working
     }
     pub fn asks(&self) -> bool {
-        self.pane.agent_status == Status::Blocked
+        self.switch || self.pane.agent_status == Status::Blocked
     }
     /// Keys go straight to the terminal: plain shells, or when the user wants it.
     pub fn raw(&self) -> bool {
@@ -152,8 +183,19 @@ impl Session {
     }
     pub fn read(&mut self) {
         let s = if self.role == Role::Big && self.screen.rows > 0 { &self.screen } else { &self.source };
+        let asked = self.switch;
+        self.switch = self.busy() && (self.switch || self.picked.is_some()) && term::switches(s);
         self.question = if self.asks() { term::question(s) } else { None };
         self.doing = if self.busy() { term::doing(s) } else { None };
+        if asked && !self.switch && self.busy() {
+            self.unasked();
+        }
+    }
+    /// The question went away without an answer from here, so what the agent shows counts.
+    fn unasked(&mut self) {
+        if self.wanted.take().is_some() {
+            (self.picked, self.held) = (None, false);
+        }
     }
     pub fn state(&self, l: Lang) -> String {
         match self.status() {

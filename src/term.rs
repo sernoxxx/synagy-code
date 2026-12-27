@@ -530,6 +530,13 @@ pub fn question(s: &Screen) -> Option<Question> {
     Some(Question { ask, list, marked, row })
 }
 
+/// Claude Code asks whether it shall really change its model or effort.
+pub fn switches(s: &Screen) -> bool {
+    let lines: Vec<String> = (0..s.last_row()).map(|r| s.line(r).trim().to_string()).filter(|l| !l.is_empty()).collect();
+    let last = &lines[lines.len().saturating_sub(12)..];
+    last.last().is_some_and(|l| l.contains("enter to confirm")) && last.iter().any(|l| l == "Switch model?" || l == "Change effort level?")
+}
+
 /// What an agent is doing, from its last tool line: (tool, rest).
 pub fn doing(s: &Screen) -> Option<(String, String)> {
     for r in (0..s.last_row()).rev() {

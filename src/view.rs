@@ -52,6 +52,8 @@ pub enum Row {
     Service(crate::limits::Limit),
     /// A command that runs, and since when.
     Run(String, i64),
+    /// Levels side by side over the whole width.
+    Steps(Vec<(String, Act, bool)>),
     Slider { text: String, s: Slide },
     Paint { text: String, h: Hue },
     Input { text: String, f: Field, hint: String },
@@ -105,6 +107,7 @@ impl App {
         self.b.start(self.w, self.h, self.scale);
         self.hits.clear();
         self.numbers = self.sessions.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
+        self.place_model();
         let mut ss = std::mem::take(&mut self.sessions);
         for s in ss.iter_mut().filter(|s| s.m.x < 0.5) {
             self.pane(s);
@@ -713,7 +716,8 @@ impl App {
         let show = self.lines.len().min(8);
         let left = x + 56.0;
         let top = f.bottom() - 16.0 - 24.0 * show as f32;
-        self.b.clip = Rect::new(left - 4.0, top - 4.0, w - 152.0, 24.0 * show as f32 + 8.0).cut(&f);
+        self.model_button(x + w - 98.0, by);
+        self.b.clip = Rect::new(left - 4.0, top - 4.0, w - 152.0 - self.pill, 24.0 * show as f32 + 8.0).cut(&f);
         if self.edit.is_empty() {
             let p = if !self.making { T::message } else if self.hold.is_empty() { T::describe } else { T::change_it };
             let p = self.lang.t(p);
@@ -751,6 +755,46 @@ impl App {
     }
 
     /// The button for speaking. It swells with the voice while it listens.
+    /// What the button for the model shows: session, model and effort. A narrow field only has room for the model.
+    fn model_text(&mut self) -> Option<(String, String, String)> {
+        let s = self.focused().filter(|_| !self.making).filter(|s| !s.raw())?;
+        crate::models::known(s.pane.agent.as_deref()?)?;
+        let (id, used) = (s.id().to_string(), s.uses());
+        let slim = self.field.goal().w < 600.0;
+        let name = if used.model.is_empty() { self.lang.t(T::model).into() } else { used.model };
+        let name = self.t.fit(&self.b, &name, if slim { 96.0 } else { 190.0 }, 14.0, 420);
+        Some((id, name, if slim { String::new() } else { crate::models::label(&used.effort) }))
+    }
+
+    /// Makes room for that button in the text field.
+    fn place_model(&mut self) {
+        self.pill_text = self.model_text();
+        let pill = self.pill_text.clone().map_or(0.0, |(_, name, effort)| {
+            let e = if effort.is_empty() { 0.0 } else { self.t.width(&self.b, &effort, 14.0, 420) + 7.0 };
+            self.t.width(&self.b, &name, 14.0, 420) + e + 50.0
+        });
+        if (pill - self.pill).abs() > 0.5 {
+            self.pill = pill;
+            let h = self.field_h;
+            self.fold();
+            if h != self.field_h {
+                self.place_field(false);
+            }
+        }
+    }
+
+    fn model_button(&mut self, right: f32, cy: f32) {
+        let Some((id, name, effort)) = self.pill_text.clone() else { return };
+        let act = Act::Models(id);
+        let k = if matches!(self.card, Some(Card::Models(_))) { 1.0 } else { self.warm(&act) };
+        let r = Rect::new(right - self.pill + 8.0, cy - 17.0, self.pill - 8.0, 34.0);
+        self.b.boxed(r, 17.0, veil(0.09 * k));
+        let w = self.txt(r.x + 12.0, cy, &name, 14.0, 420, mix(t2(), t1(), k));
+        self.txt(r.x + 19.0 + w, cy, &effort, 14.0, 420, mix(t3(), t2(), k));
+        self.icon(r.right() - 15.0, cy, icons::DOWN, 13.0, 2.2, mix(t3(), t1(), k));
+        self.hot(r, act);
+    }
+
     fn microphone(&mut self, cx: f32, cy: f32) {
         let r = Rect::new(cx - 18.0, cy - 18.0, 36.0, 36.0);
         match &self.voice {
@@ -971,6 +1015,40 @@ impl App {
                 v.extend(s.runs.iter().map(|q| Row::Run(q.text.chars().take(700).collect(), q.since)));
                 v
             }
+            Card::Models(id) => {
+                let Some(used) = self.session(id).map(|s| s.uses()) else { return vec![] };
+                let mut list = self.models_of(id);
+                if list.is_empty() {
+                    return vec![Row::Title(l.t(T::models_loading).into())];
+                }
+                let long = list.len() > 12;
+                if long && self.find.is_empty() {
+                    list.sort_by_key(|m| !crate::models::same(m, &used.model));
+                }
+                let mut v = vec![];
+                let now = list.iter().find(|m| crate::models::same(m, &used.model));
+                if let Some(m) = now.filter(|m| !m.efforts.is_empty() && self.find.is_empty()) {
+                    v.push(Row::Title(l.t(T::effort).into()));
+                    v.push(Row::Steps(m.efforts.iter().map(|e| (crate::models::label(e), Act::Effort(id.clone(), e.clone()), *e == used.effort)).collect()));
+                }
+                v.push(Row::Title(if !self.find.is_empty() { self.find.clone() } else { l.t(if long { T::search } else { T::model }).into() }));
+                let find = self.find.to_lowercase();
+                let many = list.iter().any(|m| m.by != list[0].by);
+                let n = v.len();
+                v.extend(list.iter().filter(|m| find.split_whitespace().all(|w| m.name.to_lowercase().contains(w) || m.id.to_lowercase().contains(w))).map(|m| Row::Item {
+                    icon: None,
+                    logo: None,
+                    text: m.name.clone(),
+                    sub: String::new(),
+                    right: if many { m.by.clone() } else { String::new() },
+                    tick: now == Some(m),
+                    act: Act::Model(id.clone(), m.id.clone(), m.by.clone()),
+                }));
+                if v.len() == n {
+                    v.push(Row::Note(l.t(T::no_model).into()));
+                }
+                v
+            }
             Card::Sure { id, .. } => vec![Row::Title(l.t(T::close_sure).into()), item(icons::X, l.t(T::close), Act::Close(id.clone()))],
         }
     }
@@ -985,15 +1063,18 @@ impl App {
             self.card = None;
             return;
         }
-        let w = if matches!(card, Card::Limits | Card::Voice | Card::Key(_) | Card::New { .. }) { 380f32 } else if matches!(card, Card::Runs { .. }) { 520.0 } else { 316.0 }.min(self.w - 24.0);
+        let w = if matches!(card, Card::Limits | Card::Voice | Card::Key(_) | Card::New { .. } | Card::Models(_)) { 380f32 } else if matches!(card, Card::Runs { .. }) { 520.0 } else { 316.0 }.min(self.w - 24.0);
         let inner = w - 44.0;
         let hs: Vec<f32> = rows.iter().map(|r| self.row_height(r, inner)).collect();
         let all = hs.iter().sum::<f32>() + 16.0;
-        let h = all.min(self.h - 24.0);
+        // A list of models never covers the button that opened it.
+        let most = if matches!(card, Card::Models(_)) { (self.field.now().y - 22.0).min(560.0) } else { self.h - 24.0 };
+        let h = all.min(most.max(120.0));
         let scroll = self.scrolled(all - h);
         let tools = self.tools.goal();
         let (x, y, up) = match &card {
             Card::Plus | Card::Sources => (self.field.now().x, self.field.now().y - 10.0 - h, true),
+            Card::Models(_) => (self.field.now().right() - 90.0 - w, self.field.now().y - 10.0 - h, true),
             Card::Voice | Card::Key(_) => (self.field.now().right() - w, self.field.now().y - 10.0 - h, true),
             Card::New { at: Some((id, _)), .. } => {
                 let r = self.session(id).map_or(self.stage, |s| s.r.now());
@@ -1151,6 +1232,21 @@ impl App {
                     let when = self.t.fit(&self.b, &when, 86.0, 14.0, 420);
                     let w = self.t.width(&self.b, &when, 14.0, 420);
                     self.txt(r.right() - 14.0 - w, y, &when, 14.0, 420, t3());
+                }
+            }
+            Row::Steps(l) => {
+                let w = (r.w - 12.0) / l.len() as f32;
+                let at = l.iter().position(|o| o.2);
+                if let Some(i) = at {
+                    let q = Rect::new(r.x + 6.0 + w * i as f32, r.cy() - 17.0, w, 34.0);
+                    self.b.boxed(q, 17.0, veil(0.12));
+                    self.b.lit(q, 17.0, q.w / 2.0, q.w * 0.8, 11.0, 0.0, theme::glow(0x468cff, 0.75 * self.cfg.glow), theme::glow(0x468cff, 0.3 * self.cfg.glow), 0.5, 0.8);
+                }
+                for (i, (text, act, on)) in l.into_iter().enumerate() {
+                    let k = self.warm(&act);
+                    let q = Rect::new(r.x + 6.0 + w * i as f32, r.cy() - 17.0, w, 34.0);
+                    self.mid(q.cx(), q.cy(), &text, 14.0, 420, if on { t1() } else { mix(t3(), t1(), k) });
+                    self.hot(q, act);
                 }
             }
             Row::Run(t, since) => {
