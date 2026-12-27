@@ -109,7 +109,8 @@ impl Main {
             attr = attr.with_window_icon(Some(i));
         }
         if let Some((_, s)) = &self.before {
-            attr = attr.with_visible(false).with_maximized(s.max).with_fullscreen(s.full.then_some(Fullscreen::Borderless(None)));
+            // Windows never asks a hidden window to draw, and there the one before is gone already.
+            attr = attr.with_visible(cfg!(windows)).with_maximized(s.max).with_fullscreen(s.full.then_some(Fullscreen::Borderless(None)));
             if s.size.0 > 0 && !s.max && !s.full {
                 attr = attr.with_inner_size(PhysicalSize::new(s.size.0, s.size.1));
             }
@@ -324,7 +325,7 @@ fn main() {
     };
     let wire = update::wires().into_iter().filter(|s| !other.contains(s)).collect();
     let frames = std::env::var_os("SCODE_FRAMES").map(|_| (Instant::now(), 0));
-    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, begun: Instant::now(), shown: false };
+    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, begun: Instant::now(), shown: cfg!(windows) };
     let r = el.run_app(&mut m);
     notify::clear();
     if let Some(e) = m.failed.or(r.err().map(|e| e.to_string())) {
