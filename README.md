@@ -2,7 +2,7 @@
 
 One calm, native window for all your coding agents.
 
-![Synagy Code: one large session, the others live beside it](docs/window.png)
+https://github.com/user-attachments/assets/29889405-8a15-4cdb-9fbd-aed7c2959b98
 
 Your agents keep running in real terminals inside [herdr](https://herdr.dev). Synagy Code puts a real interface on top: one session large on the stage, all others small and live beside it, one text field at the bottom. Close the window and nothing stops.
 
@@ -20,8 +20,6 @@ Your agents keep running in real terminals inside [herdr](https://herdr.dev). Sy
 - **Your look.** Every light and surface, the text, all sixteen terminal colours and a colour for every agent, with a colour picker, plus speed and strength of all motion. Pull the gap beside the small sessions to give them more or less room.
 - **Updates in place.** When there is a new version, a button shows up. One click, and the window changes into it while your agents keep running.
 - **Light.** One small program in Rust with one OpenGL shader. No browser inside, no background service.
-
-![Answer a question, swap two sessions, pull the gap, and have a message rewritten](docs/demo.webp)
 
 ![The colour picker in the settings](docs/colours.png)
 
