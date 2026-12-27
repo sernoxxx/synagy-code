@@ -7,6 +7,7 @@ use crate::runs::Run;
 use crate::sounds::{self, Sound};
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
+use crate::os;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -60,6 +61,8 @@ pub struct Session {
     pub runs_o: Spring,
     /// Its model and effort, and what the user just picked, until the agent shows it.
     pub used: Option<Used>,
+    /// How full its memory is.
+    pub full: Option<crate::context::Full>,
     pub picked: Option<Used>,
     /// How many picks are on their way to the agent. Until the last one is there, what it shows may be an earlier one.
     pub sent: u32,
@@ -113,6 +116,7 @@ impl Session {
             runs: vec![],
             runs_o: Spring::unit(0.0, 190.0, 1.0),
             used: None,
+            full: None,
             picked: None,
             sent: 0,
             held: false,
@@ -148,12 +152,12 @@ impl Session {
     }
     /// Takes over what herdr reports. Returns true when the state changed.
     pub fn update(&mut self, p: Pane) -> bool {
-        let folder = p.foreground_cwd.as_deref().or(p.cwd.as_deref()).and_then(|c| c.trim_end_matches('/').rsplit('/').next()).filter(|f| !f.is_empty()).unwrap_or("/").to_string();
+        let folder = p.foreground_cwd.as_deref().or(p.cwd.as_deref()).map(os::last).filter(|f| !f.is_empty()).unwrap_or("/").to_string();
         let own = |t: &str| {
             let l = t.trim().to_lowercase();
             // Titles that say nothing: the program's own name, a path, a shell prompt.
             let dull = ["claude", "claude code", "codex", "gemini", "antigravity", "opencode", "bash", "zsh", "fish"];
-            l.len() > 2 && !dull.contains(&l.as_str()) && !l.contains(['~', '/']) && l != folder.to_lowercase()
+            l.len() > 2 && !dull.contains(&l.as_str()) && !l.contains('~') && !l.contains(os::SEPARATORS) && l != folder.to_lowercase()
         };
         let title = p.title.as_deref().or(p.terminal_title_stripped.as_deref()).filter(|t| p.agent.is_some() && own(t));
         self.name = p.label.as_deref().filter(|l| !l.is_empty()).or(title).map_or(folder.clone(), |t| t.trim().to_string());
@@ -248,7 +252,7 @@ impl Session {
             Status::Working => match &self.doing {
                 None => l.t(T::working).into(),
                 Some((tool, what)) => {
-                    let file = what.split([',', ' ']).next().unwrap_or(what).rsplit('/').next().unwrap_or(what);
+                    let file = what.split([',', ' ']).next().unwrap_or(what).rsplit(os::SEPARATORS).next().unwrap_or(what);
                     match tool.as_str() {
                         "Read" => format!("{} {file}", l.t(T::reads)),
                         "Update" | "Edit" | "Write" | "MultiEdit" | "Edited" | "Added" => format!("{} {file}", l.t(T::edits)),

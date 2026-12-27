@@ -8,6 +8,7 @@
 | `Alt` `N` | New session |
 | `Alt` `V` | Speak, and press it again when you are done |
 | `Alt` `T` | Type straight into the terminal, and back |
+| `Ctrl` `1` to `9` | Send a [quick command](settings.md#quick-commands) |
 | `Tab` | Go to the next session that waits for you |
 | `1` to `9` | Answer the question of the agent |
 | `Enter`, `Shift` `Enter` | Send, new line |

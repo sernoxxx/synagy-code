@@ -5,10 +5,10 @@
 use crate::config::{self, find, key, Boost};
 use crate::herdr::{Msg, Send};
 use crate::lang::T;
-use crate::limits;
+use crate::{limits, os};
 use serde_json::{json, Value};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Seconds that a rewrite may take. After that the message goes out as it was typed.
 const LONGEST: u64 = 40;
@@ -279,7 +279,7 @@ fn by_plan(program: &str, model: &str, effort: &str, told: &str, ask: &str) -> R
             c.arg("-");
         }
         _ => {
-            c.args(["--log-file", "/dev/null", "--disable-slash-commands", "--print-timeout", &format!("{LONGEST}s"), "--model", model]);
+            c.args(["--log-file", os::NOWHERE, "--disable-slash-commands", "--print-timeout", &format!("{LONGEST}s"), "--model", model]);
             if !effort.is_empty() {
                 c.args(["--effort", effort]);
             }
@@ -298,7 +298,7 @@ fn by_plan(program: &str, model: &str, effort: &str, told: &str, ask: &str) -> R
 /// list of processes or on the disk.
 fn post(url: &str, headers: &[String], body: &Value, secs: u64) -> Result<Value, String> {
     let says = |e: std::io::Error| e.to_string();
-    let mut c = Command::new("curl").args(["-sS", "-m", &secs.to_string(), "-K", "-", url]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(says)?;
+    let mut c = os::command("curl").args(["-sS", "-m", &secs.to_string(), "-K", "-", url]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(says)?;
     if let Some(mut i) = c.stdin.take() {
         let quoted = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"");
         for h in headers.iter().map(String::as_str).chain(["Content-Type: application/json"]) {

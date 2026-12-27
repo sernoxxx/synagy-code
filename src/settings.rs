@@ -2,7 +2,7 @@
 
 use crate::app::{Act, App, Card, Drag, AGENTS, G};
 use crate::boost::{self, Way};
-use crate::config::{self, Own};
+use crate::config::{self, Own, Quick};
 use crate::edit::Edit;
 use crate::gfx::{fade, mix, rgb};
 use crate::icons;
@@ -27,8 +27,9 @@ pub enum Tab {
     Limits,
     Voice,
     Boost,
+    Quick,
 }
-const TABS: [(Tab, T, &str); 9] = [
+const TABS: [(Tab, T, &str); 10] = [
     (Tab::General, T::general, icons::TUNE),
     (Tab::Look, T::looks, icons::DROP),
     (Tab::Glass, T::glass, icons::GLASS),
@@ -38,7 +39,11 @@ const TABS: [(Tab, T, &str); 9] = [
     (Tab::Limits, T::limits_tab, icons::GAUGE),
     (Tab::Voice, T::voice, icons::MIC),
     (Tab::Boost, T::boost, icons::PEN),
+    (Tab::Quick, T::quick, icons::BOLT),
 ];
+
+/// Quick commands to start with: what the button says, and what is sent.
+pub const SUGGESTED: [(T, T); 4] = [(T::q_check, T::q_check_2), (T::q_tests, T::q_tests_2), (T::q_simple, T::q_simple_2), (T::q_go, T::q_go_2)];
 
 /// A page below a section: one agent, or a key.
 #[derive(Clone, PartialEq, Debug)]
@@ -53,6 +58,7 @@ pub enum Page {
     /// Who rewrites messages, and how.
     Writer,
     How,
+    Quick(usize),
 }
 
 /// What a colour belongs to.
@@ -98,6 +104,9 @@ pub enum Field {
     Writer,
     Wishes,
     Names,
+    /// Of a quick command: its button and its message.
+    Button,
+    Message,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -132,6 +141,9 @@ pub enum Toggle {
     Boost,
     Context,
     Review,
+    Full,
+    NotifyAsks,
+    NotifyDone,
 }
 
 pub struct Form {
@@ -452,6 +464,9 @@ impl App {
                     Toggle::Boost => &mut self.cfg.boost.on,
                     Toggle::Context => &mut self.cfg.boost.context,
                     Toggle::Review => &mut self.cfg.boost.review,
+                    Toggle::Full => &mut self.cfg.context,
+                    Toggle::NotifyAsks => &mut self.cfg.notify.asks,
+                    Toggle::NotifyDone => &mut self.cfg.notify.done,
                 };
                 *b = !*b;
                 self.changed();
@@ -498,6 +513,34 @@ impl App {
                 self.changed();
                 self.follow_plan();
             }
+            Act::AddQuick(from) => {
+                self.form.sure = false;
+                match from {
+                    // A suggestion is finished already.
+                    Some(i) => self.cfg.quick.push(Quick { name: self.lang.t(SUGGESTED[i].0).into(), text: self.lang.t(SUGGESTED[i].1).into(), send: true }),
+                    None => {
+                        self.cfg.quick.push(Quick::default());
+                        self.form.page = Some(Page::Quick(self.cfg.quick.len() - 1));
+                        self.card_scroll.snap(0.0);
+                        self.edit_field(Field::Message);
+                    }
+                }
+                self.quick_changed();
+            }
+            Act::RemoveQuick(_) if !self.form.sure => self.form.sure = true,
+            Act::RemoveQuick(i) => {
+                (self.form.sure, self.form.page, self.form.at) = (false, None, None);
+                if i < self.cfg.quick.len() {
+                    self.cfg.quick.remove(i);
+                }
+                self.quick_changed();
+            }
+            Act::QuickSend(i) => {
+                if let Some(q) = self.cfg.quick.get_mut(i) {
+                    q.send = !q.send;
+                }
+                self.cfg.save();
+            }
             Act::PlanOf(i, id) => {
                 if let Some(a) = self.cfg.agents.get_mut(i) {
                     a.limits = id.into();
@@ -510,6 +553,13 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Their buttons take room in the text field.
+    fn quick_changed(&mut self) {
+        self.cfg.save();
+        self.fold();
+        self.arrange(false);
     }
 
     fn choose(&mut self, p: Pick) {
@@ -547,6 +597,10 @@ impl App {
     pub fn prune(&mut self) {
         self.form.at = None;
         self.form.sure = false;
+        if !matches!(self.form.page, Some(Page::Quick(_))) && self.cfg.quick.iter().any(|q| q.text.trim().is_empty()) {
+            self.cfg.quick.retain(|q| !q.text.trim().is_empty());
+            self.quick_changed();
+        }
         if matches!(self.form.page, Some(Page::Own(_))) || matches!(self.form.from, Some(Page::Own(_))) {
             return;
         }
@@ -617,8 +671,13 @@ impl App {
     fn own(&self) -> Option<&Own> {
         if let Some(Page::Own(i)) = self.form.page { self.cfg.agents.get(i) } else { None }
     }
+    fn quick_page(&self) -> Option<&Quick> {
+        if let Some(Page::Quick(i)) = self.form.page { self.cfg.quick.get(i) } else { None }
+    }
     fn text_of(&self, f: &Field) -> String {
         match f {
+            Field::Button => self.quick_page().map_or(String::new(), |q| q.name.clone()),
+            Field::Message => self.quick_page().map_or(String::new(), |q| q.text.clone()),
             Field::Hex(h) => self.hue(h),
             Field::Name => self.own().map_or(String::new(), |a| a.name.clone()),
             Field::Command => self.own().map_or(String::new(), |a| a.command.clone()),
@@ -655,6 +714,12 @@ impl App {
             Field::Decider => b.gate_model = t.trim().into(),
             Field::Wishes => b.style = t,
             Field::Names => b.names = t,
+            Field::Button | Field::Message => {
+                let Some(Page::Quick(i)) = self.form.page else { return };
+                let Some(q) = self.cfg.quick.get_mut(i) else { return };
+                if f == Field::Button { q.name = t } else { q.text = t }
+                return self.quick_changed();
+            }
             Field::Hex(h) => {
                 // Half a colour is not one yet.
                 if t.trim().is_empty() || theme::read(&t).is_some() {
@@ -765,6 +830,7 @@ impl App {
             Some(Page::Writer) => self.lang.t(T::writer).into(),
             Some(Page::How) => self.lang.t(T::how).into(),
             Some(Page::Key(id)) => format!("{} {}", self.lang.t(T::key_for), voice::api(id).map_or("", |a| a.name)),
+            Some(Page::Quick(_)) => self.quick_page().map(|q| q.label().to_string()).filter(|n| !n.is_empty()).unwrap_or(self.lang.t(T::quick_new).into()),
             Some(Page::Own(_)) => self.own().map(|a| a.name.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(self.lang.t(T::new_agent).into()),
             None => TABS.iter().find(|t| t.0 == self.form.tab).map_or("", |t| self.lang.t(t.1)).into(),
         }
@@ -797,6 +863,16 @@ impl App {
             // The title of the window says already whose key it is.
             (Some(Page::Key(id)), _) => self.card_rows(&Card::Key(id)).split_off(1),
             (Some(Page::Own(i)), _) => self.agent_rows(*i),
+            (Some(Page::Quick(i)), _) => {
+                let Some(q) = self.cfg.quick.get(*i) else { return vec![] };
+                vec![
+                    Row::Input { text: l.t(T::quick_text).into(), f: Field::Message, hint: l.t(T::q_check_2).into() },
+                    Row::Input { text: l.t(T::quick_name).into(), f: Field::Button, hint: if q.text.trim().is_empty() { l.t(T::q_check).into() } else { q.text.trim().into() } },
+                    Row::Switch { logo: None, text: l.t(T::quick_send).into(), on: q.send, act: Act::QuickSend(*i) },
+                    Row::Title(String::new()),
+                    item(icons::X, l.t(if self.form.sure { T::remove_sure } else { T::quick_remove }), Act::RemoveQuick(*i)),
+                ]
+            }
             (Some(Page::Color(h)), _) => vec![Row::Picker(h.clone()), Row::Paint { text: l.t(T::ready_made).into(), h: h.clone() }],
             (Some(Page::Terminal), _) => {
                 let now = theme::TERMINALS.iter().position(|p| p.0.eq_ignore_ascii_case(&self.cfg.colors.terminal)).unwrap_or(0);
@@ -813,7 +889,11 @@ impl App {
             (None, Tab::General) => vec![
                 Row::Choice { text: l.t(T::language).into(), options: vec![("English".into(), Act::Language(false), l == Lang::En), ("Deutsch".into(), Act::Language(true), l == Lang::De)] },
                 self.toggle_row(T::copy_select, self.cfg.copy_on_select, Toggle::Copy),
+                self.toggle_row(T::show_context, self.cfg.context, Toggle::Full),
                 self.slider(T::size, Slide::Size),
+                Row::Title(l.t(T::notify).into()),
+                self.toggle_row(T::sound_asks, self.cfg.notify.asks, Toggle::NotifyAsks),
+                self.toggle_row(T::sound_done, self.cfg.notify.done, Toggle::NotifyDone),
             ],
             (None, Tab::Look) => {
                 let line = || Row::Title(String::new());
@@ -864,6 +944,28 @@ impl App {
                 v
             }
             (None, Tab::Boost) => self.boost_rows(),
+            (None, Tab::Quick) => {
+                let mut v = vec![Row::Note(l.t(T::quick_none).into())];
+                if !self.cfg.quick.is_empty() {
+                    v.push(Row::Title(l.t(T::quick_yours).into()));
+                    v.extend(self.cfg.quick.iter().enumerate().map(|(i, q)| Row::Item {
+                        icon: None,
+                        logo: None,
+                        text: q.label().into(),
+                        sub: if q.name.trim().is_empty() { String::new() } else { q.text.trim().into() },
+                        right: if i < 9 { format!("{} {}", l.t(T::ctrl), i + 1) } else { String::new() },
+                        tick: false,
+                        act: Act::Page(Some(Page::Quick(i))),
+                    }));
+                }
+                v.push(item(icons::PLUS, l.t(T::quick_add), Act::AddQuick(None)));
+                let left: Vec<usize> = (0..SUGGESTED.len()).filter(|i| ![Lang::En, Lang::De].iter().any(|k| self.cfg.quick.iter().any(|q| q.text == k.t(SUGGESTED[*i].1)))).collect();
+                if !left.is_empty() {
+                    v.push(Row::Title(l.t(T::ready_made).into()));
+                    v.extend(left.into_iter().map(|i| Row::Item { icon: None, logo: None, text: l.t(SUGGESTED[i].0).into(), sub: l.t(SUGGESTED[i].1).into(), right: "+".into(), tick: false, act: Act::AddQuick(Some(i)) }));
+                }
+                v
+            }
             (None, Tab::Agents) => {
                 let mut v = vec![self.toggle_row(T::agent_colors, self.cfg.colors.agents, Toggle::AgentColors), Row::Title(l.t(T::own_agents).into())];
                 v.extend(self.cfg.agents.iter().enumerate().map(|(i, a)| Row::Agent { logo: None, text: a.name.clone(), sub: a.command.clone(), color: self.color_of(&a.name), act: Act::Page(Some(Page::Own(i))) }));

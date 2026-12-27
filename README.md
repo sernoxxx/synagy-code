@@ -1,6 +1,6 @@
 # Synagy Code
 
-One window for all your coding agents, on Linux.
+One window for all your coding agents, on Linux and Windows. See it move on [code.synagy.org](https://code.synagy.org).
 
 https://github.com/user-attachments/assets/37e3ce82-38de-4678-b0e9-845b607f1752
 
@@ -10,14 +10,33 @@ Claude Code, Codex and the others keep running in real terminals inside [herdr](
 
 ## Install
 
-You need Linux (Wayland or X11), [herdr](https://herdr.dev) 0.9.2 or newer and [Rust](https://rustup.rs).
+Linux (Wayland or X11):
+
+```sh
+curl -fsSL https://code.synagy.org/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://code.synagy.org/install.ps1 | iex
+```
+
+That gets the finished program for your account, and [herdr](https://herdr.dev) if you do not have it. It needs no Rust and no administrator. Then start it from the app menu, or with `scode`.
+
+<details>
+<summary>Build it yourself</summary>
+
+You need herdr 0.9.2 or newer and [Rust](https://rustup.rs).
 
 ```sh
 git clone https://github.com/sernoxxx/synagy-code
 cd synagy-code
 ./install.sh
-scode
 ```
+
+On Windows, `cargo build --release` puts `scode.exe` and `syc.exe` into `target\release`.
+</details>
 
 It shows your running herdr sessions, and starts the herdr server if there is none. `syc` works as well, and `scode --session work` opens a named herdr session.
 
@@ -45,6 +64,14 @@ Both stand in the text field, always with what this agent offers. The higher the
 
 ![The effort of an agent is pulled from low to max](docs/effort.webp)
 
+## Look away
+
+When an agent asks something or is done while you are in another window, your desktop tells you. A click opens that session.
+
+## Your own buttons
+
+Put the messages you send every day above the text field. One click sends them, or `Ctrl` `1` to `9`. You find them under Quick commands, with a few to start from.
+
 ## Make it yours
 
 Every light and surface, the text, all sixteen terminal colours and a colour for every agent. The glass, the motion and the sounds have pages of their own.
@@ -54,6 +81,7 @@ Every light and surface, the text, all sixteen terminal colours and a colour for
 ## And also
 
 - **Limits** of your plans at a glance: Claude, Codex, Gemini, OpenRouter, z.ai, Kimi, or whatever [a command of yours](docs/limits.md) prints.
+- **Context.** Each Claude Code and Codex session shows how full its context is, and turns red before it gets tight.
 - **Running commands** stand in the session with their time, also those in the background.
 - **Pictures** show up beside the line that mentions them. Click one for large, drag it into the text field, or [make new ones](docs/pictures.md).
 - **One text field** for every agent. It writes into the real agent, and `/` opens the agent's own commands.

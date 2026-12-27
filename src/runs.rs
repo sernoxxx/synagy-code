@@ -65,34 +65,66 @@ pub fn watch(h: Herdr, agents: Agents, send: Send) {
     });
 }
 
-fn uptime() -> f64 {
-    std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split(' ').next()?.parse().ok()).unwrap_or(0.0)
-}
+use list::{args, table, uptime};
 
-fn table() -> HashMap<i32, Proc> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return HashMap::new() };
-    dir.flatten()
-        .filter_map(|e| {
-            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
-            Some((pid, stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?))
-        })
-        .collect()
-}
+/// The list of processes: when they started, who started them, and with which words.
+#[cfg(unix)]
+mod list {
+    use super::{HashMap, Proc};
 
-/// The name in brackets may contain anything, so reading starts after its last bracket.
-fn stat(t: &str) -> Option<Proc> {
-    let f: Vec<&str> = t.rsplit_once(')')?.1.split_whitespace().collect();
-    // Times are in hundredths of a second for every program, whatever the kernel uses itself.
-    (f.first()? != &"Z").then_some(Proc { parent: f.get(1)?.parse().ok()?, start: f.get(19)?.parse::<f64>().ok()? / 100.0 })
-}
+    pub fn uptime() -> f64 {
+        std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split(' ').next()?.parse().ok()).unwrap_or(0.0)
+    }
 
-fn args(pid: i32) -> Vec<String> {
-    let b = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    b.split(|c| *c == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
+    pub fn table() -> HashMap<i32, Proc> {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return HashMap::new() };
+        dir.flatten()
+            .filter_map(|e| {
+                let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+                Some((pid, stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?))
+            })
+            .collect()
+    }
+
+    /// The name in brackets may contain anything, so reading starts after its last bracket.
+    pub fn stat(t: &str) -> Option<Proc> {
+        let f: Vec<&str> = t.rsplit_once(')')?.1.split_whitespace().collect();
+        // Times are in hundredths of a second for every program, whatever the kernel uses itself.
+        (f.first()? != &"Z").then_some(Proc { parent: f.get(1)?.parse().ok()?, start: f.get(19)?.parse::<f64>().ok()? / 100.0 })
+    }
+
+    pub fn args(pid: i32) -> Vec<String> {
+        let b = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        b.split(|c| *c == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
+    }
+}
+#[cfg(windows)]
+mod list {
+    use super::{HashMap, Proc};
+    use std::sync::Mutex;
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    static ALL: Mutex<Option<System>> = Mutex::new(None);
+
+    /// Here all times count from 1970.
+    pub fn uptime() -> f64 {
+        std::time::UNIX_EPOCH.elapsed().map_or(0.0, |d| d.as_secs_f64())
+    }
+    pub fn table() -> HashMap<i32, Proc> {
+        let mut all = ALL.lock().unwrap();
+        let s = all.get_or_insert_with(System::new);
+        s.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet));
+        s.processes().iter().map(|(pid, p)| (pid.as_u32() as i32, Proc { parent: p.parent().map_or(0, |p| p.as_u32() as i32), start: p.start_time() as f64 })).collect()
+    }
+    pub fn args(pid: i32) -> Vec<String> {
+        let all = ALL.lock().unwrap();
+        all.as_ref().and_then(|s| s.process(Pid::from_u32(pid as u32))).map_or(vec![], |p| p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect())
+    }
 }
 
 fn base(p: &str) -> &str {
-    p.rsplit('/').next().unwrap_or(p)
+    let n = p.rsplit(crate::os::SEPARATORS).next().unwrap_or(p);
+    if cfg!(windows) { n.strip_suffix(".exe").unwrap_or(n) } else { n }
 }
 
 /// The commands below the process of an agent, the oldest first.
@@ -123,6 +155,16 @@ fn under(root: i32, agent: &str, all: &HashMap<i32, Proc>, up: f64, boot: f64) -
 
 /// The command that a shell was started for, as in `bash -lc "…"`.
 fn given(a: &[String]) -> Option<&str> {
+    // Two shells of Windows, with words of their own for it.
+    let word: &[&str] = match base(a.first()?).to_lowercase().as_str() {
+        "cmd" => &["/c"],
+        "powershell" | "pwsh" => &["-command", "-c"],
+        _ => &[],
+    };
+    if !word.is_empty() {
+        let i = a.iter().position(|a| word.contains(&a.to_lowercase().as_str()))?;
+        return a.get(i + 1).map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty());
+    }
     if !["sh", "bash", "zsh", "fish", "dash", "ksh"].contains(&base(a.first()?).trim_start_matches('-')) {
         return None;
     }
@@ -229,6 +271,8 @@ mod tests {
         assert_eq!(given(&a(&["/usr/bin/zsh", "-lc", "ls"])), Some("ls"));
         assert_eq!(given(&a(&["bash", "own.sh"])), None);
         assert_eq!(given(&a(&["node", "-c", "x.js"])), None);
+        assert_eq!(given(&a(&["pwsh", "-NoProfile", "-Command", "npm test"])), Some("npm test"));
+        assert_eq!(given(&a(&["cmd", "/d", "/s", "/c", "\"npm run dev\""])), Some("npm run dev"));
         let claude = r#"source /h/.claude/shell-snapshots/s.sh 2>/dev/null || true && { 'eval' 'case x in esac' ; } && eval 'cd /p && echo '"'"'it is'"'"'
 npm run dev' && pwd -P >| /tmp/claude-1-cwd"#;
         assert_eq!(unwrap(claude), "cd /p && echo 'it is'\nnpm run dev");
@@ -253,7 +297,8 @@ npm run dev' && pwd -P >| /tmp/claude-1-cwd"#;
 
     #[test]
     fn sees_running_children() {
-        let mut c = std::process::Command::new("bash").args(["-c", "sleep 20; echo ä"]).spawn().unwrap();
+        let (shell, how, what) = if cfg!(windows) { ("cmd", "/c", "ping -n 20 127.0.0.1") } else { ("bash", "-c", "sleep 20; echo ä") };
+        let mut c = std::process::Command::new(shell).args([how, what]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let (me, all) = (std::process::id() as i32, table());
         // As if both had begun long ago.
         let up = uptime() + 10.0;
@@ -262,7 +307,8 @@ npm run dev' && pwd -P >| /tmp/claude-1-cwd"#;
         let runs = under(me, "claude", &all, up, 0.0);
         let _ = c.kill();
         let _ = c.wait();
-        assert!(runs.iter().any(|r| r.text == "sleep 20; echo ä" && r.pid == c.id() as i32));
-        assert!(stat("7 (a) b) Z 1 2").is_none());
+        assert!(runs.iter().any(|r| r.text == what && r.pid == c.id() as i32));
+        #[cfg(unix)]
+        assert!(list::stat("7 (a) b) Z 1 2").is_none());
     }
 }

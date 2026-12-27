@@ -1,0 +1,55 @@
+name: Release
+# A tag like v0.4.0 builds the programs for all systems and puts them on the releases page.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # An older Linux, so that the program starts on older ones too.
+          - { on: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: synagy-code-linux-x86_64 }
+          - { on: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, name: synagy-code-linux-aarch64 }
+          - { on: windows-latest, target: x86_64-pc-windows-msvc, name: synagy-code-windows-x86_64, flags: -C target-feature=+crt-static }
+    runs-on: ${{ matrix.on }}
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag fits the version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: sh scripts/package.sh ${{ matrix.target }} ${{ matrix.name }}
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "$version" > dist/version.txt
+          # What the changelog says about this version.
+          awk -v v="## $version" 'index($0, "## ") == 1 { on = index($0, v) == 1; next } on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Synagy Code $version" --notes-file notes.md

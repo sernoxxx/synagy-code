@@ -1,14 +1,14 @@
 //! Voice input: listening to the microphone, and turning speech into text with a local model or an API key.
 
-use crate::config::{cache, data, find, key, Config};
+use crate::config::{cache, data, key, Config};
 use crate::herdr::{Msg, Send};
+use crate::os;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Instant;
 
 pub const LOCAL: &str = "local";
@@ -68,34 +68,21 @@ pub enum Voice {
 // ── Microphone ──
 
 pub struct Rec {
-    child: Child,
+    mic: Option<mic::Mic>,
     sound: Arc<Mutex<Vec<u8>>>,
     level: Arc<AtomicU32>,
-    reader: JoinHandle<()>,
     pub since: Instant,
 }
 
 impl Rec {
-    /// Starts the first recorder there is. PulseAudio's works with PipeWire too.
     pub fn start() -> Option<Self> {
-        let ways: [(&str, &[&str]); 3] = [
-            ("parec", &["--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=50"]),
-            ("pw-record", &["--raw", "--format", "s16", "--rate", "16000", "--channels", "1", "--latency", "50ms", "-"]),
-            ("arecord", &["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"]),
-        ];
-        let (program, args) = ways.iter().find_map(|w| Some((find(w.0)?, w.1)))?;
-        let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        let mut out = child.stdout.take()?;
         let (sound, level) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicU32::new(0)));
         let (s, l) = (sound.clone(), level.clone());
-        let reader = std::thread::spawn(move || {
-            let mut b = [0; 1600];
-            while let Ok(n @ 1..) = out.read(&mut b) {
-                s.lock().unwrap().extend_from_slice(&b[..n]);
-                l.store(loudness(&b[..n]).to_bits(), Relaxed);
-            }
-        });
-        Some(Self { child, sound, level, reader, since: Instant::now() })
+        let mic = mic::open(move |b: &[u8]| {
+            s.lock().unwrap().extend_from_slice(b);
+            l.store(loudness(b).to_bits(), Relaxed);
+        })?;
+        Some(Self { mic: Some(mic), sound, level, since: Instant::now() })
     }
     /// How loud it is right now, 0 to 1.
     pub fn level(&self) -> f32 {
@@ -103,23 +90,139 @@ impl Rec {
     }
     /// The recorder stopped by itself, or it went on for too long.
     pub fn over(&self) -> bool {
-        self.reader.is_finished() || self.since.elapsed().as_secs() >= LONGEST
+        self.mic.as_ref().is_none_or(mic::Mic::over) || self.since.elapsed().as_secs() >= LONGEST
     }
     pub fn stop(mut self) -> Vec<u8> {
-        self.end();
+        self.mic.take();
         std::mem::take(&mut *self.sound.lock().unwrap())
-    }
-    fn end(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let reader = std::mem::replace(&mut self.reader, std::thread::spawn(|| {}));
-        let _ = reader.join();
     }
 }
 
-impl Drop for Rec {
-    fn drop(&mut self) {
-        self.end();
+/// The microphone: what it hears goes to `take`, until it is dropped.
+#[cfg(unix)]
+mod mic {
+    use std::io::Read;
+    use std::process::{Child, Stdio};
+    use std::thread::JoinHandle;
+
+    pub struct Mic {
+        child: Child,
+        reader: Option<JoinHandle<()>>,
+    }
+
+    /// Starts the first recorder there is. PulseAudio's works with PipeWire too.
+    pub fn open(take: impl Fn(&[u8]) + Send + 'static) -> Option<Mic> {
+        let ways: [(&str, &[&str]); 3] = [
+            ("parec", &["--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=50"]),
+            ("pw-record", &["--raw", "--format", "s16", "--rate", "16000", "--channels", "1", "--latency", "50ms", "-"]),
+            ("arecord", &["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"]),
+        ];
+        let (program, args) = ways.iter().find_map(|w| Some((crate::config::find(w.0)?, w.1)))?;
+        let mut child = crate::os::command(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let mut out = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut b = [0; 1600];
+            while let Ok(n @ 1..) = out.read(&mut b) {
+                take(&b[..n]);
+            }
+        });
+        Some(Mic { child, reader: Some(reader) })
+    }
+
+    impl Mic {
+        pub fn over(&self) -> bool {
+            self.reader.as_ref().is_none_or(JoinHandle::is_finished)
+        }
+    }
+    impl Drop for Mic {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = self.reader.take().map(JoinHandle::join);
+        }
+    }
+}
+#[cfg(windows)]
+mod mic {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{mpsc::channel, Arc};
+    use std::thread::JoinHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Media::Audio::{waveInAddBuffer, waveInClose, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart, waveInUnprepareHeader, CALLBACK_EVENT, HWAVEIN, WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_PCM, WAVE_MAPPER, WHDR_DONE};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    pub struct Mic {
+        stop: Arc<AtomicBool>,
+        reader: Option<JoinHandle<()>>,
+    }
+
+    /// The microphone that is set as the standard one. Windows brings its sound into our format.
+    pub fn open(take: impl Fn(&[u8]) + Send + 'static) -> Option<Mic> {
+        const SIZE: u32 = std::mem::size_of::<WAVEHDR>() as u32;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let ends = stop.clone();
+        let reader = std::thread::spawn(move || unsafe {
+            let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let format = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 1, nSamplesPerSec: 16_000, nAvgBytesPerSec: 32_000, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
+            let mut h: HWAVEIN = std::mem::zeroed();
+            let open = waveInOpen(&mut h, WAVE_MAPPER, &format, event as usize, 0, CALLBACK_EVENT) == 0;
+            let _ = tx.send(open);
+            if !open {
+                CloseHandle(event);
+                return;
+            }
+            // They are filled one after the other, and each goes back to the end of the line.
+            let mut data = vec![vec![0u8; 1600]; 8];
+            let mut heads: Vec<WAVEHDR> = data.iter_mut().map(|d| WAVEHDR { lpData: d.as_mut_ptr(), dwBufferLength: d.len() as u32, ..std::mem::zeroed() }).collect();
+            for q in &mut heads {
+                waveInPrepareHeader(h, q, SIZE);
+                waveInAddBuffer(h, q, SIZE);
+            }
+            waveInStart(h);
+            let mut i = 0;
+            loop {
+                let over = ends.load(Relaxed);
+                if over {
+                    // Gives back what is half full as well.
+                    waveInReset(h);
+                } else {
+                    WaitForSingleObject(event, 100);
+                }
+                for _ in 0..heads.len() {
+                    if std::ptr::read_unaligned(std::ptr::addr_of!(heads[i].dwFlags)) & WHDR_DONE == 0 {
+                        break;
+                    }
+                    take(&data[i][..heads[i].dwBytesRecorded as usize]);
+                    heads[i].dwFlags &= !WHDR_DONE;
+                    if !over {
+                        waveInAddBuffer(h, &mut heads[i], SIZE);
+                    }
+                    i = (i + 1) % heads.len();
+                }
+                if over {
+                    break;
+                }
+            }
+            for q in &mut heads {
+                waveInUnprepareHeader(h, q, SIZE);
+            }
+            waveInClose(h);
+            CloseHandle(event);
+        });
+        rx.recv().ok()?.then_some(Mic { stop, reader: Some(reader) })
+    }
+
+    impl Mic {
+        pub fn over(&self) -> bool {
+            self.reader.as_ref().is_none_or(JoinHandle::is_finished)
+        }
+    }
+    impl Drop for Mic {
+        fn drop(&mut self) {
+            self.stop.store(true, Relaxed);
+            let _ = self.reader.take().map(JoinHandle::join);
+        }
     }
 }
 
@@ -176,7 +279,7 @@ pub fn write_down(n: u64, cfg: &Config, sound: Arc<Vec<u8>>, send: Send) {
 
 fn ask(a: &Api, url: &str, model: &str, key: &str, file: &Path) -> Result<String, Fail> {
     let says = |e: std::io::Error| Fail::Says(e.to_string());
-    let mut c = Command::new("curl");
+    let mut c = os::command("curl");
     c.args(["-sS", "-m", "180", "-K", "-", "-w", "\n%{http_code}"]);
     let mut url = url.to_string();
     let word = if a.id == "deepgram" {
@@ -228,19 +331,25 @@ struct Part {
     take: &'static [&'static str],
 }
 
-const ENGINE: &str = "sherpa-onnx-vad-with-offline-asr";
-const FILES: [&str; 7] = [ENGINE, "libonnxruntime.so", "encoder.int8.onnx", "encoder.int8.weights", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"];
+const ENGINE: &str = if cfg!(windows) { "sherpa-onnx-vad-with-offline-asr.exe" } else { "sherpa-onnx-vad-with-offline-asr" };
+const FILES: [&str; 7] = [ENGINE, if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.so" }, "encoder.int8.onnx", "encoder.int8.weights", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"];
 
 /// The engine (sherpa-onnx, Apache 2.0), NVIDIA's Parakeet v3 (CC BY 4.0) and a detector of speech (Silero, MIT).
 fn parts() -> Option<[Part; 3]> {
-    let engine = match std::env::consts::ARCH {
-        "x86_64" => Part {
+    let engine = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Part {
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-no-tts.tar.bz2",
+            size: 32_427_158,
+            sha: "156c0bc9d11c2e487988af145b1884e52b407930e4fbe5f0ff16fb65c7a639a8",
+            take: &["*/bin/sherpa-onnx-vad-with-offline-asr.exe", "*/bin/onnxruntime.dll"],
+        },
+        ("linux", "x86_64") => Part {
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-shared-no-tts.tar.bz2",
             size: 41_877_951,
             sha: "cfcec5d93bf52bd3d4653fe766a6cf6018ca2986563a4245617b9353c1eb1327",
             take: &["*/bin/sherpa-onnx-vad-with-offline-asr", "*/lib/libonnxruntime.so"],
         },
-        "aarch64" => Part {
+        ("linux", "aarch64") => Part {
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-aarch64-shared-cpu.tar.bz2",
             size: 43_867_763,
             sha: "e17a7c8a8871863f7d6ea5521d33b1ac9700dbf5ee131772834fbe17a1eced4e",
@@ -295,7 +404,7 @@ fn fetch(new: &Path, stop: &AtomicBool, tell: &dyn Fn(u8)) -> Result<(), String>
         let mut have = std::fs::metadata(&file).map_or(0, |m| m.len());
         if have < p.size {
             // Through a pipe, so that the download ends together with the window.
-            let mut c = Command::new("curl").args(["-fsSL", "--connect-timeout", "20", "-C", &have.to_string(), p.url]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(says)?;
+            let mut c = os::command("curl").args(["-fsSL", "--connect-timeout", "20", "-C", &have.to_string(), p.url]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(says)?;
             let mut to = std::fs::OpenOptions::new().create(true).append(true).open(&file).map_err(says)?;
             let mut from = c.stdout.take().ok_or("curl")?;
             let mut b = vec![0; 1 << 16];
@@ -350,8 +459,7 @@ fn fetch(new: &Path, stop: &AtomicBool, tell: &dyn Fn(u8)) -> Result<(), String>
 
 fn unpack(p: &Part, file: &Path, to: &Path) -> Result<(), String> {
     let says = |e: std::io::Error| e.to_string();
-    let sum = Command::new("sha256sum").arg(file).output().map_err(says)?;
-    if !String::from_utf8_lossy(&sum.stdout).trim_start_matches('\\').starts_with(p.sha) {
+    if !os::sha256(file).map_err(says)?.starts_with(p.sha) {
         // Damaged, so the next try has to start over.
         let _ = std::fs::remove_file(file);
         return Err("sha256".into());
@@ -359,7 +467,15 @@ fn unpack(p: &Part, file: &Path, to: &Path) -> Result<(), String> {
     if p.take.is_empty() {
         return std::fs::copy(file, to.join("vad.onnx")).map(|_| ()).map_err(says);
     }
-    let o = Command::new("tar").arg("-xjf").arg(file).arg("-C").arg(to).args(["--no-same-owner", "--wildcards", "--transform", "s|.*/||"]).args(p.take).output().map_err(says)?;
+    let mut c = os::command(os::tar());
+    c.arg("-xjf").arg(file).arg("-C").arg(to);
+    if cfg!(windows) {
+        // All files of one archive lie equally deep.
+        c.arg("--strip-components").arg(p.take[0].matches('/').count().to_string());
+    } else {
+        c.args(["--no-same-owner", "--wildcards", "--transform", "s|.*/||"]);
+    }
+    let o = c.args(p.take).output().map_err(says)?;
     if o.status.success() { Ok(()) } else { Err(short(&String::from_utf8_lossy(&o.stderr))) }
 }
 
@@ -369,7 +485,7 @@ fn local(file: &Path) -> Result<String, Fail> {
         return Err(Fail::Says(format!("{} ?", dir.join(f).display())));
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 8));
-    let o = Command::new(dir.join(ENGINE))
+    let o = os::command(dir.join(ENGINE))
         .current_dir(&dir)
         .env("LD_LIBRARY_PATH", &dir)
         .args(["--silero-vad-model=vad.onnx", "--encoder=encoder.int8.onnx", "--decoder=decoder.int8.onnx", "--joiner=joiner.int8.onnx", "--tokens=tokens.txt", "--model-type=nemo_transducer"])
@@ -453,5 +569,16 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(file);
+    }
+
+    /// Loads half a gigabyte: SCODE_TEST_WAV=speech.wav cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn the_engine_on_this_computer_hears() {
+        let Some(wav) = std::env::var_os("SCODE_TEST_WAV") else { return };
+        if !installed() {
+            fetch(&data().join("voice").join("new"), &AtomicBool::new(false), &|_| {}).unwrap();
+        }
+        assert!(matches!(local(Path::new(&wav)), Ok(t) if t.split_whitespace().count() > 3));
     }
 }

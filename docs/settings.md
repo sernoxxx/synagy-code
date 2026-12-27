@@ -1,6 +1,6 @@
 # Settings
 
-The slider button opens them, with a colour picker for every colour, and every change shows at once. They are kept in `~/.config/synagy-code/config.toml`:
+The slider button opens them, with a colour picker for every colour, and every change shows at once. They are kept in `~/.config/synagy-code/config.toml`, on Windows in `%APPDATA%\synagy-code\config.toml`:
 
 ```toml
 language = "en"        # or "de" for German
@@ -8,6 +8,7 @@ glow = 1.0             # the light, 0 to 1
 words = true           # new text lights up for a moment
 text = 13.0            # size of the terminal text
 copy_on_select = true  # text selected with the mouse is copied right away
+context = true         # how full the context of a session is, in its head
 subscriptions = ["claude", "codex"]  # limits to show, see limits.md
 limits_command = ""    # see limits.md
 pictures = "chatgpt"   # "chatgpt", "gemini" or "openrouter"
@@ -62,6 +63,15 @@ volume = 0.6
 [sounds.each]          # what differs from the standard, see below
 typing = true
 
+[notify]               # notifications of the desktop, while another window is in front
+asks = true
+done = true
+
+[[quick]]              # a quick command, one block for each
+name = "Run the tests" # what the button says
+text = "Run the tests that belong to this change and fix what fails."
+send = true            # false only puts it into the text field
+
 [boost]                # see prompt-boost.md
 on = false
 
@@ -76,4 +86,12 @@ The settings window also has pages for [your own agents](agents.md), [voice inpu
 
 ## Sounds
 
-On from the start: an agent is done, an agent asks, message sent, recording starts and stops, API error, limit reached. Off until you want them: picture finished, a session changes its place, menus, buttons, typing. They need `pw-play`, `paplay` or `aplay`, and one of them is on almost every Linux desktop.
+On from the start: an agent is done, an agent asks, message sent, recording starts and stops, API error, limit reached. Off until you want them: picture finished, a session changes its place, menus, buttons, typing. On Linux they need `pw-play`, `paplay` or `aplay`, and one of them is on almost every desktop.
+
+## Quick commands
+
+Buttons above the text field with the messages you send again and again. Add them under Quick commands, from the list there or with your own words. The first nine also work with `Ctrl` `1` to `9`.
+
+## Notifications
+
+They come only while the window is not in front, and disappear when you are back. On Linux your desktop needs a notification service, which almost every one has. On Windows, Do not disturb holds them back.

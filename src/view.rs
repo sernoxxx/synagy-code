@@ -12,6 +12,7 @@ use crate::spring::{Rect, Spring};
 use crate::term::{self, Screen};
 use crate::theme::{self, ground, ink, on_accent, veil, Tint};
 use crate::voice::{self, Voice};
+use crate::os;
 use std::hash::{Hash, Hasher};
 
 /// Writing in four strengths, and two tones of the accent.
@@ -363,10 +364,17 @@ impl App {
         let st = s.state(self.lang);
         // What runs stands at the right, and always leaves room for the buttons there, so that nothing jumps.
         let mut room = room;
+        let mut right = r.right() - 20.0 - buttons;
+        if let Some(f) = s.full.filter(|_| self.cfg.context && k > 0.0 && r.w > 420.0) {
+            self.b.alpha = o * (1.0 - m);
+            right -= self.fullness(&id, f, right, cy) + 14.0;
+            self.b.alpha = o;
+            room = room.min(right - left - 24.0);
+        }
         if !line && !s.runs.is_empty() {
             let from = left + 24.0 + w + 10.0 + self.t.width(&self.b, &st, 14.0, 420).min(130.0) + 26.0;
             self.b.alpha = o * shown;
-            let x = self.runs(s, from, r.right() - 20.0 - buttons, cy, false);
+            let x = self.runs(s, from, right, cy, false);
             self.b.alpha = o;
             room = room.min(x - 14.0 - left - 24.0);
         }
@@ -388,6 +396,27 @@ impl App {
             self.ask.rim(&mut self.b, r, 24.0, self.cfg.glow);
         }
         self.b.alpha = 1.0;
+    }
+    /// How full the memory of an agent is: a ring and the share, and under the mouse the tokens. Returns its width.
+    fn fullness(&mut self, id: &str, f: crate::context::Full, right: f32, cy: f32) -> f32 {
+        let act = Act::Full(id.into());
+        let k = self.warm(&act);
+        let (p, high) = (f.percent(), f.percent() >= 80);
+        let (short, long) = (format!("{p} %"), f.tokens().unwrap_or(format!("{p} %")));
+        let (a, b) = (self.t.width(&self.b, &short, 13.5, 600), self.t.width(&self.b, &long, 13.5, 600));
+        let w = a + (b - a) * k.clamp(0.0, 1.0);
+        let x = right - w;
+        let (old, c) = (self.b.alpha, if high { warning() } else { mix(t3(), t1(), k) });
+        self.b.ring(Rect::new(x - 23.0, cy - 8.0, 16.0, 16.0), 2.0, p as f32 / 100.0, if high { rgb(0xff5148, 1.0) } else { mix(t2(), theme::glow(0x3d8bff, 1.0), k) }, veil(0.14));
+        for (t, o) in [(&short, 1.0 - k), (&long, k)] {
+            if o > 0.02 {
+                self.b.alpha = old * o.clamp(0.0, 1.0);
+                self.txt(x, cy, t, 13.5, 600, c);
+            }
+        }
+        self.b.alpha = old;
+        self.hot(Rect::new(x - 28.0, cy - 14.0, w + 34.0, 28.0), act);
+        w + 23.0
     }
     // While sessions are being painted they are out of `self`, so these two use the order instead.
     fn sessions_number(&self, id: &str) -> Option<usize> {
@@ -784,6 +813,14 @@ impl App {
             self.mid(r.cx(), r.cy(), self.lang.t(T::boost_undo), 14.0, 600, mix(t2(), t1(), k));
             self.hot(r, act);
         }
+        for (i, (bx, bw, text)) in self.pills.clone().into_iter().enumerate() {
+            let act = Act::Quick(i);
+            let k = self.warm(&act);
+            let r = Rect::new(x + 12.0 + bx, y + 11.0, bw, 32.0);
+            self.b.boxed(r, 16.0, veil(0.07 + 0.08 * k));
+            self.mid(r.cx(), r.cy(), &text, 14.0, 420, mix(t2(), t1(), k));
+            self.hot(r, act);
+        }
         // Buttons and the text itself
         let boosting = self.boosting();
         let by = f.bottom() - 28.0;
@@ -1040,7 +1077,17 @@ impl App {
     pub fn card_rows(&mut self, c: &Card) -> Vec<Row> {
         let l = self.lang;
         match c {
-            Card::Plus => vec![item(icons::CLIP, l.t(T::attach), Act::Attach), item(icons::PICTURE, l.t(T::make), Act::Make)],
+            Card::Plus => {
+                let mut v = vec![item(icons::CLIP, l.t(T::attach), Act::Attach), item(icons::PICTURE, l.t(T::make), Act::Make)];
+                let shown = self.pills.len();
+                if shown < self.cfg.quick.len() && self.focused().is_some_and(|s| !s.raw() && !s.asks()) {
+                    v.push(Row::Title(String::new()));
+                    v.extend(self.cfg.quick.iter().enumerate().skip(shown).filter(|q| !q.1.label().is_empty()).map(|(i, q)| item(icons::BOLT, q.label(), Act::Quick(i))));
+                    v.push(Row::Title(String::new()));
+                }
+                v.push(item(icons::BOLT, l.t(T::quick), Act::QuickPage));
+                v
+            }
             Card::Sources => pictures::SOURCES
                 .iter()
                 .map(|(id, name, logo)| Row::Item {
@@ -1089,15 +1136,15 @@ impl App {
                     }
                 }
                 for d in dirs {
-                    let name = d.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("/").to_string();
+                    let name = Some(os::last(&d)).filter(|n| !n.is_empty()).unwrap_or("/").to_string();
                     let mut sub = match d.strip_prefix(&home) {
                         Some(r) => format!("~{r}"),
                         None => d.clone(),
                     };
                     // Of a long path the end says more than the start.
                     while self.t.width(&self.b, &sub, 13.0, 420) > 290.0 {
-                        let Some((_, rest)) = sub.trim_start_matches("…/").split_once('/').filter(|r| r.1.contains('/')) else { break };
-                        sub = format!("…/{}", rest.trim_start_matches('/'));
+                        let Some((_, rest)) = sub.trim_start_matches("…/").trim_start_matches(os::SEPARATORS).split_once(os::SEPARATORS).filter(|r| r.1.contains(os::SEPARATORS)) else { break };
+                        sub = format!("…/{}", rest.trim_start_matches(os::SEPARATORS));
                     }
                     v.push(Row::Item { icon: None, logo: None, sub: if d == home { String::new() } else { sub }, text: if d == home { l.t(T::home).into() } else { name }, right: String::new(), tick: d == *cwd, act: Act::In(d) });
                 }
