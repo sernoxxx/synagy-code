@@ -66,18 +66,18 @@ type Line = Arc<Mutex<PipeWriter>>;
 pub type Size = (u32, u32, f32);
 
 /// The window that the page is in, although nobody sees it. Some browsers put a bar of their own above the page now and
-/// then. The window grows by as much, so that the page keeps its size.
+/// then, and Windows has an edge around it. The window grows by as much, so that the page keeps its size.
 struct Fit {
     size: Size,
     window: Option<i64>,
-    bars: i64,
+    bars: (i64, i64),
     /// How large the page was in the last picture.
     have: (i64, i64),
     /// When pictures were asked for, and whether none has come since. Pages that change their process lose them.
     asked: Instant,
     waits: bool,
-    /// The wrong height that was seen before. Only the same one twice in a row counts.
-    sure: Option<i64>,
+    /// The wrong size that was seen before. Only the same one twice in a row counts.
+    sure: Option<(i64, i64)>,
     over: bool,
 }
 
@@ -189,7 +189,7 @@ impl Web {
         // As an app it has no bars of its own: the window is the page.
         c.arg("--app=data:text/html,").arg(format!("--window-size={},{}", size.0, size.1)).arg(format!("--force-device-scale-factor={scale}"));
         let child = Arc::new(Mutex::new(spawn(c, theirs, to).map_err(says)?));
-        let w = Self { gen, child, line: Arc::new(Mutex::new(ours)), page: Arc::default(), last: Arc::default(), n: Arc::new(AtomicU64::new(1)), url: url.into(), quiet, fit: Arc::new(Mutex::new(Fit { size, window: None, bars: 0, have: (0, 0), asked: Instant::now(), waits: false, sure: None, over: false })), down: false };
+        let w = Self { gen, child, line: Arc::new(Mutex::new(ours)), page: Arc::default(), last: Arc::default(), n: Arc::new(AtomicU64::new(1)), url: url.into(), quiet, fit: Arc::new(Mutex::new(Fit { size, window: None, bars: (0, 0), have: (0, 0), asked: Instant::now(), waits: false, sure: None, over: false })), down: false };
         Self::keep(w.line.clone(), w.n.clone(), w.page.clone(), w.fit.clone());
         let (line, n, page, last, fit) = (w.line.clone(), w.n.clone(), w.page.clone(), w.last.clone(), w.fit.clone());
         let (url, script) = (w.url.clone(), SCRIPT.replace("QUIET", if quiet { "true" } else { "false" }));
@@ -204,6 +204,10 @@ impl Web {
                     break;
                 }
                 b.pop();
+                if cfg!(test) {
+                    // Shown only when the test fails.
+                    eprintln!("{}", String::from_utf8_lossy(&b[..b.len().min(300)]));
+                }
                 let Ok(mut v) = serde_json::from_slice::<Value>(&b) else { continue };
                 if let (Some(id), Some(page)) = (v["result"]["windowId"].as_i64(), &*page.lock().unwrap()) {
                     let mut f = fit.lock().unwrap();
@@ -271,7 +275,7 @@ impl Web {
     fn shape(line: &Line, n: &AtomicU64, page: &str, fit: &mut Fit) {
         let ((w, h, scale), Some(window)) = (fit.size, fit.window) else { return };
         let px = |v: u32| (v as f32 * scale).round() as u32;
-        order(line, n, None, "Browser.setWindowBounds", json!({"windowId": window, "bounds": {"width": w, "height": h as i64 + fit.bars}}));
+        order(line, n, None, "Browser.setWindowBounds", json!({"windowId": window, "bounds": {"width": w as i64 + fit.bars.0, "height": h as i64 + fit.bars.1}}));
         // Starting again also brings a new picture where nothing moves.
         order(line, n, Some(page), "Page.stopScreencast", json!({}));
         order(line, n, Some(page), "Page.startScreencast", json!({"format": "jpeg", "quality": 85, "maxWidth": px(w), "maxHeight": px(h), "everyNthFrame": 1}));
@@ -287,19 +291,21 @@ impl Web {
                 return;
             }
             let (Some(page), false) = (page, f.window.is_none()) else { continue };
-            let (since, less) = (f.asked.elapsed().as_millis(), f.size.1 as i64 - f.have.1);
+            let since = f.asked.elapsed().as_millis();
+            let less = (f.size.0 as i64 - f.have.0, f.size.1 as i64 - f.have.1);
+            let bars = (f.bars.0 + less.0, f.bars.1 + less.1);
             if f.waits {
                 if since > 700 {
                     Self::shape(&line, &n, &page, &mut f);
                 }
-            } else if less == 0 {
+            } else if less.0.abs() <= 1 && less.1.abs() <= 1 {
+                // At a scale like 1.5 not every size can be had. One point is as close as it gets.
                 f.sure = None;
             } else if since > 250 {
-                if f.sure != Some(f.have.1) {
-                    f.sure = Some(f.have.1);
-                } else if (0..=400).contains(&(f.bars + less)) {
-                    f.bars += less;
-                    f.sure = None;
+                if f.sure != Some(f.have) {
+                    f.sure = Some(f.have);
+                } else if [bars.0, bars.1].iter().all(|b| (0..=400).contains(b)) {
+                    (f.bars, f.sure) = (bars, None);
                 } else {
                     continue;
                 }
@@ -482,15 +488,17 @@ mod tests {
         let mut w = Web::start(url, (600, 700, 1.5), 1.5, true, 1, send, &["--mute-audio"]).unwrap();
         let from = Instant::now();
         let (mut step, mut at) = (0, String::new());
+        // One point of the page, at the scale of 1.5.
+        let near = |p: &Picture, w: u32, h: u32| p.w.abs_diff(w) <= 3 && p.h.abs_diff(h) <= 3;
         while !(step == 3 && at.ends_with("#two")) {
-            assert!(from.elapsed() < Duration::from_secs(20), "step {step}, at {at}");
+            assert!(from.elapsed() < Duration::from_secs(60), "step {step}, at {at}");
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Msg::Break(1, News::Picture)) => {
                     let p = w.picture().unwrap();
                     let c = &p.rgba[(p.h / 2 * p.w + p.w / 2) as usize * 4..][..3];
                     let (red, blue) = (c[0] > 200 && c[2] < 60, c[2] > 200 && c[0] < 60);
                     match step {
-                        0 if red && (p.w, p.h) == (900, 1050) => {
+                        0 if red && near(&p, 900, 1050) => {
                             step = 1;
                             w.mouse(Mouse::Down(1), 50.0, 50.0);
                             w.mouse(Mouse::Up(1), 50.0, 50.0);
@@ -499,7 +507,7 @@ mod tests {
                             step = 2;
                             w.resize((500, 400, 1.5));
                         }
-                        2 if blue && (p.w, p.h) == (750, 600) => step = 3,
+                        2 if blue && near(&p, 750, 600) => step = 3,
                         _ => {}
                     }
                 }

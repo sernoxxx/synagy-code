@@ -1,0 +1,23 @@
+<!-- {"title": "Run several Claude Code and Codex sessions at once", "short": "Several agents at once", "description": "How to run Claude Code, Codex and OpenCode side by side: a folder for each agent, sessions that outlive the window, and seeing who is waiting for you."} -->
+<p class="lead">One coding agent in a terminal is easy. With three or four, two of them edit the same file, one waits twenty minutes for a yes, and a closed window ends a long task. Three habits prevent that.</p>
+
+<h2>Give every agent a folder of its own</h2>
+<p>Two agents in the same folder overwrite each other's changes. Git can check out a second branch beside the first one, and both share one history:</p>
+<pre><code>git worktree add ../shop-login -b login
+cd ../shop-login
+claude</code></pre>
+<p>When the work is merged, <code>git worktree remove ../shop-login</code> cleans up. Files that Git does not know, such as <code>.env</code> or installed packages, are not copied, so each folder needs its own.</p>
+
+<h2>Keep sessions alive without their window</h2>
+<p>An agent that was started in a terminal tab ends with that tab. A terminal multiplexer runs it in the background instead. With tmux:</p>
+<pre><code>tmux new -s login      # start a named session
+# Ctrl-b d leaves it, and the agent goes on
+tmux attach -t login   # come back later</code></pre>
+<p>If a session did end, <code>claude --resume</code> and <code>codex resume</code> list earlier conversations and continue one of them.</p>
+
+<h2>Know who is waiting</h2>
+<p>This is where most of the time gets lost. An agent works, asks something, or is done, and from the outside all tabs look the same. <a href="/guides/claude-code-notifications">Notifications</a> help with a single agent. With several, you also want to see all of them at a glance.</p>
+
+<h2>All of it in one window</h2>
+<p>Synagy Code does these things for you. One session stands large in front, and the others run small beside it. A ring turns while an agent works, a <strong>?</strong> lights up when it asks, and a <strong>1</strong> says that it is done. The answers to a question are buttons, so you can reply without leaving the session you are in. <code>Tab</code> goes to the next one that waits. Close the window, and the agents go on.</p>
+<p>It runs the real programs, so your sign-in, your settings and your commands stay as they are. The folders are still up to you: worktrees work well with it.</p>

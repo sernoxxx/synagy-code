@@ -100,9 +100,12 @@ impl Main {
             attr = WindowAttributesExtWayland::with_name(attr, "synagy-code", "");
             attr = WindowAttributesExtX11::with_name(attr, "synagy-code", "synagy-code");
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             attr = attr.with_theme(Some(winit::window::Theme::Dark));
+        }
+        #[cfg(windows)]
+        {
             // Windows does not make it smaller by itself where the screen has no room for it.
             if let Some(m) = el.primary_monitor() {
                 let (room, scale) = (m.size(), m.scale_factor());
