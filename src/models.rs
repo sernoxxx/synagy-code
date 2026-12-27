@@ -1,7 +1,7 @@
 //! The model and the effort of an agent: what it offers, what a session uses, and how to change it. Every agent has
 //! its own way for each of these, and all of them stand here.
 
-use crate::herdr::{Herdr, Msg, Send};
+use crate::host::{Host, Msg, Send};
 use crate::runs::Agents;
 use crate::{config, context, limits};
 use crate::context::Full;
@@ -168,7 +168,7 @@ fn hermes_list(set: &str, list: &Value) -> Vec<Model> {
 
 // ── What a session uses ──
 
-pub fn watch(h: Herdr, agents: Agents, lists: Lists, send: Send) {
+pub fn watch(h: Host, agents: Agents, lists: Lists, send: Send) {
     std::thread::spawn(move || {
         let mut last: HashMap<String, Used> = HashMap::new();
         let mut notes: HashMap<String, Notes> = HashMap::new();
@@ -189,7 +189,7 @@ pub fn watch(h: Herdr, agents: Agents, lists: Lists, send: Send) {
                 } else {
                     let list = of(&lists, agent);
                     let t = if list.is_empty() { String::new() } else { screen(&h, &id) };
-                    let own = if agent == "codex" { records.entry(id.clone()).or_default().look(|| context::record(&pids(&h, &id))) } else { None };
+                    let own = if agent == "codex" { records.entry(id.clone()).or_default().look(|| context::record(&h.front(&id).unwrap_or_default())) } else { None };
                     (on_screen(&t, &list), own.or_else(|| context::on_screen(&t)))
                 };
                 if fulls.get(&id) != full.as_ref() {
@@ -213,14 +213,14 @@ pub fn of(lists: &Lists, agent: &str) -> Vec<Model> {
     lists.lock().unwrap().get(agent).map_or(vec![], |l| l.1.clone())
 }
 
-fn screen(h: &Herdr, id: &str) -> String {
-    h.ask("pane.read", json!({"pane_id": id, "source": "visible"})).ok().and_then(|v| v["read"]["text"].as_str().map(String::from)).unwrap_or_default()
+fn screen(h: &Host, id: &str) -> String {
+    h.screen(id)
 }
 
-/// The processes that stand in front in a session.
-fn pids(h: &Herdr, id: &str) -> Vec<i64> {
-    let v = h.ask("pane.process_info", json!({"pane_id": id})).unwrap_or_default();
-    v["process_info"]["foreground_processes"].as_array().map_or(vec![], |l| l.iter().filter_map(|p| p["pid"].as_i64()).collect())
+/// The number of the conversation that Claude Code has open in this process.
+pub fn conversation(pid: i32) -> Option<String> {
+    let me: Value = serde_json::from_str(&std::fs::read_to_string(claude_dir().join(format!("sessions/{pid}.json"))).ok()?).ok()?;
+    me["sessionId"].as_str().map(String::from)
 }
 
 /// Most agents show it at the foot of their screen: "Gemini Neon · low", "GPT-6-Luna high fast · ~/app".
@@ -245,7 +245,7 @@ fn on_screen(t: &str, list: &[Model]) -> Option<Used> {
 /// Claude Code writes the model and the effort of every answer into the record of a conversation.
 #[derive(Default)]
 struct Notes {
-    pid: Option<(i64, Instant)>,
+    pid: Option<(i32, Instant)>,
     file: PathBuf,
     read: u64,
     model: String,
@@ -262,14 +262,12 @@ fn claude_dir() -> PathBuf {
 }
 
 impl Notes {
-    fn look(&mut self, h: &Herdr, id: &str) -> Option<Used> {
+    fn look(&mut self, h: &Host, id: &str) -> Option<Used> {
         if self.pid.is_none_or(|p| p.1.elapsed() > Duration::from_secs(15)) {
-            let v = h.ask("pane.process_info", json!({"pane_id": id})).ok()?;
-            self.pid = Some((v["process_info"]["foreground_process_group_id"].as_i64()?, Instant::now()));
+            self.pid = Some((*h.front(id)?.first()?, Instant::now()));
         }
         let dir = claude_dir();
-        let me: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("sessions/{}.json", self.pid?.0))).ok()?).ok()?;
-        let name = format!("{}.jsonl", me["sessionId"].as_str()?);
+        let name = format!("{}.jsonl", conversation(self.pid?.0)?);
         if !self.file.ends_with(&name) {
             // A new conversation goes on with what was picked before.
             match std::fs::read_dir(dir.join("projects")).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.is_file()) {
@@ -373,13 +371,13 @@ fn saved(set: &Value, name: &str) -> String {
 static TURN: Mutex<()> = Mutex::new(());
 
 /// Gives a session another model, another effort or both. `whole` says that the model changes too.
-pub fn change(h: &Herdr, id: &str, agent: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
+pub fn change(h: &Host, id: &str, agent: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let say = |t: String| h.ask("agent.prompt", json!({"target": id, "text": t})).map(|_| ());
+    let say = |t: String| h.ask("prompt", json!({"id": id, "text": t})).map(|_| ());
     match agent {
         "claude" => {
             // While it asks whether to switch, Enter would say yes.
-            let asks = |h: &Herdr| ["Switch model?", "Change effort level?"].iter().any(|q| screen(h, id).lines().any(|l| l.trim() == *q));
+            let asks = |h: &Host| ["Switch model?", "Change effort level?"].iter().any(|q| screen(h, id).lines().any(|l| l.trim() == *q));
             let from = Instant::now();
             while asks(h) {
                 if from.elapsed() > Duration::from_secs(30) {
@@ -407,9 +405,9 @@ pub fn change(h: &Herdr, id: &str, agent: &str, m: &Model, effort: &str, whole: 
 
 /// OpenCode has no command for it. Its own list is opened, and the row picked that really is this model:
 /// the first one it finds may be a newer version.
-fn by_hand(h: &Herdr, id: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
-    let put = |t: &str| h.ask("pane.send_text", json!({"pane_id": id, "text": t}));
-    let press = |k: &[&str]| h.ask("pane.send_keys", json!({"pane_id": id, "keys": k}));
+fn by_hand(h: &Host, id: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
+    let put = |t: &str| h.ask("text", json!({"id": id, "text": t}));
+    let press = |k: &[&str]| h.ask("keys", json!({"id": id, "keys": k}));
     let wait = |ok: &dyn Fn(&str) -> bool| {
         (0..30).any(|_| {
             std::thread::sleep(Duration::from_millis(100));

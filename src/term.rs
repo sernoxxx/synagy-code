@@ -1,4 +1,4 @@
-//! A terminal screen as herdr sends it: absolute moves, colours, text. herdr does the real emulation,
+//! A terminal screen as the server sends it: absolute moves, colours, text. The server does the real emulation,
 //! so this only needs to understand the small set of sequences in its frames.
 
 use std::collections::hash_map::DefaultHasher;

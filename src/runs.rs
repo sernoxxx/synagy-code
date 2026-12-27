@@ -1,8 +1,8 @@
 //! What an agent has running: the commands it started that have not ended yet, and since when. They are found in the
 //! list of processes, so this works for every agent and for commands that run on in the background.
 
-use crate::herdr::{Herdr, Msg, Send};
-use serde_json::json;
+use crate::host::{Host, Msg, Send};
+use crate::procs::{args, table, uptime, Proc};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,16 +26,10 @@ const SHORT: f64 = 2.0;
 /// What an agent starts within its first seconds are its own helpers.
 const OPENING: f64 = 3.0;
 
-struct Proc {
-    parent: i32,
-    /// Seconds after the start of the computer.
-    start: f64,
-}
-
-pub fn watch(h: Herdr, agents: Agents, send: Send) {
+pub fn watch(h: Host, agents: Agents, send: Send) {
     std::thread::spawn(move || {
         let boot = std::time::UNIX_EPOCH.elapsed().map_or(0.0, |d| d.as_secs_f64()) - uptime();
-        // The first process of each agent, and when herdr was asked for it.
+        // The first process of each agent, and when the server was asked for it.
         let mut roots: HashMap<String, (i32, Instant)> = HashMap::new();
         let mut last: Vec<(String, Vec<Run>)> = vec![];
         loop {
@@ -47,8 +41,7 @@ pub fn watch(h: Herdr, agents: Agents, send: Send) {
             for (id, agent) in list {
                 let known = roots.get(&id).filter(|r| all.contains_key(&r.0) && r.1.elapsed() < Duration::from_secs(15)).map(|r| r.0);
                 let root = known.or_else(|| {
-                    let v = h.ask("pane.process_info", json!({"pane_id": id})).ok()?;
-                    let pid = v["process_info"]["foreground_process_group_id"].as_i64()? as i32;
+                    let pid = *h.front(&id)?.first()?;
                     roots.insert(id.clone(), (pid, Instant::now()));
                     Some(pid)
                 });
@@ -63,63 +56,6 @@ pub fn watch(h: Herdr, agents: Agents, send: Send) {
             }
         }
     });
-}
-
-use list::{args, table, uptime};
-
-/// The list of processes: when they started, who started them, and with which words.
-#[cfg(unix)]
-mod list {
-    use super::{HashMap, Proc};
-
-    pub fn uptime() -> f64 {
-        std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split(' ').next()?.parse().ok()).unwrap_or(0.0)
-    }
-
-    pub fn table() -> HashMap<i32, Proc> {
-        let Ok(dir) = std::fs::read_dir("/proc") else { return HashMap::new() };
-        dir.flatten()
-            .filter_map(|e| {
-                let pid: i32 = e.file_name().to_str()?.parse().ok()?;
-                Some((pid, stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?))
-            })
-            .collect()
-    }
-
-    /// The name in brackets may contain anything, so reading starts after its last bracket.
-    pub fn stat(t: &str) -> Option<Proc> {
-        let f: Vec<&str> = t.rsplit_once(')')?.1.split_whitespace().collect();
-        // Times are in hundredths of a second for every program, whatever the kernel uses itself.
-        (f.first()? != &"Z").then_some(Proc { parent: f.get(1)?.parse().ok()?, start: f.get(19)?.parse::<f64>().ok()? / 100.0 })
-    }
-
-    pub fn args(pid: i32) -> Vec<String> {
-        let b = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        b.split(|c| *c == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
-    }
-}
-#[cfg(windows)]
-mod list {
-    use super::{HashMap, Proc};
-    use std::sync::Mutex;
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-
-    static ALL: Mutex<Option<System>> = Mutex::new(None);
-
-    /// Here all times count from 1970.
-    pub fn uptime() -> f64 {
-        std::time::UNIX_EPOCH.elapsed().map_or(0.0, |d| d.as_secs_f64())
-    }
-    pub fn table() -> HashMap<i32, Proc> {
-        let mut all = ALL.lock().unwrap();
-        let s = all.get_or_insert_with(System::new);
-        s.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet));
-        s.processes().iter().map(|(pid, p)| (pid.as_u32() as i32, Proc { parent: p.parent().map_or(0, |p| p.as_u32() as i32), start: p.start_time() as f64 })).collect()
-    }
-    pub fn args(pid: i32) -> Vec<String> {
-        let all = ALL.lock().unwrap();
-        all.as_ref().and_then(|s| s.process(Pid::from_u32(pid as u32))).map_or(vec![], |p| p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect())
-    }
 }
 
 fn base(p: &str) -> &str {
@@ -308,7 +244,5 @@ npm run dev' && pwd -P >| /tmp/claude-1-cwd"#;
         let _ = c.kill();
         let _ = c.wait();
         assert!(runs.iter().any(|r| r.text == what && r.pid == c.id() as i32));
-        #[cfg(unix)]
-        assert!(list::stat("7 (a) b) Z 1 2").is_none());
     }
 }

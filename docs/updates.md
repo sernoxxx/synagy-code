@@ -4,6 +4,6 @@ A button next to the plus appears when there is a new version, on GitHub or beca
 
 It looks for a new version every half an hour by reading the version number of the [latest release](https://github.com/sernoxxx/synagy-code/releases/latest).
 
-On Windows the window closes and the new version opens in the same place.
+On macOS and Windows the window closes and the new version opens in the same place.
 
-The agents run in the herdr server, which Synagy Code starts apart from itself and from the terminal it was started in. Closing either of them stops no agent. Ending `herdr` in a task manager does.
+The agents run in a server of their own, `scode server`, which Synagy Code starts apart from itself and from the terminal it was started in. Closing either of them stops no agent. `scode --stop` does, and so does ending `scode server` in a task manager. The server stays on the version it was started with until all sessions are closed.

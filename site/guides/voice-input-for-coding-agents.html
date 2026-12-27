@@ -1,0 +1,28 @@
+<!-- {"title": "Voice input for Claude Code and Codex, also offline", "short": "Voice input", "description": "Dictate to Claude Code with /voice, or to any coding agent with a speech model that runs on your own computer. What each way needs and where your voice goes."} -->
+<p class="lead">A bug is explained faster than it is typed. There are three ways to talk to a coding agent. They differ in where your voice goes and which agents they work with.</p>
+
+<h2>Built into Claude Code: /voice</h2>
+<p><code>/voice</code> switches dictation on. Hold the space bar and speak, or use <code>/voice tap</code> to start and stop with one press each. It costs nothing of your limits. Three things to know:</p>
+<ul>
+<li>The recording goes to Anthropic, where it is written down.</li>
+<li>You have to be signed in with a Claude account. With an API key, Bedrock and similar services it is not available.</li>
+<li>It only works in Claude Code, and not over SSH.</li>
+</ul>
+
+<h2>Dictation for the whole system</h2>
+<p>macOS and Windows have dictation built in, and there are programs for all systems that run a model such as Whisper or Parakeet. They write into any window, also into a terminal. Look at what you get before you press Enter: a line break in the wrong place sends half a message.</p>
+
+<h2>In the message field of Synagy Code</h2>
+<p>Click the microphone or press <code>Alt</code> <code>V</code>, speak, and click again. The words land in the message field, where you can change them before you send them to the agent, whichever one it is. You choose who writes them down:</p>
+<ul>
+<li><strong>A model on your computer.</strong> NVIDIA's Parakeet v3 knows 25 European languages and runs on the processor. It is a download of 530 MB, and your voice stays with you.</li>
+<li><strong>A service with your key:</strong> OpenRouter, OpenAI, Groq or Deepgram.</li>
+</ul>
+
+<h2>How to speak to an agent</h2>
+<ul>
+<li>Say the goal first, then the details.</li>
+<li>Names of files and functions are often heard wrong. Type those.</li>
+<li>Say how you will know that it works. The agent can then check it itself.</li>
+<li>Speech is long and jumps around. <a href="/guides/better-prompts-for-coding-agents">Tidy it up</a> before it goes out, or let a small model do that.</li>
+</ul>

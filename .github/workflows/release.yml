@@ -13,10 +13,14 @@ jobs:
           # An older Linux, so that the program starts on older ones too.
           - { on: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: synagy-code-linux-x86_64 }
           - { on: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, name: synagy-code-linux-aarch64 }
+          - { on: macos-latest, target: aarch64-apple-darwin, name: synagy-code-macos-aarch64 }
+          - { on: macos-latest, target: x86_64-apple-darwin, name: synagy-code-macos-x86_64 }
           - { on: windows-latest, target: x86_64-pc-windows-msvc, name: synagy-code-windows-x86_64, flags: -C target-feature=+crt-static }
     runs-on: ${{ matrix.on }}
     env:
       RUSTFLAGS: ${{ matrix.flags }}
+      # The oldest macOS it runs on. It stands in assets/Info.plist too.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
       - name: The tag fits the version

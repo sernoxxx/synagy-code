@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+- Synagy Code runs on macOS, on Apple silicon and Intel.
+- It stands on its own: the sessions run in a server that is part of the program, and herdr is no longer needed. Sessions that are open in herdr stay there.
+- After a restart of the computer the sessions open again. Claude Code and Codex go on with the same conversation.
+- `scode --stop` ends all sessions and the server.
+- The limits speak the language of the window, also when a command of your own prints them in another one.
+
 ## 0.4.1
 
 - The agent's own input box stays out of sight. An agent that is interrupted puts the message back there: it now comes back into the text field, and is no longer sent along with the next message.

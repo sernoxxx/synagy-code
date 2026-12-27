@@ -1081,7 +1081,7 @@ impl App {
             v.push(self.options(T::write_in, vec![("English".into(), Pick::English(true), b.english), (l.t(T::as_typed).into(), Pick::English(false), !b.english)]));
         }
         v.push(Row::Input { text: l.t(T::wishes).into(), f: Field::Wishes, hint: l.t(T::wishes_hint).into() });
-        v.push(Row::Input { text: l.t(T::names).into(), f: Field::Names, hint: "Synagy Code, herdr".into() });
+        v.push(Row::Input { text: l.t(T::names).into(), f: Field::Names, hint: "Synagy Code, Tauri".into() });
         v
     }
 

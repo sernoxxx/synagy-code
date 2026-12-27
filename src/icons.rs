@@ -34,7 +34,7 @@ pub const DOWN: &str = "M6 9.5 L12 15.5 L18 9.5";
 pub const UPDATE: &str = "M12 4 L12 15.5 M6.5 10 L12 15.5 L17.5 10 M5 20 L19 20";
 pub const TERMINAL: &str = "M5 7 L10 12 L5 17 M12.5 17 L19 17";
 
-/// Logo of an agent by the name herdr gives it.
+/// Logo of an agent by its name.
 pub fn logo(agent: &str) -> Option<&'static str> {
     Some(match agent {
         "claude" => LOGO_CLAUDE,

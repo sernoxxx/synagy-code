@@ -1,0 +1,138 @@
+//! The server as a whole: the real program, a real shell, and the same socket that the window uses.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+#[cfg(windows)]
+use uds_windows::UnixStream;
+
+struct Server {
+    home: PathBuf,
+    child: Child,
+}
+impl Server {
+    fn start(home: &Path) -> Self {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_scode"));
+        c.args(["server", "--session", "t"]).stdin(Stdio::null()).stdout(Stdio::null());
+        for k in ["XDG_STATE_HOME", "HOME", "LOCALAPPDATA", "ZDOTDIR"] {
+            c.env(k, home);
+        }
+        #[cfg(unix)]
+        c.env("SHELL", "/bin/sh");
+        let s = Self { home: home.into(), child: c.spawn().unwrap() };
+        until("the server answers", || s.line().is_some());
+        s
+    }
+    fn socket(&self) -> PathBuf {
+        let mut todo = vec![self.home.clone()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                match e.file_name().to_str() {
+                    Some("t.sock") => return e.path(),
+                    _ if e.path().is_dir() => todo.push(e.path()),
+                    _ => {}
+                }
+            }
+        }
+        self.home.join("none")
+    }
+    fn line(&self) -> Option<UnixStream> {
+        UnixStream::connect(self.socket()).ok()
+    }
+    fn ask(&self, method: &str, params: Value) -> Value {
+        let mut l = self.line().unwrap();
+        writeln!(l, "{}", json!({"method": method, "params": params})).unwrap();
+        let mut t = String::new();
+        BufReader::new(l).read_line(&mut t).unwrap();
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert!(v["error"].is_null(), "{method}: {v}");
+        v["result"].clone()
+    }
+    fn screen(&self, id: &str) -> String {
+        self.ask("screen", json!({"id": id})).as_str().unwrap().into()
+    }
+    fn list(&self) -> Vec<Value> {
+        let mut l = self.line().unwrap();
+        writeln!(l, "{}", json!({"method": "watch"})).unwrap();
+        let mut t = String::new();
+        BufReader::new(l).read_line(&mut t).unwrap();
+        serde_json::from_str(&t).unwrap()
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn until(what: &str, mut is: impl FnMut() -> bool) {
+    let from = Instant::now();
+    while !is() {
+        assert!(from.elapsed() < Duration::from_secs(30), "waited too long until {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_session_lives_in_the_server() {
+    // Short, because the path of a socket must not be long.
+    let base = if cfg!(windows) { std::env::temp_dir() } else { "/tmp".into() };
+    let home = base.join(format!("scode-test-{}", std::process::id()));
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut s = Server::start(&home);
+
+    // A command runs in the folder that was asked for, and the session shows what it writes.
+    let id: String = s.ask("create", json!({"cwd": work, "run": "echo one-$((40+2))"})).as_str().unwrap().into();
+    until("the command has run", || s.screen(&id).contains("one-42"));
+    let there = |p: &Value| Path::new(p["cwd"].as_str().unwrap()).file_name().is_some_and(|n| n == "work");
+    until("the folder is known", || s.list().iter().any(|p| p["id"] == id.as_str() && there(p)));
+
+    // A window sees it, writes into it and changes its size.
+    let mut l = s.line().unwrap();
+    writeln!(l, "{}", json!({"method": "attach", "params": {"id": id, "cols": 70, "rows": 20}})).unwrap();
+    let mut from = BufReader::new(l.try_clone().unwrap());
+    let mut frame = move || {
+        let mut head = String::new();
+        from.read_line(&mut head).unwrap();
+        let n: Vec<usize> = head.split_whitespace().map(|n| n.parse().unwrap()).collect();
+        let mut b = vec![0; n[2]];
+        from.read_exact(&mut b).unwrap();
+        ((n[0], n[1]), String::from_utf8(b).unwrap())
+    };
+    let (size, text) = frame();
+    assert!(size == (70, 20) && text.contains("one-42"), "{size:?} {text:?}");
+    // "echo two-$((1+1))" and Enter.
+    writeln!(l, "{}", json!({"keys": "ZWNobyB0d28tJCgoMSsxKSkN"})).unwrap();
+    until("the window sees the answer", || frame().1.contains("two-2"));
+    writeln!(l, "{}", json!({"size": [90, 25]})).unwrap();
+    until("the size is another one", || frame().0 == (90, 25));
+    drop(l);
+
+    // A text of several lines goes in and is sent.
+    s.ask("prompt", json!({"id": id, "text": "echo three-$((1+2))"}));
+    until("the message was sent", || s.screen(&id).contains("three-3"));
+
+    // The computer goes off without a word, and the session is there again afterwards, in its folder.
+    let kept = || s.socket().with_file_name("t.json");
+    until("it is written down", || std::fs::read_to_string(kept()).is_ok_and(|t| t.contains(&id)));
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    drop(s);
+    let mut s = Server::start(&home);
+    until("the session is back", || s.list().iter().any(|p| p["id"] == id.as_str() && there(p)));
+
+    // The shell ends, and so does the session. The last one gone, the server stops when it is told to.
+    s.ask("text", json!({"id": id, "text": "exit\r"}));
+    until("the session is gone", || s.list().is_empty());
+    s.ask("stop", json!({}));
+    until("the server is gone", || s.child.try_wait().unwrap().is_some());
+    assert!(!s.socket().exists());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -2,7 +2,7 @@
 
 use crate::app::*;
 use crate::gfx::{fade, mix, rgb, Rgba, Shine};
-use crate::herdr::Status;
+use crate::host::Status;
 use crate::icons;
 use crate::lang::{Lang, T};
 use crate::pictures;
@@ -201,13 +201,12 @@ impl App {
     fn nothing(&mut self) {
         let (cx, cy) = (self.w / 2.0, self.h / 2.0 - 20.0);
         let (a, b) = match self.offline.as_deref() {
-            Some("missing") => (T::no_herdr, T::no_herdr_2),
             Some(_) => (T::offline, T::empty_2),
             None if self.known => (T::empty, T::empty_2),
             None => return,
         };
         self.mid(cx, cy, self.lang.t(a), 22.0, 650, t1());
-        if self.offline.is_none() || b == T::no_herdr_2 {
+        if self.offline.is_none() {
             self.mid(cx, cy + 32.0, self.lang.t(b), 15.0, 420, t2());
         }
     }

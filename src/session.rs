@@ -1,6 +1,6 @@
-//! One session: what herdr knows about it, its screen, and where it is in the window.
+//! One session: what the server knows about it, its screen, and where it is in the window.
 
-use crate::herdr::{Live, Pane, Status};
+use crate::host::{Live, Pane, Status};
 use crate::lang::{Lang, T};
 use crate::models::Used;
 use crate::runs::Run;
@@ -184,37 +184,36 @@ impl Session {
         s
     }
     pub fn id(&self) -> &str {
-        &self.pane.pane_id
+        &self.pane.id
     }
-    /// The agent in this session: the name of the user's own, or what herdr recognised.
+    /// The agent in this session: the name of the user's own, or the one that was recognised.
     pub fn agent(&self) -> Option<&str> {
-        self.pane.tokens.get(crate::herdr::OWN).map(String::as_str).or(self.pane.agent.as_deref())
+        self.pane.own.as_deref().or(self.pane.agent.as_deref())
     }
     pub fn cwd(&self) -> &str {
-        self.pane.foreground_cwd.as_deref().or(self.pane.cwd.as_deref()).unwrap_or("/")
+        if self.pane.cwd.is_empty() { "/" } else { &self.pane.cwd }
     }
-    /// Takes over what herdr reports. Returns true when the state changed.
+    /// Takes over what the server reports. Returns true when the state changed.
     pub fn update(&mut self, p: Pane) -> bool {
-        let folder = p.foreground_cwd.as_deref().or(p.cwd.as_deref()).map(os::last).filter(|f| !f.is_empty()).unwrap_or("/").to_string();
+        let folder = Some(os::last(&p.cwd)).filter(|f| !f.is_empty()).unwrap_or("/").to_string();
         let own = |t: &str| {
             let l = t.trim().to_lowercase();
             // Titles that say nothing: the program's own name, a path, a shell prompt.
             let dull = ["claude", "claude code", "codex", "gemini", "antigravity", "opencode", "bash", "zsh", "fish"];
             l.len() > 2 && !dull.contains(&l.as_str()) && !l.contains('~') && !l.contains(os::SEPARATORS) && l != folder.to_lowercase()
         };
-        let title = p.title.as_deref().or(p.terminal_title_stripped.as_deref()).filter(|t| p.agent.is_some() && own(t));
-        self.name = p.label.as_deref().filter(|l| !l.is_empty()).or(title).map_or(folder.clone(), |t| t.trim().to_string());
-        let changed = p.agent_status != self.pane.agent_status || p.agent != self.pane.agent;
-        if p.agent_status != self.pane.agent_status {
-            if self.pane.agent_status == Status::Blocked {
+        self.name = if p.agent.is_some() && own(&p.title) { p.title.trim().to_string() } else { folder.clone() };
+        let changed = p.status != self.pane.status || p.agent != self.pane.agent;
+        if p.status != self.pane.status {
+            if self.pane.status == Status::Blocked {
                 self.unasked();
             }
             self.seen = false;
             self.pop.x = 0.4;
-            if p.agent_status != Status::Blocked {
+            if p.status != Status::Blocked {
                 self.question = None;
             }
-            if p.agent_status == Status::Working {
+            if p.status == Status::Working {
                 self.held = false;
             } else if self.busy() && !self.held {
                 self.picked = None;
@@ -231,14 +230,14 @@ impl Session {
         self.picked.as_ref().or(self.used.as_ref()).cloned().unwrap_or_default()
     }
     pub fn status(&self) -> Status {
-        match self.pane.agent_status {
+        match self.pane.status {
             _ if self.switch => Status::Blocked,
             Status::Done if self.seen => Status::Idle,
             s => s,
         }
     }
     pub fn busy(&self) -> bool {
-        self.pane.agent_status == Status::Working
+        self.pane.status == Status::Working
     }
     /// The question about a rewritten message that waits in the text field. It can be empty.
     pub fn waiting(&self) -> Option<String> {
@@ -304,7 +303,7 @@ impl Session {
         }
     }
     pub fn asks(&self) -> bool {
-        self.switch || self.pane.agent_status == Status::Blocked
+        self.switch || self.pane.status == Status::Blocked
     }
     /// Keys go straight to the terminal: plain shells, or when the user wants it.
     pub fn raw(&self) -> bool {

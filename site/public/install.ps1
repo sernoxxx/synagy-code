@@ -1,6 +1,5 @@
-# Installs Synagy Code for the current user, and herdr if it is missing. No Rust, no administrator.
+# Installs Synagy Code for the current user. No Rust, no administrator.
 #   irm https://code.synagy.org/install.ps1 | iex
-# Without herdr: $env:SKIP_HERDR = 1 before it.
 # To build it yourself instead: https://github.com/sernoxxx/synagy-code
 & {
     $ErrorActionPreference = 'Stop'
@@ -44,13 +43,6 @@
         $link.WorkingDirectory = $env:USERPROFILE
         $link.Description = 'One calm window for all your coding agents'
         $link.Save()
-
-        $herdr = Join-Path $env:LOCALAPPDATA 'Programs\Herdr\bin\herdr.exe'
-        if (-not $env:SKIP_HERDR -and -not (Get-Command herdr -ErrorAction SilentlyContinue) -and -not (Test-Path $herdr)) {
-            Write-Host 'Installing herdr, which runs the sessions (https://herdr.dev)'
-            try { powershell -NoProfile -ExecutionPolicy Bypass -Command 'irm https://herdr.dev/install.ps1 | iex' | Out-Host }
-            catch { Write-Host 'herdr could not be installed. Get it at https://herdr.dev' }
-        }
 
         Write-Host ''
         Write-Host "$(& (Join-Path $bin 'scode.exe') --version | Out-String)".Trim() 'is installed.'

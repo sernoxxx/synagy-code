@@ -2,7 +2,10 @@
 
 | File | What is in it |
 | --- | --- |
-| `src/herdr.rs` | herdr's socket and its terminal streams |
+| `src/server.rs` | the server in the background: runs the terminals, keeps them, tells the window what happens |
+| `src/host.rs` | the window's side of it: the socket and the terminal streams |
+| `src/agents.rs`, `assets/agents` | which agent runs, and whether it works, asks or is done, read from its screen |
+| `src/procs.rs` | the list of processes |
 | `src/term.rs` | reads the frames, finds new words, questions and input boxes |
 | `src/app.rs` | sessions, places, mouse and keys |
 | `src/view.rs`, `src/light.rs` | drawing and light |
@@ -12,7 +15,7 @@
 | `src/limits.rs` | asks for the limits and reads the answers |
 | `src/context.rs` | how full the context of a session is |
 | `src/notify.rs` | notifications of the desktop |
-| `src/os.rs` | what Linux and Windows do differently: folders, programs, shells |
+| `src/os.rs` | what the systems do differently: folders, programs, shells |
 | `src/update.rs` | finds and gets a new version, and changes into it |
 | `src/voice.rs` | the microphone, the local speech model and the providers |
 | `src/boost.rs` | decides which messages are rewritten, and has it done |
@@ -23,7 +26,7 @@
 
 ## Releases
 
-A tag like `v0.4.0` starts [release.yml](../.github/workflows/release.yml). It tests and builds on Linux (x86_64 and aarch64) and Windows, packs each with `scripts/package.sh`, and publishes them with the text from the [changelog](../CHANGELOG.md). The tag has to match the version in `Cargo.toml`.
+A tag like `v0.4.0` starts [release.yml](../.github/workflows/release.yml). It tests and builds on Linux (x86_64 and aarch64), macOS (Apple silicon and Intel) and Windows, packs each with `scripts/package.sh`, and publishes them with the text from the [changelog](../CHANGELOG.md). The tag has to match the version in `Cargo.toml`.
 
 ## The page
 

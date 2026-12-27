@@ -6,6 +6,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 for folder, names in [("assets/fonts", ["Archivo-OFL.txt", "JetBrainsMono-OFL.txt"])]:
     for n in names:
         print(f"{'=' * 70}\n{n[:-8]} (font)\n{'=' * 70}\n{open(os.path.join(folder, n), encoding='utf-8').read().strip()}\n")
+print(f"{'=' * 70}\nRules for the agents, from herdr (https://herdr.dev), Apache-2.0\n{'=' * 70}\n{open('assets/agents/LICENSE', encoding='utf-8').read().strip()}\n")
 for p in sorted(meta["packages"], key=lambda p: p["name"]):
     if p["source"] is None:
         continue
