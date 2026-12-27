@@ -314,6 +314,22 @@ impl Gfx {
             self.next
         }
     }
+    /// A picture that is followed by the next one at once, into the same place. The first time that is a new one.
+    pub fn film(&mut self, tex: u64, w: u32, h: u32, rgba: &[u8]) -> u64 {
+        let tex = if self.pics.contains_key(&tex) { tex } else { self.add_picture(w, h, rgba) };
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE1);
+            self.gl.bind_texture(glow::TEXTURE_2D, self.pics.get(&tex).copied());
+            self.gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rgba)));
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        }
+        tex
+    }
+    pub fn forget(&mut self, tex: u64) {
+        if let Some(t) = self.pics.remove(&tex) {
+            unsafe { self.gl.delete_texture(t) };
+        }
+    }
     pub fn draw(&mut self, b: &Batch, w: u32, h: u32, back: Rgba, shine: Shine) {
         unsafe {
             if !b.cuts.is_empty() {

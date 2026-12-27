@@ -34,6 +34,7 @@ mod tree;
 mod update;
 mod view;
 mod voice;
+mod web;
 
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};

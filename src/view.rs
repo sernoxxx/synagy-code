@@ -12,6 +12,7 @@ use crate::spring::{Rect, Spring};
 use crate::term::{self, Screen};
 use crate::theme::{self, ground, ink, on_accent, veil, Tint};
 use crate::voice::{self, Voice};
+use crate::web;
 use crate::os;
 use std::hash::{Hash, Hasher};
 
@@ -276,6 +277,7 @@ impl App {
         };
         match logo {
             Some(l) => self.icon(cx, cy, l, 13.0, 0.0, ink),
+            None if s.id() == web::ID => self.icon(cx, cy, icons::BREAK, 15.0, 2.2, ink),
             None if name.is_none() => self.icon(cx, cy, icons::TERMINAL, 14.0, 2.4, ink),
             None => {
                 let c = name.unwrap_or("?").chars().next().unwrap_or('?').to_uppercase().to_string();
@@ -339,10 +341,25 @@ impl App {
             self.runs(s, r.x + 20.0, r.right() - 20.0, r.bottom() - foot - 4.0, true);
             foot += 28.0 * shown;
         }
-        if m > 0.02 {
+        let site = self.pause.as_ref().filter(|_| id == web::ID).map(|p| (p.site, p.tex, p.shape, p.signing, p.quiet()));
+        if let Some((_, tex, shape, signing, _)) = site {
+            let page = self.page(&r);
+            self.b.alpha = o;
+            if tex > 0 && !signing {
+                // While its size changes, the last picture has another shape than its place.
+                let h = page.w * shape;
+                self.b.picture(Rect { h: page.h.min(h), ..page }, 14.0, tex, o, [0.0, 0.0, 1.0, (page.h / h).min(1.0)]);
+            } else {
+                let t = self.t.fit(&self.b, self.lang.t(if signing { T::pause_signing } else { T::models_loading }), page.w - 20.0, 16.0, 500);
+                self.mid(page.cx(), page.cy(), &t, 16.0, 500, t2());
+            }
+            if s.role == Role::Big {
+                self.hot(page, Act::Web);
+            }
+        } else if m > 0.02 {
             self.small_text(s, r, foot, o * m);
         }
-        if m < 0.98 {
+        if m < 0.98 && site.is_none() {
             self.large_text(s, r, foot, o * (1.0 - m), mine);
         }
         self.b.soft = [0.0; 4];
@@ -365,6 +382,33 @@ impl App {
         // What runs stands at the right, and always leaves room for the buttons there, so that nothing jumps.
         let mut room = room;
         let mut right = r.right() - 20.0 - buttons;
+        if let Some((site, _, _, _, quiet)) = site {
+            self.b.alpha = o;
+            let mut x = right - 8.0;
+            self.round(x, cy, 36.0, if quiet { icons::MUTE } else { icons::SPEAKER }, 17.0, Act::Hush);
+            // A small one has only room for its name and the sound.
+            if k > 0.0 && r.w > 560.0 {
+                x -= 36.0;
+                self.round(x, cy, 36.0, icons::BACK, 16.0, Act::WebBack);
+                for (i, s) in web::SITES.iter().enumerate().rev() {
+                    x -= 38.0;
+                    let act = Act::Site(i);
+                    let warm = self.warm(&act);
+                    let c = Rect::new(x - 17.0, cy - 17.0, 34.0, 34.0);
+                    self.b.boxed(c, 17.0, veil(if i == site { 0.14 } else { 0.09 * warm }));
+                    self.icon(x, cy, icons::logo(s.logo).unwrap_or(icons::BREAK), 15.0, 0.0, if i == site { t1() } else { mix(t3(), t1(), warm) });
+                    self.hot(c, act);
+                }
+                let t = self.lang.t(T::pause_sign);
+                let (tw, act) = (self.t.width(&self.b, t, 14.0, 500), Act::SignIn);
+                if x - 34.0 - tw > left + 24.0 + w + 10.0 {
+                    let warm = self.warm(&act);
+                    let c = Rect::new(x - 36.0 - tw, cy - 17.0, tw + 14.0, 34.0);
+                    self.txt(c.x + 7.0, cy, t, 14.0, 500, mix(t3(), t1(), warm));
+                    self.hot(c, act);
+                }
+            }
+        }
         if let Some(f) = s.full.filter(|_| self.cfg.context && k > 0.0 && r.w > 420.0) {
             self.b.alpha = o * (1.0 - m);
             right -= self.fullness(&id, f, right, cy) + 14.0;
@@ -1180,6 +1224,7 @@ impl App {
                     v.push(Row::Item { icon: None, logo: Some(""), text: a.name.trim().into(), sub: String::new(), right: String::new(), tick: false, act: Act::StartOwn(i) });
                 }
                 v.push(item(icons::TERMINAL, l.t(T::shell), Act::Start(None)));
+                v.push(item(icons::BREAK, l.t(T::pause), Act::Pause));
                 v
             }
             // It has a window of its own, see settings.rs.
