@@ -3,7 +3,8 @@
 
 use crate::herdr::{Herdr, Msg, Send};
 use crate::runs::Agents;
-use crate::{config, limits};
+use crate::{config, context, limits};
+use crate::context::Full;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -171,14 +172,33 @@ pub fn watch(h: Herdr, agents: Agents, lists: Lists, send: Send) {
     std::thread::spawn(move || {
         let mut last: HashMap<String, Used> = HashMap::new();
         let mut notes: HashMap<String, Notes> = HashMap::new();
+        let mut records: HashMap<String, context::Codex> = HashMap::new();
+        let mut fulls: HashMap<String, Full> = HashMap::new();
         loop {
             let list = agents.lock().unwrap().clone();
             last.retain(|id, _| list.iter().any(|a| a.0 == *id));
             notes.retain(|id, _| list.iter().any(|a| a.0 == *id));
+            records.retain(|id, _| list.iter().any(|a| a.0 == *id));
+            fulls.retain(|id, _| list.iter().any(|a| a.0 == *id));
             for (id, agent) in list {
                 let Some(agent) = known(&agent) else { continue };
                 load(&lists, agent, &send);
-                let now = if agent == "claude" { notes.entry(id.clone()).or_default().look(&h, &id) } else { seen(&h, &id, &of(&lists, agent)) };
+                let (now, full) = if agent == "claude" {
+                    let n = notes.entry(id.clone()).or_default();
+                    (n.look(&h, &id), n.full)
+                } else {
+                    let list = of(&lists, agent);
+                    let t = if list.is_empty() { String::new() } else { screen(&h, &id) };
+                    let own = if agent == "codex" { records.entry(id.clone()).or_default().look(|| context::record(&pids(&h, &id))) } else { None };
+                    (on_screen(&t, &list), own.or_else(|| context::on_screen(&t)))
+                };
+                if fulls.get(&id) != full.as_ref() {
+                    match full {
+                        Some(f) => fulls.insert(id.clone(), f),
+                        None => fulls.remove(&id),
+                    };
+                    send(Msg::Full(id.clone(), full));
+                }
                 if let Some(u) = now.filter(|u| last.get(&id) != Some(u)) {
                     last.insert(id.clone(), u.clone());
                     send(Msg::Used(id, u));
@@ -197,8 +217,10 @@ fn screen(h: &Herdr, id: &str) -> String {
     h.ask("pane.read", json!({"pane_id": id, "source": "visible"})).ok().and_then(|v| v["read"]["text"].as_str().map(String::from)).unwrap_or_default()
 }
 
-fn seen(h: &Herdr, id: &str, list: &[Model]) -> Option<Used> {
-    if list.is_empty() { None } else { on_screen(&screen(h, id), list) }
+/// The processes that stand in front in a session.
+fn pids(h: &Herdr, id: &str) -> Vec<i64> {
+    let v = h.ask("pane.process_info", json!({"pane_id": id})).unwrap_or_default();
+    v["process_info"]["foreground_processes"].as_array().map_or(vec![], |l| l.iter().filter_map(|p| p["pid"].as_i64()).collect())
 }
 
 /// Most agents show it at the foot of their screen: "Gemini Neon · low", "GPT-6-Luna high fast · ~/app".
@@ -230,6 +252,9 @@ struct Notes {
     effort: String,
     /// An effort picked in the session stays when the model changes.
     picked: bool,
+    /// What the last answer took up.
+    used: u64,
+    full: Option<Full>,
 }
 
 fn claude_dir() -> PathBuf {
@@ -248,8 +273,8 @@ impl Notes {
         if !self.file.ends_with(&name) {
             // A new conversation goes on with what was picked before.
             match std::fs::read_dir(dir.join("projects")).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.is_file()) {
-                Some(p) => (self.file, self.read) = (p, 0),
-                None if !self.model.is_empty() => {}
+                Some(p) => (self.file, self.read, self.used, self.full) = (p, 0, 0, None),
+                None if !self.model.is_empty() => (self.used, self.full) = (0, None),
                 None => {
                     let set = settings();
                     self.model = title(set["model"].as_str().unwrap_or("opus"));
@@ -258,7 +283,9 @@ impl Notes {
             }
         }
         if let Some(t) = self.more() {
-            self.take(&t, &settings());
+            let set = settings();
+            self.take(&t, &set);
+            self.full = (self.used > 0).then(|| context::claude(self.used, &self.model, &set));
         }
         (!self.model.is_empty()).then(|| Used { model: self.model.clone(), effort: self.effort.clone() })
     }
@@ -283,7 +310,7 @@ impl Notes {
     }
 
     fn take(&mut self, t: &str, set: &Value) {
-        for l in t.lines().filter(|l| l.contains("\"assistant\"") || l.contains("<local-command-stdout>Set ")) {
+        for l in t.lines().filter(|l| ["\"assistant\"", "\"compact_boundary\"", "<local-command-stdout>Set "].iter().any(|w| l.contains(w))) {
             let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
             if v["isSidechain"] == true {
                 continue;
@@ -293,7 +320,13 @@ impl Notes {
                 if id.starts_with("claude") {
                     self.model = title(id);
                     self.effort = v["effort"].as_str().unwrap_or("").into();
+                    self.used = context::of_answer(&v["message"]["usage"]);
                 }
+                continue;
+            }
+            if v["subtype"] == "compact_boundary" {
+                // How much is left of it shows with the next answer.
+                self.used = v["compactMetadata"]["postTokens"].as_u64().unwrap_or(0);
                 continue;
             }
             let said = v["message"]["content"].as_str().or(v["content"].as_str()).and_then(|c| c.strip_prefix("<local-command-stdout>Set "));
@@ -319,7 +352,7 @@ fn settings() -> Value {
 }
 
 /// "claude-opus-5-6" becomes "Opus 5.6", "opus" becomes "Opus".
-fn title(id: &str) -> String {
+pub fn title(id: &str) -> String {
     let id = id.split('[').next().unwrap_or(id);
     let Some(rest) = id.strip_prefix("claude-") else { return label(id) };
     let mut p = rest.split('-').filter(|w| w.len() < 8);

@@ -1,11 +1,12 @@
 //! Short sounds for what happens in the window. They are played by the player that the desktop has.
 
-use crate::config::{cache, find, Config, Sounds};
+use crate::config::{cache, Config, Sounds};
 use crate::lang::T;
 use crate::term::Screen;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 
@@ -90,8 +91,7 @@ impl Player {
         std::thread::spawn(move || {
             // One file for each sound and volume, since not every player can change the volume.
             let mut files: HashMap<(Sound, u32), PathBuf> = HashMap::new();
-            let ways: [(&str, &[&str]); 3] = [("pw-play", &[]), ("paplay", &[]), ("aplay", &["-q"])];
-            let Some((program, args)) = ways.iter().find_map(|w| Some((find(w.0)?, w.1))) else { return };
+            let Some(player) = player() else { return };
             for (s, volume) in from {
                 let id = (s, (volume * 100.0).round() as u32);
                 let p = files.entry(id).or_insert_with(|| {
@@ -100,9 +100,7 @@ impl Player {
                     let _ = std::fs::write(&p, louder(s.wave(), volume));
                     p
                 });
-                if let Ok(mut c) = Command::new(&program).args(args).arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-                    std::thread::spawn(move || c.wait());
-                }
+                player(p);
             }
         });
         Self { to, last: HashMap::new(), typed: 0 }
@@ -129,6 +127,27 @@ impl Player {
         self.last.insert(s.name(), Instant::now());
         let _ = self.to.send((s, c.sounds.volume));
     }
+}
+
+/// What plays a file, without waiting for its end.
+#[cfg(unix)]
+fn player() -> Option<impl Fn(&Path)> {
+    let ways: [(&str, &[&str]); 3] = [("pw-play", &[]), ("paplay", &[]), ("aplay", &["-q"])];
+    let (program, args) = ways.iter().find_map(|w| Some((crate::config::find(w.0)?, w.1.to_vec())))?;
+    Some(move |p: &Path| {
+        if let Ok(mut c) = crate::os::command(&program).args(&args).arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            std::thread::spawn(move || c.wait());
+        }
+    })
+}
+#[cfg(windows)]
+fn player() -> Option<impl Fn(&Path)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+    Some(|p: &Path| {
+        let p: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        unsafe { PlaySoundW(p.as_ptr(), std::ptr::null_mut(), SND_ASYNC | SND_FILENAME | SND_NODEFAULT) };
+    })
 }
 
 /// The same recording at another volume. The ear hears in ratios, so half way is a quarter.

@@ -1,7 +1,10 @@
 //! Synagy Code: one calm, native window for the coding agents that run in herdr.
+// Without a black window behind it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod config;
+mod context;
 mod edit;
 mod gfx;
 mod herdr;
@@ -15,6 +18,8 @@ mod boost;
 mod limits;
 mod pictures;
 mod models;
+mod notify;
+mod os;
 mod runs;
 mod session;
 mod settings;
@@ -70,7 +75,7 @@ struct Main {
     frames: Option<(Instant, u32)>,
     last: Instant,
     /// The connection to the screen, and the window of the version before this one.
-    wire: Vec<std::os::fd::RawFd>,
+    wire: Vec<update::Wire>,
     before: Option<(update::Hold, update::Stood)>,
     begun: Instant,
     shown: bool,
@@ -80,11 +85,16 @@ impl Main {
     fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let tiled = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| ["niri", "hyprland", "sway", "river"].iter().any(|t| d.to_lowercase().contains(t)));
         let mut attr = Window::default_attributes().with_title("Synagy Code").with_inner_size(LogicalSize::new(1440.0, 900.0)).with_min_inner_size(LogicalSize::new(380.0, 320.0)).with_decorations(!tiled);
+        #[cfg(unix)]
         {
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::WindowAttributesExtX11;
             attr = WindowAttributesExtWayland::with_name(attr, "synagy-code", "");
             attr = WindowAttributesExtX11::with_name(attr, "synagy-code", "synagy-code");
+        }
+        #[cfg(windows)]
+        if let Some(i) = image::load_from_memory(os::ICON).ok().and_then(|i| winit::window::Icon::from_rgba(i.to_rgba8().into_raw(), i.width(), i.height()).ok()) {
+            attr = attr.with_window_icon(Some(i));
         }
         if let Some((_, s)) = &self.before {
             attr = attr.with_visible(false).with_maximized(s.max).with_fullscreen(s.full.then_some(Fullscreen::Borderless(None)));
@@ -184,6 +194,9 @@ impl ApplicationHandler<herdr::Msg> for Main {
     fn user_event(&mut self, _: &ActiveEventLoop, m: herdr::Msg) {
         if let Some(a) = &mut self.app {
             a.message(m);
+            if let (Some(token), Some(gl)) = (a.raise.take(), &self.gl) {
+                os::raise(&gl.window, &token);
+            }
         }
     }
 
@@ -263,6 +276,7 @@ impl ApplicationHandler<herdr::Msg> for Main {
 }
 
 fn main() {
+    os::console();
     let before = update::arrive();
     update::program();
     let mut session = None;
@@ -282,7 +296,7 @@ fn main() {
             }
         }
     }
-    let other = update::sockets();
+    let other = update::wires();
     let el = match EventLoop::<herdr::Msg>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
@@ -290,7 +304,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let wire = update::sockets().into_iter().filter(|s| !other.contains(s)).collect();
+    let wire = update::wires().into_iter().filter(|s| !other.contains(s)).collect();
     let frames = std::env::var_os("SCODE_FRAMES").map(|_| (Instant::now(), 0));
     let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, begun: Instant::now(), shown: false };
     let r = el.run_app(&mut m);

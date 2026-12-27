@@ -8,6 +8,7 @@
 
 use crate::config::{self, Config};
 use crate::herdr::{Msg, Send};
+use crate::os;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -225,14 +226,14 @@ fn look(s: &Source, command: &str) -> Result<Vec<Limit>, Problem> {
 // ── Asking ──
 
 pub fn program(name: &str) -> Command {
-    let mut c = Command::new(config::find(name).unwrap_or_else(|| name.into()));
+    let mut c = os::command(config::find(name).unwrap_or_else(|| name.into()));
     // Not in the folder of a project: agents look around where they are started.
     c.current_dir(std::env::temp_dir());
     c
 }
 fn shell(command: &str) -> Command {
-    let mut c = Command::new("sh");
-    c.args(["-c", command]).current_dir(config::home());
+    let mut c = os::shell(command);
+    c.current_dir(config::home());
     c
 }
 /// Claude Code prints its own usage page, without a question to the model and without leaving a session behind.
@@ -243,7 +244,7 @@ fn ask_claude() -> Command {
 }
 fn ask_agy() -> Command {
     let mut c = program("agy");
-    c.args(["--log-file", "/dev/null", "usage", "--json"]);
+    c.args(["--log-file", os::NOWHERE, "usage", "--json"]);
     c
 }
 
@@ -300,7 +301,7 @@ fn read(t: &str) -> Result<Value, Problem> {
 fn get(s: &Service, url: &str, word: &str) -> Result<Value, Problem> {
     let Needs::Key(env, _) = s.needs else { return Err(Problem::Missing) };
     let key = config::key(s.id, env).ok_or(Problem::Missing)?;
-    let mut c = Command::new("curl");
+    let mut c = os::command("curl");
     c.args(["-sS", "-m", "20", "-K", "-", "-H", "Accept: application/json", "-w", "\n%{http_code}", url]);
     let t = run(c, &format!("header = \"Authorization: {word}{key}\"\n"), 30)?;
     let (body, code) = t.rsplit_once('\n').unwrap_or((&t, ""));
@@ -511,10 +512,7 @@ fn parts(rest: &str, lim: &mut Limit) {
 static ZONE: AtomicI64 = AtomicI64::new(0);
 
 fn learn_zone() {
-    let z = Command::new("date").arg("+%z").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    if let Some(n) = z.get(1..).and_then(|n| n.parse::<i64>().ok()) {
-        ZONE.store((n / 100 * 3600 + n % 100 * 60) * if z.starts_with('-') { -1 } else { 1 }, Relaxed);
-    }
+    ZONE.store(os::zone(), Relaxed);
 }
 pub fn now() -> i64 {
     std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() as i64)

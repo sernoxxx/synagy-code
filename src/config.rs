@@ -1,5 +1,7 @@
-//! Settings in ~/.config/synagy-code/config.toml, and the last arrangement in the state folder.
+//! Settings in config.toml (~/.config/synagy-code, on Windows %APPDATA%\synagy-code), and the last arrangement in the
+//! state folder.
 
+use crate::os::{self, Kind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -161,6 +163,45 @@ impl Default for Boost {
     }
 }
 
+/// Notifications of the desktop, while the window is not in front.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notify {
+    /// An agent asks something.
+    pub asks: bool,
+    /// An agent is done.
+    pub done: bool,
+}
+
+impl Default for Notify {
+    fn default() -> Self {
+        Self { asks: true, done: true }
+    }
+}
+
+/// A message that is sent with one click.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Quick {
+    /// What the button says. Empty: the start of the text.
+    pub name: String,
+    pub text: String,
+    /// Sent at once, or only put into the text field.
+    pub send: bool,
+}
+
+impl Default for Quick {
+    fn default() -> Self {
+        Self { name: String::new(), text: String::new(), send: true }
+    }
+}
+
+impl Quick {
+    pub fn label(&self) -> &str {
+        Some(self.name.trim()).filter(|n| !n.is_empty()).unwrap_or(self.text.trim())
+    }
+}
+
 /// An agent that the user added.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -186,6 +227,8 @@ pub struct Config {
     pub text: f32,
     /// Text that is selected with the mouse is copied right away.
     pub copy_on_select: bool,
+    /// How full the memory of an agent is stands in the head of its session.
+    pub context: bool,
     /// A shell command that prints one limit per line, see docs/limits.md.
     pub limits_command: String,
     pub hidden_limits: Vec<String>,
@@ -208,6 +251,8 @@ pub struct Config {
     pub glass: Glass,
     pub sounds: Sounds,
     pub boost: Boost,
+    pub notify: Notify,
+    pub quick: Vec<Quick>,
     pub agents: Vec<Own>,
 }
 
@@ -219,6 +264,7 @@ impl Default for Config {
             words: true,
             text: 13.0,
             copy_on_select: true,
+            context: true,
             limits_command: String::new(),
             hidden_limits: vec![],
             subscriptions: vec![],
@@ -232,37 +278,27 @@ impl Default for Config {
             glass: Glass::default(),
             sounds: Sounds::default(),
             boost: Boost::default(),
+            notify: Notify::default(),
+            quick: vec![],
             agents: vec![],
             hidden_agents: vec![],
         }
     }
 }
 
-pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into())
-}
+pub use crate::os::{find, home};
 
-fn base(var: &str, or: &str) -> PathBuf {
-    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(or)).join("synagy-code")
-}
 pub fn dir() -> PathBuf {
-    base("XDG_CONFIG_HOME", ".config")
+    os::folder(Kind::Config)
 }
 pub fn cache() -> PathBuf {
-    base("XDG_CACHE_HOME", ".cache")
+    os::folder(Kind::Cache)
 }
 pub fn data() -> PathBuf {
-    base("XDG_DATA_HOME", ".local/share")
+    os::folder(Kind::Data)
 }
 pub fn state() -> PathBuf {
-    base("XDG_STATE_HOME", ".local/state")
-}
-
-/// Looks a program up in PATH and in the usual places of a desktop start, where PATH is short.
-pub fn find(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let more = [home().join(".local/bin"), home().join(".cargo/bin"), home().join(".npm-global/bin"), home().join(".bun/bin"), "/usr/local/bin".into()];
-    std::env::split_paths(&path).chain(more).map(|d| d.join(name)).find(|p| p.is_file())
+    os::folder(Kind::State)
 }
 
 /// Writes a file in one step, so that a crash never leaves half of it.
@@ -278,9 +314,8 @@ pub fn write(p: &Path, text: &str) {
 
 /// Writes a file that only the user can read.
 pub fn write_private(p: &Path, what: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     let _ = std::fs::remove_file(p);
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p)?.write_all(what)
+    os::private().open(p)?.write_all(what)
 }
 
 /// An API key, if the text is one.
@@ -331,11 +366,13 @@ mod tests {
     #[test]
     fn an_older_file_still_works_and_everything_comes_back() {
         let mut c: Config = toml::from_str("language = \"\"\nglow = 0.55\ntext = 13.0\nhidden_limits = [\"Codex\"]").unwrap();
-        assert!(c.copy_on_select && c.motion.windows && c.colors.agents && c.agents.is_empty() && c.glass == Glass::default());
+        assert!(c.copy_on_select && c.context && c.notify == Notify::default() && c.quick.is_empty() && c.motion.windows && c.colors.agents && c.agents.is_empty() && c.glass == Glass::default());
         c.glass.bend = 0.9;
         c.colors.agent.insert("claude".into(), "#112233".into());
         c.agents.push(Own { name: "GLM \"5\"".into(), command: "A=1 claude --x 'y'".into(), ..Default::default() });
+        c.quick.push(Quick { text: "Run the \"tests\"\nand fix them".into(), send: false, ..Default::default() });
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert!(back.quick == c.quick && toml::from_str::<Config>("[[quick]]\ntext = \"a\"").unwrap().quick[0].send);
         assert!(back.agents == c.agents && back.colors.agent == c.colors.agent && back.hidden_limits == c.hidden_limits && back.glow == c.glow && back.glass == c.glass);
     }
 

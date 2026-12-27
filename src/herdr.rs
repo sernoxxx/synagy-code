@@ -1,11 +1,11 @@
 //! Everything herdr: finding its socket, asking it things, following what changes, and live terminals.
 
+use crate::os::{self, Stream};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -89,6 +89,8 @@ pub enum Msg {
     Runs(Vec<(String, Vec<crate::runs::Run>)>),
     /// The model and effort of a session.
     Used(String, crate::models::Used),
+    /// How full the memory of a session is, if its agent tells.
+    Full(String, Option<crate::context::Full>),
     /// A change of the model is over, whether it worked or not.
     Settled(String),
     /// An agent said which models it has.
@@ -116,6 +118,8 @@ pub enum Msg {
     /// The new version is installed and starts, or what went wrong.
     Built(Result<(), String>),
     Note(String),
+    /// A notification was clicked: its session, and what lets this window come to the front.
+    Open(String, String),
 }
 
 pub type Send = Arc<dyn Fn(Msg) + std::marker::Send + Sync>;
@@ -137,13 +141,9 @@ impl Drop for Way {
     }
 }
 
-/// Starts a program so that nothing of ours takes it along: with a session, a parent and, under systemd, a scope of its own.
-const APART: &str = r#"systemd-run --user --scope -q true 2>/dev/null && set -- systemd-run --user --scope --collect -q "$@"
-if command -v setsid >/dev/null; then setsid -f "$@"; else "$@" & fi"#;
-
 impl Herdr {
     pub fn new(session: Option<String>) -> Self {
-        let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| crate::config::home().join(".config")).join("herdr");
+        let base = os::herdr();
         let socket = match &session {
             Some(s) if s != "default" => base.join("sessions").join(s).join("herdr.sock"),
             _ => std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from).unwrap_or_else(|| base.join("herdr.sock")),
@@ -153,7 +153,7 @@ impl Herdr {
     }
 
     fn command(&self) -> Command {
-        let mut c = Command::new(&self.bin);
+        let mut c = os::command(&self.bin);
         for k in ["HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID"] {
             c.env_remove(k);
         }
@@ -174,22 +174,17 @@ impl Herdr {
     /// Starts the herdr server when none is running. The agents live in it, so it must not end together with
     /// this window or with the terminal that this window was started from.
     pub fn ensure(&self) -> Result<(), String> {
-        if UnixStream::connect(&self.socket).is_ok() {
+        if Stream::connect(&self.socket).is_ok() {
             return Ok(());
         }
         if !std::path::Path::new(&self.bin).is_file() {
             return Err("missing".into());
         }
-        let server = self.command();
-        let mut c = Command::new("sh");
-        c.args(["-c", APART, "sh"]).arg(server.get_program()).args(server.get_args()).arg("server");
-        for (k, _) in server.get_envs() {
-            c.env_remove(k);
-        }
-        let _ = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let mut server = self.command();
+        os::apart(server.arg("server"));
         for _ in 0..60 {
             std::thread::sleep(Duration::from_millis(80));
-            if UnixStream::connect(&self.socket).is_ok() {
+            if Stream::connect(&self.socket).is_ok() {
                 return Ok(());
             }
         }
@@ -201,7 +196,7 @@ impl Herdr {
     }
 
     fn ask_for(&self, method: &str, params: Value, secs: u64) -> Result<Value, String> {
-        let mut s = UnixStream::connect(&self.socket).map_err(|e| e.to_string())?;
+        let mut s = Stream::connect(&self.socket).map_err(|e| e.to_string())?;
         s.set_read_timeout(Some(Duration::from_secs(secs))).ok();
         writeln!(s, "{}", json!({"id": "scode", "method": method, "params": params})).map_err(|e| e.to_string())?;
         let mut line = String::new();
@@ -243,7 +238,7 @@ impl Herdr {
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             }
-            let Ok(mut s) = UnixStream::connect(&h.socket) else { continue };
+            let Ok(mut s) = Stream::connect(&h.socket) else { continue };
             let kinds = ["pane.created", "pane.updated", "pane.closed", "pane.exited", "pane.moved", "pane.agent_detected", "workspace.reordered", "workspace.moved", "tab.moved"];
             let subs: Vec<Value> = kinds.iter().map(|k| json!({"type": k})).collect();
             let _ = writeln!(s, "{}", json!({"id": "watch", "method": "events.subscribe", "params": {"subscriptions": subs}}));

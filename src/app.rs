@@ -11,6 +11,8 @@ use crate::lever::Lever;
 use crate::light::Light;
 use crate::limits::{self, Limit, Order, Plan, Problem, Source};
 use crate::models::{self, Model, Used};
+use crate::notify;
+use crate::os::browse;
 use crate::pictures;
 use crate::runs;
 use crate::session::{Boosted, Role, Session, Shot};
@@ -120,6 +122,16 @@ pub enum Act {
     KeyFor(&'static str),
     AddAgent,
     RemoveAgent(usize),
+    /// Sends a quick command.
+    Quick(usize),
+    /// Adds an empty one, or one of the suggestions.
+    AddQuick(Option<usize>),
+    RemoveQuick(usize),
+    QuickSend(usize),
+    /// Opens the settings where they stand.
+    QuickPage,
+    /// Shows how full the memory of a session is.
+    Full(String),
     PlanOf(usize, &'static str),
     /// Whether an agent stands in the list for new sessions.
     Offer(usize),
@@ -315,6 +327,8 @@ pub struct App {
     pub place_o: Spring,
     pub view: Option<View>,
     pub pics: HashMap<PathBuf, Option<Pic>>,
+    /// A notification was clicked: what lets the window come to the front.
+    pub raise: Option<String>,
     pub limits: Vec<Limit>,
     /// What each source of limits said last.
     pub found: Vec<(Source, Result<Vec<Limit>, Problem>)>,
@@ -353,6 +367,8 @@ pub struct App {
     boosts: u64,
     /// Sessions that just finished, and when that is sure. Some stop for a moment and go on.
     ended: Vec<(String, f64)>,
+    /// Sessions that just asked something, and when to tell about it.
+    asked: Vec<(String, f64)>,
     /// How full each limit was at the last look.
     pub filled: HashMap<String, u32>,
     heard: u64,
@@ -369,10 +385,6 @@ pub struct App {
     sized: f64,
     clicked: (f64, f32, f32, u8),
     slashed: f64,
-}
-
-fn browse(url: &str) {
-    let _ = std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 impl App {
@@ -485,6 +497,8 @@ impl App {
             boosts: 0,
             ended: vec![],
             filled: HashMap::new(),
+            raise: None,
+            asked: vec![],
             heard: 0,
             said: None,
             epoch: Instant::now(),
@@ -628,7 +642,7 @@ impl App {
         let ids: Vec<String> = list.iter().map(|p| p.pane_id.clone()).collect();
         let mut old: Vec<Session> = std::mem::take(&mut self.sessions);
         let before: Vec<String> = old.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
-        let (mut changed, mut asks) = (before != ids, false);
+        let (mut changed, mut asks) = (before != ids, vec![]);
         for p in list {
             match old.iter().position(|s| s.id() == p.pane_id && !s.gone) {
                 Some(i) => {
@@ -638,7 +652,9 @@ impl App {
                         changed = true;
                         s.read();
                     }
-                    asks |= s.asks() && !asked;
+                    if s.asks() && !asked {
+                        asks.push(s.id().to_string());
+                    }
                     if s.busy() || s.asks() {
                         self.ended.retain(|e| e.0 != s.id());
                     } else if busy {
@@ -656,8 +672,11 @@ impl App {
             s.role = Role::Hidden;
             self.sessions.push(s);
         }
-        if asks {
+        if !asks.is_empty() {
             self.play(Sound::Asks);
+            let now = self.now;
+            // The question itself is on the screen a moment later.
+            self.asked.extend(asks.into_iter().map(|id| (id, now + 0.6)));
         }
         // An agent that asks something wants an answer first.
         if matches!(&self.card, Some(Card::Models(id)) if self.session(id).is_none_or(Session::asks)) {
@@ -1146,6 +1165,9 @@ impl App {
         let ask = self.focused().and_then(Session::waiting);
         h += self.boosted_lines(ask).map_or(0.0, |l| 20.0 * l.0.len() as f32 + 18.0);
         h += self.answer_rows();
+        if !self.quick_row().is_empty() {
+            h += 42.0;
+        }
         self.field_h = h;
     }
     /// The line above a message that was rewritten: what it says, and the width of the button that takes it back.
@@ -1267,6 +1289,54 @@ impl App {
                 }
             }
         });
+    }
+
+    // ── Quick commands ──
+
+    /// The buttons above the text, as (left edge, width, text). Those that find no room stand behind the plus.
+    pub fn quick_row(&mut self) -> Vec<(f32, f32, String)> {
+        if self.cfg.quick.is_empty() || self.making || self.focused().is_none_or(|s| s.raw() || s.asks() || s.waiting().is_some()) {
+            return vec![];
+        }
+        let (room, mut x, mut out) = (self.field.goal().w - 24.0, 0.0, vec![]);
+        for q in self.cfg.quick.clone() {
+            let label = self.t.fit(&self.b, q.label(), (room - 28.0).min(220.0), 14.0, 420);
+            let w = self.t.width(&self.b, &label, 14.0, 420) + 28.0;
+            if label.is_empty() || x + w > room {
+                break;
+            }
+            out.push((x, w, label));
+            x += w + 6.0;
+        }
+        out
+    }
+    fn quick(&mut self, i: usize) {
+        let (Some(q), Some(id)) = (self.cfg.quick.get(i).cloned(), self.focus.clone()) else { return };
+        let Some(s) = self.focused().filter(|s| !s.raw() && !q.text.trim().is_empty()) else { return };
+        if s.asks() {
+            return self.say(T::answer_first, 4.0);
+        }
+        self.card = None;
+        let text = q.text.trim();
+        if !q.send {
+            let gap = self.edit.text[..self.edit.at].chars().next_back().is_some_and(|c| !c.is_whitespace());
+            self.edit.insert(&if gap { format!(" {text}") } else { text.into() });
+            return self.typed();
+        }
+        self.deliver(&id, text, text, &[]);
+        self.play(Sound::Sent);
+        self.flash(None);
+        self.light.flare(1.1, self.now, 0.8);
+    }
+
+    // ── Notifications ──
+
+    /// Tells the desktop that an agent asks something or is done.
+    fn notify(&self, id: &str, asks: bool) {
+        let Some(s) = self.session(id).filter(|s| !s.gone && s.pane.agent.is_some() && s.asks() == asks) else { return };
+        let title = self.lang.t(if asks { T::asks_you } else { T::is_done }).replace("{}", &s.name);
+        let text = s.question.as_ref().filter(|_| asks).map_or(String::new(), |q| q.ask.clone());
+        notify::show(notify::Notice { id: id.into(), title, text, open: self.lang.t(T::open) }, self.send.clone());
     }
 
     // ── Prompt Boost ──
@@ -1552,6 +1622,17 @@ impl App {
                     }
                 }
             }
+            Msg::Full(id, f) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id() == id) {
+                    s.full = f;
+                }
+            }
+            Msg::Open(id, token) => {
+                self.raise = Some(token);
+                if self.session(&id).is_some_and(|s| !s.gone) {
+                    self.go(&id);
+                }
+            }
             Msg::Models => {}
             Msg::Settled(id) => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id() == id) {
@@ -1776,7 +1857,12 @@ impl App {
 
     pub fn act(&mut self, a: Act, x: f32, y: f32) {
         match a {
-            Act::Nothing | Act::Field | Act::Divider(_) | Act::Lever(_) | Act::Side | Act::Shade(_) => {}
+            Act::Nothing | Act::Field | Act::Divider(_) | Act::Lever(_) | Act::Side | Act::Shade(_) | Act::Full(_) => {}
+            Act::Quick(i) => self.quick(i),
+            Act::QuickPage => {
+                self.open(Card::Settings);
+                self.set(Act::Tab(Tab::Quick));
+            }
             Act::OwnWords => self.own_words(),
             Act::Body(id) | Act::Head(id) => self.focus_on_and_place(&id),
             Act::Small(id) | Act::Mark(id) => self.go(&id),
@@ -2527,6 +2613,9 @@ impl App {
         };
         let Key::Named(n) = key else {
             if ctrl {
+                if let Some(d) = digit.filter(|d| *d > 0 && !shift && (*d as usize) <= self.cfg.quick.len()) {
+                    return self.quick(d as usize - 1);
+                }
                 match letter {
                     Some('a') => self.edit.all(),
                     Some('c') if self.edit.picked().is_some() => return self.copy(self.edit.picked_text().unwrap_or("").into()),
@@ -2754,6 +2843,14 @@ impl App {
         let sure: Vec<String> = self.ended.iter().filter(|e| e.1 <= now).map(|e| e.0.clone()).collect();
         self.ended.retain(|e| e.1 > now);
         let mut heard: Vec<Sound> = self.sessions.iter_mut().filter_map(|s| s.alarm.take()).collect();
+        if !self.window_focus && self.cfg.notify.done {
+            sure.iter().for_each(|id| self.notify(id, false));
+        }
+        let told: Vec<String> = self.asked.iter().filter(|e| e.1 <= now).map(|e| e.0.clone()).collect();
+        self.asked.retain(|e| e.1 > now);
+        if !self.window_focus && self.cfg.notify.asks {
+            told.iter().for_each(|id| self.notify(id, true));
+        }
         // What ended with an error has made its own sound.
         if sure.iter().filter_map(|id| self.session(id)).any(|s| !s.failed()) {
             heard.push(Sound::Done);
@@ -2786,7 +2883,7 @@ impl App {
             Next::Now
         } else if wanders || (open && (self.lever.alive() || self.lever.waits())) || making || talking || !self.going.is_empty() || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
             Next::In(1.0 / 30.0)
-        } else if self.note.is_some() || self.ready || !self.ended.is_empty() {
+        } else if self.note.is_some() || self.ready || !self.ended.is_empty() || !self.asked.is_empty() {
             Next::In(0.3)
         } else if self.window_focus && (self.field_o.x > 0.5 || self.form.at.is_some()) {
             Next::In(0.53)

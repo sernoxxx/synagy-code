@@ -1,20 +1,19 @@
-//! New versions: finds one on this computer or on GitHub, builds it, and changes into it in place.
+//! New versions: finds one on this computer or on GitHub, gets it from there, and changes into it in place.
 //! The agents live in the herdr server, so they do not notice.
 
-use crate::config;
 use crate::herdr::{Msg, Send};
-use crate::limits;
-use std::io::{BufRead, BufReader, Read};
-use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
+use crate::{config, limits, os};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+pub use hand::{arrive, change, wires, Hold, Wire};
+
 const REPO: &str = "sernoxxx/synagy-code";
 /// The connection of the window that stays on the screen until the new version has drawn its own.
+#[cfg(unix)]
 const HOLD: &str = "SCODE_HOLD";
 /// How that window stood there.
 const STOOD: &str = "SCODE_STOOD";
@@ -37,37 +36,53 @@ fn prefix() -> Option<&'static Path> {
     program().parent().filter(|d| d.file_name().is_some_and(|n| n == "bin")).and_then(Path::parent)
 }
 
-/// The version in the text of a Cargo.toml, as numbers.
-fn version(toml: &str) -> Option<Vec<u32>> {
-    let v = toml.lines().find_map(|l| l.strip_prefix("version = \""))?;
-    v.split('"').next()?.split('.').map(|n| n.parse().ok()).collect()
+/// The finished program for this computer, as it is named on GitHub.
+const PACKAGE: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some("synagy-code-linux-x86_64.tar.gz")
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    Some("synagy-code-linux-aarch64.tar.gz")
+} else if cfg!(windows) {
+    Some("synagy-code-windows-x86_64.zip")
+} else {
+    None
+};
+const SCODE: &str = if cfg!(windows) { "scode.exe" } else { "scode" };
+const SYC: &str = if cfg!(windows) { "syc.exe" } else { "syc" };
+
+fn latest(file: &str) -> String {
+    format!("https://github.com/{REPO}/releases/latest/download/{file}")
 }
-fn newer() -> Option<bool> {
+fn curl(secs: u32) -> std::process::Command {
     let mut c = limits::program("curl");
-    c.args(["-fsSL", "--connect-timeout", "10", "-m", "20"]).arg(format!("https://raw.githubusercontent.com/{REPO}/main/Cargo.toml"));
-    Some(version(&limits::run(c, "", 25).ok()?)? > version(include_str!("../Cargo.toml"))?)
+    c.args(["-fsSL", "--connect-timeout", "10", "-m", &secs.to_string()]);
+    c
 }
 
-/// Whether the installed file is another program than the running one.
-fn differs() -> bool {
-    let read = |p: &Path| std::fs::read(p).ok();
-    match (read(program()), read(Path::new("/proc/self/exe"))) {
-        (Some(a), Some(b)) => a != b,
-        _ => false,
-    }
+/// "0.4.0" as numbers.
+fn version(t: &str) -> Option<Vec<u32>> {
+    let v: Vec<u32> = t.trim().split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    (v.len() == 3).then_some(v)
+}
+fn newer() -> Option<bool> {
+    let mut c = curl(20);
+    c.arg(latest("version.txt"));
+    Some(version(&limits::run(c, "", 25).ok()?)? > version(env!("CARGO_PKG_VERSION"))?)
 }
 
 pub fn watch(send: Send) {
     std::thread::spawn(move || {
+        tidy();
+        let mine = own();
         let (mut seen, mut before, mut said) = (None, None, None);
         let (mut here, mut there) = (false, false);
         let mut asked: Option<Instant> = None;
         loop {
-            let now = std::fs::metadata(program()).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()));
+            let now = std::fs::metadata(program()).ok().map(|m| (m.len(), m.modified().ok()));
             // Not while it is still being written.
             if now.is_some() && now == before && now != seen {
                 seen = now;
-                here = differs();
+                // Whether the installed file is another program than the running one.
+                here = matches!((std::fs::read(program()), &mine), (Ok(a), Some(b)) if a != *b);
             }
             before = now;
             if !here && prefix().is_some() && asked.is_none_or(|a| a.elapsed() > Duration::from_secs(1800)) {
@@ -94,15 +109,61 @@ pub fn prepare(news: News, send: Send) {
         let r = r.and_then(|_| works());
         if r.is_err() && news == News::There && works().is_err() {
             // Nobody shall end up with a program that does not start, so the running one goes back to its place.
-            let new = program().with_extension("new");
-            let _ = std::fs::copy("/proc/self/exe", &new).and_then(|_| std::fs::rename(&new, program()));
+            if let Some(b) = own() {
+                let new = program().with_extension("new");
+                let _ = std::fs::write(&new, b).and_then(|_| fits(&new)).and_then(|_| put(&new, program()));
+            }
         }
         send(Msg::Built(r));
     });
 }
 
+/// The running program itself, also when another one has taken its place on the disk.
+fn own() -> Option<Vec<u8>> {
+    if cfg!(target_os = "linux") {
+        return std::fs::read("/proc/self/exe").ok();
+    }
+    static P: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    P.get_or_init(|| std::fs::read(program()).ok()).clone()
+}
+
+/// Puts a file in the place of another one, which may be running.
+fn put(new: &Path, to: &Path) -> std::io::Result<()> {
+    if cfg!(windows) && to.exists() {
+        // Windows lets nobody write over a running program, but it can be moved out of the way.
+        let mut old = to.with_extension("old");
+        for n in 2..20 {
+            if std::fs::remove_file(&old).is_ok() || !old.exists() {
+                break;
+            }
+            old = to.with_extension(format!("old{n}"));
+        }
+        std::fs::rename(to, old)?;
+    }
+    std::fs::rename(new, to)
+}
+/// Removes what an update moved out of the way.
+fn tidy() {
+    if !cfg!(windows) {
+        return;
+    }
+    for f in program().parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+        if f.path().extension().is_some_and(|e| e.to_string_lossy().starts_with("old")) && f.file_name().to_string_lossy().starts_with("s") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+fn fits(_p: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(_p, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    Ok(())
+}
+
 fn works() -> Result<(), String> {
-    let mut c = Command::new(program());
+    starts(program())
+}
+fn starts(p: &Path) -> Result<(), String> {
+    let mut c = os::command(p);
     c.arg("--version");
     match limits::run(c, "", 10) {
         Ok(t) if t.starts_with("Synagy Code") => Ok(()),
@@ -116,16 +177,55 @@ fn build(tell: &dyn Fn(u8)) -> Result<(), String> {
     let root = config::cache();
     // What is left of an update that was cut off.
     for d in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        if d.file_name().to_str().and_then(|n| n.strip_prefix("update-")).is_some_and(|pid| !Path::new("/proc").join(pid).exists()) {
+        let old = d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() > 7200);
+        if old && d.file_name().to_string_lossy().starts_with("update-") {
             let _ = std::fs::remove_dir_all(d.path());
         }
     }
     let dir = root.join(format!("update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let r = load(&dir).and_then(|_| install(&dir, to, tell));
+    let r = ready_made(&dir, to, tell).or_else(|e| {
+        // The finished program does not run everywhere. Whoever has Rust can build it here.
+        if cfg!(windows) || config::find("cargo").is_none() {
+            return Err(e);
+        }
+        load(&dir).and_then(|_| install(&dir, to, tell))
+    });
     let _ = std::fs::remove_dir_all(&dir);
     r
+}
+
+/// Gets the finished program, and puts it in place once it is whole and has started here.
+fn ready_made(dir: &Path, to: &Path, tell: &dyn Fn(u8)) -> Result<(), String> {
+    let name = PACKAGE.ok_or("No package for this computer")?;
+    let says = |e: std::io::Error| e.to_string();
+    let get = |file: &str, secs: u32| -> Result<PathBuf, String> {
+        let p = dir.join(file);
+        let o = curl(secs).arg("-o").arg(&p).arg(latest(file)).stdin(Stdio::null()).output().map_err(|_| "curl is missing")?;
+        if o.status.success() { Ok(p) } else { Err(last(&String::from_utf8_lossy(&o.stderr))) }
+    };
+    tell(10);
+    let (sum, package) = (get(&format!("{name}.sha256"), 30)?, get(name, 600)?);
+    tell(LAST);
+    let sum = std::fs::read_to_string(sum).map_err(says)?;
+    if sum.split_whitespace().next() != Some(os::sha256(&package).map_err(says)?.as_str()) {
+        return Err("sha256".into());
+    }
+    let new = dir.join("new");
+    std::fs::create_dir_all(&new).map_err(says)?;
+    let o = os::command(os::tar()).arg("-xf").arg(&package).arg("-C").arg(&new).stdin(Stdio::null()).output().map_err(says)?;
+    if !o.status.success() {
+        return Err(last(&String::from_utf8_lossy(&o.stderr)));
+    }
+    let new = new.join("synagy-code");
+    starts(&new.join(SCODE)).map_err(|_| "The new version does not start here")?;
+    for f in [SYC, SCODE] {
+        // First beside its place, since the cache may be on another disk.
+        let (near, at) = (to.join("bin").join(f).with_extension("new"), to.join("bin").join(f));
+        std::fs::copy(new.join(f), &near).and_then(|_| fits(&near)).and_then(|_| put(&near, &at)).map_err(says)?;
+    }
+    Ok(())
 }
 
 fn load(dir: &Path) -> Result<(), String> {
@@ -139,7 +239,7 @@ fn load(dir: &Path) -> Result<(), String> {
 
 fn install(dir: &Path, to: &Path, tell: &dyn Fn(u8)) -> Result<(), String> {
     // Gently, the agents need the processor too.
-    let mut c = Command::new("sh").args(["-c", "exec nice sh install.sh 2>&1"]).current_dir(dir).env("PREFIX", to).env_remove("CARGO_TARGET_DIR").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let mut c = os::command("sh").args(["-c", "exec nice sh install.sh 2>&1"]).current_dir(dir).env("PREFIX", to).env_remove("CARGO_TARGET_DIR").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let (mut n, mut text) = (0, String::new());
     if let Some(o) = c.stdout.take() {
         for l in BufReader::new(o).lines().map_while(Result::ok) {
@@ -163,15 +263,6 @@ fn last(t: &str) -> String {
 }
 
 // ── The change itself ──
-
-/// Open sockets of this process.
-pub fn sockets() -> Vec<RawFd> {
-    let l = std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten();
-    l.filter(|e| std::fs::read_link(e.path()).is_ok_and(|p| p.to_string_lossy().starts_with("socket:"))).filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
-}
-fn inherit(fd: RawFd, on: bool) {
-    unsafe { libc::fcntl(fd, libc::F_SETFD, if on { 0 } else { libc::FD_CLOEXEC }) };
-}
 
 /// How the window stands on the screen.
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, PartialEq)]
@@ -212,51 +303,96 @@ impl Stood {
     }
 }
 
-/// Becomes the installed version: the same process with the same options. The old window stays until `Hold` is dropped there.
-pub fn change(window: &[RawFd], stood: &Stood) {
-    for fd in window {
-        inherit(*fd, true);
-    }
-    std::env::set_var(HOLD, window.iter().map(RawFd::to_string).collect::<Vec<_>>().join(" "));
-    std::env::set_var(STOOD, serde_json::to_string(stood).unwrap_or_default());
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let e = Command::new(program()).args(&args).exec();
-    eprintln!("scode: the new version did not start: {e}");
-    // So the old one starts again. Its file is gone, but it is still there as long as it runs.
-    let _ = Command::new("/proc/self/exe").args(&args).exec();
-}
+/// On Linux the new version is the same process, and takes over the window of the old one.
+#[cfg(unix)]
+mod hand {
+    use super::{os, program, Stood, HOLD, STOOD};
+    use std::io::Read;
+    use std::os::fd::RawFd;
+    use std::os::unix::process::CommandExt;
 
-/// The window of the version before.
-pub struct Hold(Vec<RawFd>);
-impl Drop for Hold {
-    fn drop(&mut self) {
-        for fd in &self.0 {
-            unsafe { libc::close(*fd) };
+    /// A connection to the screen.
+    pub type Wire = RawFd;
+
+    /// Open sockets of this process.
+    pub fn wires() -> Vec<RawFd> {
+        let l = std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten();
+        l.filter(|e| std::fs::read_link(e.path()).is_ok_and(|p| p.to_string_lossy().starts_with("socket:"))).filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+    }
+    fn inherit(fd: RawFd, on: bool) {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, if on { 0 } else { libc::FD_CLOEXEC }) };
+    }
+
+    /// Becomes the installed version: the same process with the same options. The old window stays until `Hold` is dropped there.
+    pub fn change(window: &[Wire], stood: &Stood) {
+        for fd in window {
+            inherit(*fd, true);
+        }
+        std::env::set_var(HOLD, window.iter().map(RawFd::to_string).collect::<Vec<_>>().join(" "));
+        std::env::set_var(STOOD, serde_json::to_string(stood).unwrap_or_default());
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let e = os::command(program()).args(&args).exec();
+        eprintln!("scode: the new version did not start: {e}");
+        // So the old one starts again. Its file is gone, but it is still there as long as it runs.
+        let _ = os::command("/proc/self/exe").args(&args).exec();
+    }
+
+    /// The window of the version before.
+    pub struct Hold(Vec<RawFd>);
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            for fd in &self.0 {
+                unsafe { libc::close(*fd) };
+            }
         }
     }
+
+    /// Takes over from the version before. Has to be the first thing a program does.
+    pub fn arrive() -> Option<(Hold, Stood)> {
+        let fds: Vec<RawFd> = std::env::var(HOLD).ok()?.split(' ').filter_map(|f| f.parse().ok()).collect();
+        let stood = std::env::var(STOOD).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        std::env::remove_var(HOLD);
+        std::env::remove_var(STOOD);
+        for fd in &fds {
+            inherit(*fd, false);
+        }
+        // Programs that the version before had started are still ours, and somebody has to collect them.
+        let mut l = String::new();
+        let _ = std::fs::File::open(format!("/proc/self/task/{}/children", std::process::id())).and_then(|mut f| f.read_to_string(&mut l));
+        let l: Vec<i32> = l.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+        if !l.is_empty() {
+            std::thread::spawn(move || {
+                for p in l {
+                    unsafe { libc::waitpid(p, std::ptr::null_mut(), 0) };
+                }
+            });
+        }
+        Some((Hold(fds), stood))
+    }
 }
 
-/// Takes over from the version before. Has to be the first thing a program does.
-pub fn arrive() -> Option<(Hold, Stood)> {
-    let fds: Vec<RawFd> = std::env::var(HOLD).ok()?.split(' ').filter_map(|f| f.parse().ok()).collect();
-    let stood = std::env::var(STOOD).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    std::env::remove_var(HOLD);
-    std::env::remove_var(STOOD);
-    for fd in &fds {
-        inherit(*fd, false);
+/// On Windows the new version is a process of its own that opens its window where the old one was.
+#[cfg(windows)]
+mod hand {
+    use super::{os, program, Stood, STOOD};
+
+    pub type Wire = ();
+    pub struct Hold;
+
+    pub fn wires() -> Vec<Wire> {
+        vec![]
     }
-    // Programs that the version before had started are still ours, and somebody has to collect them.
-    let mut l = String::new();
-    let _ = std::fs::File::open(format!("/proc/self/task/{}/children", std::process::id())).and_then(|mut f| f.read_to_string(&mut l));
-    let l: Vec<i32> = l.split_whitespace().filter_map(|p| p.parse().ok()).collect();
-    if !l.is_empty() {
-        std::thread::spawn(move || {
-            for p in l {
-                unsafe { libc::waitpid(p, std::ptr::null_mut(), 0) };
-            }
-        });
+    pub fn change(_: &[Wire], stood: &Stood) {
+        let stood = serde_json::to_string(stood).unwrap_or_default();
+        if let Err(e) = os::command(program()).args(std::env::args_os().skip(1)).env(STOOD, stood).spawn() {
+            eprintln!("scode: the new version did not start: {e}");
+        }
     }
-    Some((Hold(fds), stood))
+    pub fn arrive() -> Option<(Hold, Stood)> {
+        let stood = std::env::var(STOOD).ok().and_then(|t| serde_json::from_str(&t).ok())?;
+        std::env::remove_var(STOOD);
+        Some((Hold, stood))
+    }
 }
 
 #[cfg(test)]
@@ -265,12 +401,23 @@ mod tests {
 
     #[test]
     fn versions_are_numbers() {
-        let v = |s: &str| version(&format!("[package]\nname = \"x\"\nversion = \"{s}\"\n"));
-        assert!(v("0.10.0") > v("0.9.3"));
-        assert!(v("1.0.0") > v("0.99.0"));
-        assert_eq!(v("0.1.0"), Some(vec![0, 1, 0]));
-        assert_eq!(v("soon"), None);
-        assert_eq!(version("404: Not Found"), None);
-        assert!(version(include_str!("../Cargo.toml")).is_some());
+        assert!(version("0.10.0\n") > version("0.9.3"));
+        assert!(version("1.0.0") > version("0.99.0"));
+        assert_eq!(version("0.1.0"), Some(vec![0, 1, 0]));
+        assert!(["soon", "", "404: Not Found", "1.2"].iter().all(|t| version(t).is_none()));
+        assert!(version(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[test]
+    fn a_new_file_takes_the_place_of_the_old_one() {
+        let d = std::env::temp_dir().join(format!("synagy-code-put-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (new, to) = (d.join("scode.new"), d.join("scode"));
+        for text in ["1", "2", "3"] {
+            std::fs::write(&new, text).unwrap();
+            put(&new, &to).unwrap();
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), text);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

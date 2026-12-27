@@ -1,11 +1,12 @@
 //! Pictures: finding them in the text of a session, loading, choosing and making them.
 
 use crate::config::{cache, find, home, Config};
+use crate::os;
 use crate::herdr::{Msg, Send};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::SystemTime;
 
 const ENDINGS: [&str; 5] = [".png", ".jpg", ".jpeg", ".webp", ".gif"];
@@ -72,14 +73,20 @@ pub fn save_clip(w: usize, h: usize, rgba: Vec<u8>, send: Send) {
     });
 }
 
+#[cfg(windows)]
+fn dialog(folder: bool, title: &str) -> Option<Option<Vec<PathBuf>>> {
+    let d = rfd::FileDialog::new().set_title(title);
+    Some(if folder { d.pick_folders() } else { d.add_filter("*.png *.jpg *.webp *.gif", &["png", "jpg", "jpeg", "webp", "gif"]).pick_files() })
+}
+#[cfg(unix)]
 fn dialog(folder: bool, title: &str) -> Option<Option<Vec<PathBuf>>> {
     let out = if let Some(z) = find("zenity") {
-        let mut c = Command::new(z);
+        let mut c = os::command(z);
         c.args(["--file-selection", "--title", title]);
         if folder { c.arg("--directory") } else { c.args(["--multiple", "--separator", "\n", "--file-filter", "*.png *.jpg *.jpeg *.webp *.gif"]) };
         c.output()
     } else {
-        let mut c = Command::new(find("kdialog")?);
+        let mut c = os::command(find("kdialog")?);
         c.args(["--title", title]);
         if folder { c.args(["--getexistingdirectory", "."]) } else { c.args(["--multiple", "--separate-output", "--getopenfilename", ".", "*.png *.jpg *.jpeg *.webp *.gif"]) };
         c.output()
@@ -119,7 +126,10 @@ fn key() -> Option<String> {
 }
 
 fn folder() -> PathBuf {
-    let pics = Command::new("xdg-user-dir").arg("PICTURES").output().ok().map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())).filter(|p| p.is_absolute() && *p != home());
+    if cfg!(windows) {
+        return home().join("Pictures").join("Synagy Code");
+    }
+    let pics = os::command("xdg-user-dir").arg("PICTURES").output().ok().map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())).filter(|p| p.is_absolute() && *p != home());
     pics.unwrap_or_else(|| home().join("Pictures")).join("Synagy Code")
 }
 
@@ -171,7 +181,7 @@ fn last_line(o: &std::process::Output) -> String {
 fn codex(text: &str, shape: &str, from: Option<&Path>) -> Result<PathBuf, String> {
     let (dir, since) = (work()?, SystemTime::now());
     let task = format!("Use your image generation tool exactly once and nothing else. Aspect ratio {shape}. {}Picture: {text}\nThen reply with the word done.", if from.is_some() { "Edit the attached picture. " } else { "" });
-    let mut c = Command::new(find("codex").ok_or("codex")?);
+    let mut c = os::command(find("codex").ok_or("codex")?);
     c.args(["exec", "--skip-git-repo-check", "-s", "read-only", "-C"]).arg(&dir);
     if let Some(p) = from {
         c.arg("-i").arg(p);
@@ -188,7 +198,7 @@ fn gemini(text: &str, shape: &str, from: Option<&Path>) -> Result<PathBuf, Strin
         json!(text),
         from.map_or(String::new(), |p| format!("ImagePaths: {}\n", json!([p])))
     );
-    let mut c = Command::new(find("agy").ok_or("agy")?);
+    let mut c = os::command(find("agy").ok_or("agy")?);
     c.args(["-p", &task, "--output-format", "json", "--print-timeout", "5m"]).current_dir(&dir);
     if let Some(d) = from.and_then(Path::parent) {
         c.arg("--add-dir").arg(d);
@@ -212,7 +222,7 @@ fn openrouter(model: &str, text: &str, shape: &str, from: Option<&Path>) -> Resu
     let file = work()?.join("ask.json");
     std::fs::write(&file, body.to_string()).map_err(|e| e.to_string())?;
     // The key goes in through a pipe, so that it never shows up in the list of processes.
-    let mut c = Command::new("curl").args(["-sS", "-m", "240", "-K", "-", "-H", "Content-Type: application/json", "--data-binary"]).arg(format!("@{}", file.display())).arg("https://openrouter.ai/api/v1/chat/completions").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let mut c = os::command("curl").args(["-sS", "-m", "240", "-K", "-", "-H", "Content-Type: application/json", "--data-binary"]).arg(format!("@{}", file.display())).arg("https://openrouter.ai/api/v1/chat/completions").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     if let Some(mut i) = c.stdin.take() {
         let _ = writeln!(i, "header = \"Authorization: Bearer {}\"", key().ok_or("OPENROUTER_API_KEY")?);
     }
@@ -232,7 +242,10 @@ mod tests {
 
     #[test]
     fn finds_files() {
-        let l = paths_in("● Read(shots/home.png) and `/tmp/a.JPG`, see https://x.y/z.png", "/work");
-        assert_eq!(l, ["/work/shots/home.png", "/tmp/a.JPG"].map(std::path::PathBuf::from));
+        let at = if cfg!(windows) { r"C:\work" } else { "/work" };
+        let l = paths_in("● Read(shots/home.png) and `shots/a.JPG`, see https://x.y/z.png", at);
+        assert_eq!(l, ["shots/home.png", "shots/a.JPG"].map(|p| std::path::Path::new(at).join(p)));
+        let whole = if cfg!(windows) { r"C:\tmp\a.png" } else { "/tmp/a.png" };
+        assert_eq!(paths_in(&format!("saved to {whole}."), at), [std::path::PathBuf::from(whole)]);
     }
 }
