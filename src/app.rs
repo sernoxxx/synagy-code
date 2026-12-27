@@ -6,6 +6,7 @@ use crate::gfx::{Batch, Gfx};
 use crate::herdr::{self, Herdr, Live, Msg, Owned, Pane, Send, Start, Status};
 use crate::keys;
 use crate::lang::{self, Lang, T};
+use crate::lever::Lever;
 use crate::light::Light;
 use crate::limits::{self, Limit, Order, Plan, Problem, Source};
 use crate::models::{self, Model, Used};
@@ -76,7 +77,8 @@ pub enum Act {
     Models(String),
     /// Gives a session this model, by its id and source.
     Model(String, String, String),
-    Effort(String, String),
+    /// The lever for the effort of a session.
+    Lever(String),
     Close(String),
     Answer(String, u8),
     Field,
@@ -154,6 +156,7 @@ pub enum Drag {
     Select,
     Field,
     Slide(Slide),
+    Lever,
     Input,
     Shot { path: PathBuf },
 }
@@ -267,6 +270,9 @@ pub struct App {
     pub hover: Option<Act>,
     pub warm: HashMap<u64, Spring>,
     pub slide: HashMap<u64, (Spring, Spring)>,
+    pub lever: Lever,
+    /// When a card was last scrolled.
+    rolled: f64,
     pub mouse: (f32, f32),
     pub mods: ModifiersState,
     pub drag: Drag,
@@ -390,6 +396,8 @@ impl App {
             hover: None,
             warm: HashMap::new(),
             slide: HashMap::new(),
+            lever: Lever::new(),
+            rolled: 0.0,
             mouse: (-1.0, -1.0),
             mods: ModifiersState::empty(),
             drag: Drag::None,
@@ -783,6 +791,7 @@ impl App {
         }
         s.picked = Some(new);
         s.held = s.busy();
+        s.sent += 1;
         let (h, send, id, way) = (self.herdr.clone(), self.send.clone(), id.to_string(), self.herdr.way());
         std::thread::spawn(move || {
             let _way = way;
@@ -1338,7 +1347,7 @@ impl App {
                         u.effort = s.uses().effort;
                     }
                     s.used = Some(u);
-                    if !s.held {
+                    if !s.held && s.sent < 2 {
                         s.picked = None;
                     }
                 }
@@ -1349,7 +1358,8 @@ impl App {
                     if !s.asks() {
                         s.wanted = None;
                     }
-                    let p = if s.held { None } else { s.picked.take() };
+                    s.sent = s.sent.saturating_sub(1);
+                    let p = if s.held || s.sent > 0 { None } else { s.picked.take() };
                     if let (Some(p), Some(u), Some("hermes")) = (p, &mut s.used, s.pane.agent.as_deref()) {
                         u.effort = p.effort;
                     }
@@ -1563,7 +1573,7 @@ impl App {
 
     pub fn act(&mut self, a: Act, x: f32, y: f32) {
         match a {
-            Act::Nothing | Act::Field | Act::Divider(_) => {}
+            Act::Nothing | Act::Field | Act::Divider(_) | Act::Lever(_) => {}
             Act::Body(id) | Act::Head(id) => self.focus_on_and_place(&id),
             Act::Small(id) | Act::Mark(id) => self.go(&id),
             Act::Away(id) => {
@@ -1580,7 +1590,6 @@ impl App {
                 self.toggle(Card::Models(id))
             }
             Act::Model(id, m, by) => self.use_model(&id, Some((m, by)), None),
-            Act::Effort(id, e) => self.use_model(&id, None, Some(e)),
             Act::Close(id) => {
                 self.card = None;
                 self.herdr.tell(&self.send, "pane.close", json!({"pane_id": id}));
@@ -1836,6 +1845,7 @@ impl App {
                 self.fold();
             }
             Drag::Slide(s) => self.slide_to(*s, x),
+            Drag::Lever => self.lever.pull(x),
             Drag::Input => {
                 if let Some(f) = self.form.at.clone() {
                     let at = self.caret_in(&f, x);
@@ -1924,6 +1934,10 @@ impl App {
                 Act::Slide(s) => {
                     self.drag = Drag::Slide(*s);
                     return self.slide_to(*s, x);
+                }
+                Act::Lever(_) => {
+                    self.drag = Drag::Lever;
+                    return self.lever.grab(x);
                 }
                 Act::Input(f) => {
                     if self.form.at.as_ref() != Some(f) {
@@ -2044,6 +2058,7 @@ impl App {
                 self.copy_selected();
             }
             Drag::Slide(_) => self.slid(),
+            Drag::Lever => self.lever.let_go(self.now),
             Drag::Shot { path } => {
                 self.ghost = None;
                 let over = self.sessions.iter().find(|s| s.role != Role::Hidden && s.r.goal().has(x, y)).map(|s| s.id().to_string());
@@ -2094,6 +2109,12 @@ impl App {
     pub fn scroll(&mut self, dy: f32, lines: bool) {
         let (x, y) = self.mouse;
         if self.card.is_some() && self.card_r.has(x, y) {
+            // A list that is being scrolled does not catch on the lever when it comes by.
+            if self.now - self.rolled > 0.4 && matches!(self.hit(x, y), Some(Act::Lever(_))) {
+                self.lever.turn(if lines { dy } else { dy / 40.0 }, self.now);
+                return self.wake();
+            }
+            self.rolled = self.now;
             let s = &mut self.card_scroll;
             // A wheel glides from notch to notch, a touchpad is followed at once.
             if lines { s.t -= dy * 64.0 } else { s.snap(s.t - dy) }
@@ -2410,7 +2431,7 @@ impl App {
             let gone = std::mem::replace(&mut self.now, 0.0);
             self.last = 0.0;
             self.note = None;
-            (self.scrolled, self.sized, self.slashed, self.pressed) = (self.scrolled - gone, self.sized - gone, self.slashed - gone, self.pressed - gone);
+            (self.scrolled, self.sized, self.slashed, self.pressed, self.rolled) = (self.scrolled - gone, self.sized - gone, self.slashed - gone, self.pressed - gone, self.rolled - gone);
             self.light.flare(self.light.rest, 0.0, 0.01);
         }
         let dt = ((self.now - self.last) as f32).clamp(0.001, if self.moving { 0.05 } else { 0.012 });
@@ -2451,6 +2472,11 @@ impl App {
         for s in self.warm.values_mut() {
             m |= s.step(soft);
         }
+        let open = matches!(self.card, Some(Card::Models(_)));
+        if let Some((id, effort)) = self.lever.due(self.now, open) {
+            self.use_model(&id, None, Some(effort));
+        }
+        m |= self.lever.step(dt, self.cfg.motion.strength);
         for s in self.slide.values_mut() {
             m |= s.0.step(dt) | s.1.step(dt);
         }
@@ -2491,7 +2517,7 @@ impl App {
         let making = self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()));
         if self.moving {
             Next::Now
-        } else if making || talking || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
+        } else if (open && (self.lever.alive() || self.lever.waits())) || making || talking || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
             Next::In(1.0 / 30.0)
         } else if self.note.is_some() || self.ready {
             Next::In(0.3)

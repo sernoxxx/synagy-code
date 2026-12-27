@@ -52,8 +52,8 @@ pub enum Row {
     Service(crate::limits::Limit),
     /// A command that runs, and since when.
     Run(String, i64),
-    /// Levels side by side over the whole width.
-    Steps(Vec<(String, Act, bool)>),
+    /// The effort of a session: all levels, and the one in use.
+    Lever { id: String, levels: Vec<String>, at: Option<usize> },
     Slider { text: String, s: Slide },
     Paint { text: String, h: Hue },
     Input { text: String, f: Field, hint: String },
@@ -1063,7 +1063,7 @@ impl App {
                 let now = list.iter().find(|m| crate::models::same(m, &used.model));
                 if let Some(m) = now.filter(|m| !m.efforts.is_empty() && self.find.is_empty()) {
                     v.push(Row::Title(l.t(T::effort).into()));
-                    v.push(Row::Steps(m.efforts.iter().map(|e| (crate::models::label(e), Act::Effort(id.clone(), e.clone()), *e == used.effort)).collect()));
+                    v.push(Row::Lever { id: id.clone(), at: m.efforts.iter().position(|e| *e == used.effort), levels: m.efforts.clone() });
                 }
                 v.push(Row::Title(if !self.find.is_empty() { self.find.clone() } else { l.t(if long { T::search } else { T::model }).into() }));
                 let find = self.find.to_lowercase();
@@ -1145,6 +1145,7 @@ impl App {
             Row::Note(t) => 12.0 + 19.0 * self.t.wrap(&self.b, t, inner, 13.0, 420).len() as f32,
             Row::Item { sub, .. } if !sub.is_empty() => 52.0,
             Row::Run(t, _) => 14.0 + 20.0 * self.t.wrap(&self.b, t, inner - 78.0, 14.0, 420).len().min(6) as f32,
+            Row::Lever { .. } => 76.0,
             Row::Service(l) => 44.0 + 24.0 * l.bars.len() as f32,
             _ => self.own_row_height(row, inner),
         }
@@ -1268,20 +1269,20 @@ impl App {
                     self.txt(r.right() - 14.0 - w, y, &when, 14.0, 420, t3());
                 }
             }
-            Row::Steps(l) => {
-                let w = (r.w - 12.0) / l.len() as f32;
-                let at = l.iter().position(|o| o.2);
-                if let Some(i) = at {
-                    let q = Rect::new(r.x + 6.0 + w * i as f32, r.cy() - 17.0, w, 34.0);
-                    self.b.boxed(q, 17.0, veil(0.12));
-                    self.b.lit(q, 17.0, q.w / 2.0, q.w * 0.8, 11.0, 0.0, theme::glow(0x468cff, 0.75 * self.cfg.glow), theme::glow(0x468cff, 0.3 * self.cfg.glow), 0.5, 0.8);
+            Row::Lever { id, levels, at } => {
+                let act = Act::Lever(id.clone());
+                let over = if matches!(self.drag, Drag::Lever) { 1.0 } else { self.warm(&act) };
+                self.awake |= self.lever.set(&id, &levels, at, r);
+                // Its light shines out over the sides of the card.
+                let clip = self.b.clip;
+                (self.b.clip.x, self.b.clip.w) = (0.0, self.w);
+                self.lever.draw(&mut self.b, r, self.cfg.glow, self.cfg.motion.strength, self.now, over);
+                self.b.clip = clip;
+                for (i, l) in levels.iter().enumerate() {
+                    let c = mix(t3(), t1(), self.lever.lit(i));
+                    self.mid(self.lever.stop(i), r.y + 57.0, &crate::models::label(l), 14.0, 420, c);
                 }
-                for (i, (text, act, on)) in l.into_iter().enumerate() {
-                    let k = self.warm(&act);
-                    let q = Rect::new(r.x + 6.0 + w * i as f32, r.cy() - 17.0, w, 34.0);
-                    self.mid(q.cx(), q.cy(), &text, 14.0, 420, if on { t1() } else { mix(t3(), t1(), k) });
-                    self.hot(q, act);
-                }
+                self.hot(r, act);
             }
             Row::Run(t, since) => {
                 let room = r.w - 28.0 - 78.0;

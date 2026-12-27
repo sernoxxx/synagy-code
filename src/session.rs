@@ -52,6 +52,8 @@ pub struct Session {
     /// Its model and effort, and what the user just picked, until the agent shows it.
     pub used: Option<Used>,
     pub picked: Option<Used>,
+    /// How many picks are on their way to the agent. Until the last one is there, what it shows may be an earlier one.
+    pub sent: u32,
     /// It was picked while the agent works, which only shows it with its next task.
     pub held: bool,
     /// What it uses after a yes and after a no, in case the agent asks whether it really shall switch.
@@ -99,6 +101,7 @@ impl Session {
             runs_o: Spring::unit(0.0, 190.0, 1.0),
             used: None,
             picked: None,
+            sent: 0,
             held: false,
             wanted: None,
             switch: false,

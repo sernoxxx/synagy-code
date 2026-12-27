@@ -8,6 +8,7 @@ mod herdr;
 mod icons;
 mod keys;
 mod lang;
+mod lever;
 mod light;
 mod limits;
 mod pictures;

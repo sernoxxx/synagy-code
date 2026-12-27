@@ -14,7 +14,7 @@ pub struct Spring {
     pub t: f32,
     v: f32,
     pub k: f32,
-    d: f32,
+    pub d: f32,
     eps: f32,
 }
 
@@ -26,6 +26,10 @@ impl Spring {
     /// For values between 0 and 1.
     pub fn unit(x: f32, k: f32, d: f32) -> Self {
         Self { x, t: x, v: 0.0, k, d, eps: 0.0006 }
+    }
+    /// How fast it moves right now.
+    pub fn speed(&self) -> f32 {
+        self.v
     }
     pub fn snap(&mut self, x: f32) {
         self.x = x;

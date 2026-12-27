@@ -66,6 +66,7 @@ void main(){
   else if(kind==7){ float l=length(a), R=h.x; float m=clamp(R-l+0.5,0.0,1.0)*clamp(l-(R-q.z)+0.5,0.0,1.0); float w=fract(atan(a.x,-a.y)/6.2831853-u.y+1.0);
     if(q.y<0.5){ vec4 x=w<u.x? c : c2; o=vec4(x.rgb,1.0)*x.a*m; }
     else { vec3 z=mix(c.rgb,mix(c2.rgb,vec3(1.0),smoothstep(0.88,0.98,w)),smoothstep(0.6,0.88,w)); float g=mix(0.1,1.0,smoothstep(0.3,0.62,w))*(w>0.99?(1.0-w)*100.0:1.0); o=vec4(z,1.0)*max(g,0.1)*c.a*m; } }
+  else if(kind==8){ float d=box(a,h,min(q.y,min(h.x,h.y))); vec4 x=mix(c,c2,pow(clamp(t.x,0.0,1.0),q.z)); o=vec4(x.rgb,1.0)*x.a*clamp(0.5-d,0.0,1.0); }
   if(f.y>f.x) o*=smoothstep(f.x,f.y,p.y);
   if(f.w>f.z) o*=1.0-smoothstep(f.z,f.w,p.y);
 }"#;
@@ -157,6 +158,10 @@ impl Batch {
     pub fn halo(&mut self, r: Rect, radius: f32, size: f32, c: Rgba, from: f32, to: f32) {
         let s = self.s;
         self.push(self.px(r), [from, to, 0.0, 0.0], c, [0.0; 4], [6.0, radius * s, size * s, size * 1.6 * s], 0);
+    }
+    /// A box that turns from `c` on the left into `c2` on the right. The higher `bend`, the later.
+    pub fn fill(&mut self, r: Rect, radius: f32, c: Rgba, c2: Rgba, bend: f32) {
+        self.push(self.px(r), [0.0; 4], c, c2, [8.0, radius * self.s, bend, 0.0], 0);
     }
     pub fn ring(&mut self, r: Rect, w: f32, part: f32, c: Rgba, rest: Rgba) {
         self.push(self.px(r), [part, 0.0, 0.0, 0.0], c, rest, [7.0, 0.0, w * self.s, 0.0], 0);

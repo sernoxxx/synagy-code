@@ -128,6 +128,12 @@ pub fn glow(c: u32, a: f32) -> Rgba {
         rgb(if to == ACCENT { c } else { *t.tones.entry(c).or_insert_with(|| tone(c, to)) }, a)
     })
 }
+/// A tone of the light that keeps only the part `k` of its colour, just as bright.
+pub fn pale(c: u32, a: f32, k: f32) -> Rgba {
+    let g = glow(c, 1.0);
+    let [l, x, y] = lab(join([0, 1, 2].map(|i| (g[i] * 255.0).round() as i32)));
+    rgb(rgb_of(l, x * k, y * k), a)
+}
 /// Text on a body filled with the accent.
 pub fn on_accent() -> Rgba {
     on(THEME.with_borrow(|t| t.accent))

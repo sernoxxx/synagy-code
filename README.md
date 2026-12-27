@@ -9,7 +9,7 @@ Your agents keep running in real terminals inside [herdr](https://herdr.dev). Sy
 - **The stage.** Click a small session and it swaps places with the large one. Drag it onto the stage to see both, beside or below each other.
 - **You see who needs you.** A spinning ring works, a blue **?** asks, a white **1** is finished. Questions come with buttons, so you can answer without switching.
 - **You see what still runs.** Every command an agent has running stands there with its time, also those in the background. Click it for the whole command.
-- **Model and effort** stand in the text field. Click them to pick another, always from what this agent offers: Claude Code, Codex, Antigravity, OpenCode and Hermes.
+- **Model and effort** stand in the text field. Click them to pick another, always from what this agent offers. Pull the effort with the mouse or turn it with the wheel, and the higher it goes, the stronger it glows: Claude Code, Codex, Antigravity, OpenCode and Hermes.
 - **One text field** for every agent. It writes into the real agent, `/` opens the agent's own commands.
 - **Pictures** show up beside the line that mentions them. Click for large, drag into the text field, or make new ones with your ChatGPT or Gemini plan or OpenRouter.
 - **Speak** instead of typing, with a free model on your own computer or with your API key.
