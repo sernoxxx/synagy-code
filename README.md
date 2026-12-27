@@ -2,7 +2,9 @@
 
 One window for all your coding agents, on Linux.
 
-https://github.com/user-attachments/assets/91bb71d0-544e-4342-ac2b-d3552e3aa6ae
+https://github.com/user-attachments/assets/37e3ce82-38de-4678-b0e9-845b607f1752
+
+<sub>The film does not play? Older iPhones and Macs need [this version](docs/film.md).</sub>
 
 Claude Code, Codex and the others keep running in real terminals inside [herdr](https://herdr.dev). Synagy Code is the window on top: one session large, the rest live beside it, one text field for all of them. Close it, and no agent stops.
 
