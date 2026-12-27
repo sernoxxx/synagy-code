@@ -1,0 +1,32 @@
+<!-- {"title": "Get a notification when Claude Code needs you", "short": "Notifications", "description": "Three ways to be told when Claude Code asks something or is done: the terminal, a hook for Linux and macOS, or a window that opens the right session."} -->
+<p class="lead">An agent asks for permission ten seconds after you looked away, and then it waits. With a notification you can do something else in the meantime.</p>
+
+<h2>What the terminal can do</h2>
+<p>In Ghostty, Kitty and iTerm2, Claude Code sends desktop notifications by itself. iTerm2 shows them once you switch on its alerts under Settings, Profiles, Terminal. Inside tmux, this line in <code>~/.tmux.conf</code> lets them through:</p>
+<pre><code>set -g allow-passthrough on</code></pre>
+<p>In other terminals it can ring the bell. Put this into <code>~/.claude/settings.json</code>:</p>
+<pre><code>{ "preferredNotifChannel": "terminal_bell" }</code></pre>
+
+<h2>A hook for every terminal</h2>
+<p>Claude Code runs a command of yours when it needs you. This is the version for Linux:</p>
+<pre><code>{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "permission_prompt|idle_prompt",
+        "hooks": [
+          { "type": "command", "command": "notify-send 'Claude Code' 'Needs you'" }
+        ]
+      }
+    ]
+  }
+}</code></pre>
+<p>On a Mac the command is:</p>
+<pre><code>osascript -e 'display notification "Needs you" with title "Claude Code"'</code></pre>
+<p><code>permission_prompt</code> comes about six seconds after the question, if you have not typed since. <code>idle_prompt</code> comes about a minute after the last answer. A <code>Stop</code> hook runs right when an answer is finished.</p>
+
+<h2>What is still missing then</h2>
+<p>The notification says that somebody waits, but a click does not open the right tab. And Codex, OpenCode and the others need a setup of their own.</p>
+
+<h2>Without any setup</h2>
+<p>Synagy Code tells you when any of its agents asks something or is done, as long as another window is in front. A click opens that session. The question stands there with its answers as buttons. There is a sound for each: done, asks, an error, a limit reached. Each one can be switched off.</p>

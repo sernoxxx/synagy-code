@@ -1,0 +1,27 @@
+<!-- {"title": "Better prompts for Claude Code and Codex", "short": "Better prompts", "description": "The four things a coding agent has to know before it starts, with an example, and how to have rough or dictated messages rewritten before they are sent."} -->
+<p class="lead">Most wasted turns begin with a message that leaves something open. The agent guesses, changes five files, and you notice it afterwards. Four things prevent that.</p>
+
+<h2>What belongs in a message</h2>
+<ul>
+<li><strong>The goal.</strong> What should be different afterwards?</li>
+<li><strong>The place.</strong> Which file, page or function? What stays as it is?</li>
+<li><strong>The limits.</strong> No new packages, keep the style, the old address has to go on working.</li>
+<li><strong>The proof.</strong> Which test or which look at the page shows that it works?</li>
+</ul>
+
+<h2>An example</h2>
+<p>Before:</p>
+<pre><code>fix the sidebar thing and make it cleaner</code></pre>
+<p>After:</p>
+<pre><code>The sidebar in src/Sidebar.tsx covers the text on phones.
+Below 700 px it should start closed and open with the menu button.
+Leave the desktop layout as it is and add no packages.
+Check it at 390 px and run the tests for Sidebar.</code></pre>
+<p>Not every message needs that. For "yes", "run the tests" or a small fix, short is right. For larger things, ask for a plan first and read it before anything is changed.</p>
+
+<h2>Write the rules down once</h2>
+<p>What is always true does not belong in every message. Claude Code reads <code>CLAUDE.md</code>, and Codex and many others read <code>AGENTS.md</code>. Keep it short: how to build and test, what must not be touched, how you want things written.</p>
+
+<h2>Have it rewritten</h2>
+<p>Synagy Code has a switch for this, Prompt Boost. A small model looks at your message before it is sent. A clear one goes out as it is. A long, unclear or dictated one is rewritten, and you can read the new version first. Short answers and commands with <code>/</code> are never touched. It uses your Claude, Codex or Gemini plan or an API key, and it is off until you switch it on. Your message then goes to the service you choose.</p>
+<p>If you only use Claude Code, <a href="https://github.com/sernoxxx/claude-prompt-boost">claude-prompt-boost</a> does something similar as a hook, without the window.</p>

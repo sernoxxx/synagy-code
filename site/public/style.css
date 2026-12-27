@@ -96,6 +96,8 @@ html:not(.room) .hero .words { width: 100%; }
 @media (max-aspect-ratio: 1/1) {
 	html { font-size: 17px; }
 	header { padding-block: 8px; }
+	header .home { white-space: nowrap; }
+	header nav { gap: 16px; }
 	h1, h2 { font-size: clamp(30px, 8.6vw, 54px); }
 	h2 + p, .js.room [data-side=center] h2 + p { margin-top: 12px; margin-inline: 0; max-width: none; }
 	.js.room .pin, .js.room [data-side] .pin { align-items: flex-end; justify-content: flex-start; padding: 84px 24px max(9svh, 40px); text-align: left; }
