@@ -247,7 +247,7 @@ pub struct Config {
     /// What this was called before there was one for each.
     #[serde(skip_serializing)]
     openrouter_voice_model: String,
-    /// Agents that are installed but not offered for new sessions, by herdr's name.
+    /// Agents that are installed but not offered for new sessions, by name.
     pub hidden_agents: Vec<String>,
     pub colors: Colors,
     pub motion: Motion,

@@ -1,5 +1,5 @@
-//! What differs between Linux and Windows: starting programs, the connection to herdr, the usual folders, and how a
-//! window comes to the front. Notifications, sounds and the microphone have their own differences in their own files.
+//! What differs between Linux, macOS and Windows: starting programs, the connection to the server, the usual folders, and
+//! how a window comes to the front. Notifications, sounds and the microphone have their own differences in their own files.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,7 @@ pub fn shell(line: &str) -> Command {
 
 /// Opens a web address in the browser.
 pub fn browse(url: &str) {
-    let mut c = if cfg!(windows) { command("rundll32") } else { command("xdg-open") };
+    let mut c = command(if cfg!(windows) { "rundll32" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
     if cfg!(windows) {
         c.arg("url.dll,FileProtocolHandler");
     }
@@ -92,22 +92,18 @@ pub fn folder(k: Kind) -> PathBuf {
     };
     own(var).unwrap_or_else(|| home().join(or)).join(me)
 }
-/// Where herdr keeps its settings and its socket.
-pub fn herdr() -> PathBuf {
-    let own = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
-    let usual = || if cfg!(windows) { own("APPDATA").unwrap_or_else(|| home().join("AppData").join("Roaming")) } else { home().join(".config") };
-    own("XDG_CONFIG_HOME").unwrap_or_else(usual).join("herdr")
-}
-
 /// Looks a program up in PATH and in the usual places of a desktop start, where PATH is short.
 pub fn find(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut more = vec![home().join(".local/bin"), home().join(".cargo/bin"), home().join(".npm-global/bin"), home().join(".bun/bin")];
     if cfg!(windows) {
         let own = |k: &str, rest: &str| std::env::var_os(k).map(|d| PathBuf::from(d).join(rest));
-        more.extend([own("APPDATA", "npm"), own("LOCALAPPDATA", "Programs\\Herdr\\bin"), own("LOCALAPPDATA", "Microsoft\\WinGet\\Links"), own("SystemRoot", "System32")].into_iter().flatten());
+        more.extend([own("APPDATA", "npm"), own("LOCALAPPDATA", "Microsoft\\WinGet\\Links"), own("SystemRoot", "System32")].into_iter().flatten());
     } else {
         more.push("/usr/local/bin".into());
+        if cfg!(target_os = "macos") {
+            more.push("/opt/homebrew/bin".into());
+        }
     }
     let ends: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
     std::env::split_paths(&path).chain(more).flat_map(|d| ends.iter().map(move |e| d.join(format!("{name}{e}")))).find(|p| p.is_file())
@@ -140,92 +136,56 @@ pub fn zone() -> i64 {
     -60 * (z.Bias + if summer { z.DaylightBias } else { z.StandardBias }) as i64
 }
 
-// ── The connection to herdr ──
+// ── The connection to the server ──
 
 #[cfg(unix)]
-pub use std::os::unix::net::UnixStream as Stream;
-
-/// herdr's named pipe. Reading happens in a thread, since a pipe knows no time limit.
+pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(windows)]
-pub struct Stream {
-    pipe: std::fs::File,
-    from: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
-    rest: Vec<u8>,
-    limit: std::cell::Cell<Option<std::time::Duration>>,
+pub use uds_windows::{UnixListener as Listener, UnixStream as Stream};
+
+/// A folder that nobody else can look into. On Windows it lies in one that sees to that.
+pub fn only_mine(_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
 }
 
-#[cfg(windows)]
-impl Stream {
-    /// The name of the pipe is the path of the socket that herdr would have elsewhere.
-    pub fn connect(path: &Path) -> std::io::Result<Self> {
-        let name = format!(r"\\.\pipe\{}", path.display());
-        let from = std::time::Instant::now();
-        loop {
-            match std::fs::OpenOptions::new().read(true).write(true).open(&name) {
-                Ok(pipe) => return Ok(Self { pipe, from: None, rest: vec![], limit: Default::default() }),
-                // All of its ends are taken for a moment.
-                Err(e) if e.raw_os_error() == Some(231) && from.elapsed().as_secs() < 3 => std::thread::sleep(std::time::Duration::from_millis(15)),
-                Err(e) => return Err(e),
+/// A program that was started from the Dock knows only the shortest PATH. The shell of the user knows the whole one, but
+/// takes its time to tell, so it is asked again only for the next start.
+pub fn path() {
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::getppid() } == 1 {
+        let kept = folder(Kind::Cache).join("path");
+        let ask = |to: PathBuf| {
+            let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            let o = command(sh).args(["-ilc", "printf '\\n%s' \"PATH=$PATH\""]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+            let p = String::from_utf8_lossy(&o.stdout).lines().rev().find_map(|l| l.strip_prefix("PATH=").map(String::from)).filter(|p| p.contains("/bin"))?;
+            std::fs::create_dir_all(to.parent()?).and_then(|_| std::fs::write(&to, &p)).ok();
+            Some(p)
+        };
+        let p = match std::fs::read_to_string(&kept) {
+            Ok(p) => {
+                std::thread::spawn(move || ask(kept));
+                Some(p)
             }
+            Err(_) => ask(kept),
+        };
+        if let Some(p) = p {
+            std::env::set_var("PATH", p);
         }
     }
-    pub fn set_read_timeout(&self, limit: Option<std::time::Duration>) -> std::io::Result<()> {
-        self.limit.set(limit);
-        Ok(())
-    }
 }
-#[cfg(windows)]
-impl std::io::Read for Stream {
-    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
-        use std::sync::mpsc::RecvTimeoutError;
-        if self.rest.is_empty() {
-            if self.from.is_none() {
-                let mut pipe = self.pipe.try_clone()?;
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let mut b = vec![0; 1 << 16];
-                    loop {
-                        let r = match pipe.read(&mut b) {
-                            Ok(n) => Ok(b[..n].to_vec()),
-                            // The other side is gone.
-                            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(vec![]),
-                            Err(e) => Err(e),
-                        };
-                        let over = r.as_ref().map_or(true, Vec::is_empty);
-                        if tx.send(r).is_err() || over {
-                            return;
-                        }
-                    }
-                });
-                self.from = Some(rx);
-            }
-            let Some(rx) = &self.from else { return Ok(0) };
-            self.rest = match self.limit.get() {
-                Some(l) => match rx.recv_timeout(l) {
-                    Ok(r) => r?,
-                    Err(RecvTimeoutError::Timeout) => return Err(std::io::ErrorKind::TimedOut.into()),
-                    Err(RecvTimeoutError::Disconnected) => return Ok(0),
-                },
-                None => rx.recv().unwrap_or_else(|_| Ok(vec![]))?,
-            };
-        }
-        let n = self.rest.len().min(to.len());
-        to[..n].copy_from_slice(&self.rest[..n]);
-        self.rest.drain(..n);
-        Ok(n)
-    }
-}
-#[cfg(windows)]
-impl std::io::Write for Stream {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.pipe.write(b)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+
+/// Cuts this process off from the terminal that it was started in.
+pub fn alone() {
+    #[cfg(unix)]
+    unsafe {
+        libc::setsid();
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
 }
 
-/// Starts herdr's server so that nothing of ours takes it along: with a session, a parent and, under systemd, a scope of
+/// Starts the server so that nothing of ours takes it along: with a session, a parent and, under systemd, a scope of
 /// its own.
 #[cfg(unix)]
 pub fn apart(server: &Command) {
@@ -258,12 +218,12 @@ pub fn apart(server: &Command) {
 // ── The window ──
 
 /// Brings the window to the front after a click on a notification. `token` is what the desktop gave for it.
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 pub fn raise(w: &winit::window::Window, _token: &str) {
     w.set_minimized(false);
     w.focus_window();
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn raise(w: &winit::window::Window, token: &str) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if !matches!(w.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_))) {
@@ -294,7 +254,7 @@ pub fn raise(w: &winit::window::Window, token: &str) {
 }
 
 /// Hands the token to the desktop, over the connection that the window has already.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn activate(w: &winit::window::Window, token: &str) -> Option<()> {
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     use wayland_client::backend::{Backend, ObjectId};
@@ -338,7 +298,10 @@ pub fn tar() -> PathBuf {
 
 /// The checksum of a file, as sha256 in hexadecimal.
 pub fn sha256(p: &Path) -> std::io::Result<String> {
-    let mut c = if cfg!(windows) { command("certutil") } else { command("sha256sum") };
+    let mut c = command(if cfg!(windows) { "certutil" } else if cfg!(target_os = "macos") { "shasum" } else { "sha256sum" });
+    if cfg!(target_os = "macos") {
+        c.args(["-a", "256"]);
+    }
     let o = if cfg!(windows) { c.arg("-hashfile").arg(p).arg("SHA256") } else { c.arg(p) }.output()?;
     let t = String::from_utf8_lossy(&o.stdout).into_owned();
     let is = |w: &&str| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit());

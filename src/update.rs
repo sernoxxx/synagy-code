@@ -1,7 +1,7 @@
 //! New versions: finds one on this computer or on GitHub, gets it from there, and changes into it in place.
-//! The agents live in the herdr server, so they do not notice.
+//! The agents live in the server, a process of its own, so they do not notice.
 
-use crate::herdr::{Msg, Send};
+use crate::host::{Msg, Send};
 use crate::{config, limits, os};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ pub use hand::{arrive, change, wires, Hold, Wire};
 
 const REPO: &str = "sernoxxx/synagy-code";
 /// The connection of the window that stays on the screen until the new version has drawn its own.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const HOLD: &str = "SCODE_HOLD";
 /// How that window stood there.
 const STOOD: &str = "SCODE_STOOD";
@@ -29,10 +29,17 @@ pub enum News {
 /// The file of this program. The first call has to come before a new version takes its place.
 pub fn program() -> &'static Path {
     static P: OnceLock<PathBuf> = OnceLock::new();
-    P.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| "scode".into()))
+    P.get_or_init(|| {
+        let p = std::env::current_exe().unwrap_or_else(|_| "scode".into());
+        // On a Mac the command is only a link into the app.
+        if cfg!(target_os = "macos") { p.canonicalize().unwrap_or(p) } else { p }
+    })
 }
-/// The folder it was installed to, if it was installed at all.
+/// The folder it was installed to, if it was installed at all. On a Mac that is the app.
 fn prefix() -> Option<&'static Path> {
+    if cfg!(target_os = "macos") {
+        return program().ancestors().nth(3).filter(|a| a.extension().is_some_and(|e| e == "app"));
+    }
     program().parent().filter(|d| d.file_name().is_some_and(|n| n == "bin")).and_then(Path::parent)
 }
 
@@ -41,6 +48,10 @@ const PACKAGE: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x8
     Some("synagy-code-linux-x86_64.tar.gz")
 } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
     Some("synagy-code-linux-aarch64.tar.gz")
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    Some("synagy-code-macos-aarch64.tar.gz")
+} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    Some("synagy-code-macos-x86_64.tar.gz")
 } else if cfg!(windows) {
     Some("synagy-code-windows-x86_64.zip")
 } else {
@@ -187,7 +198,7 @@ fn build(tell: &dyn Fn(u8)) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let r = ready_made(&dir, to, tell).or_else(|e| {
         // The finished program does not run everywhere. Whoever has Rust can build it here.
-        if cfg!(windows) || config::find("cargo").is_none() {
+        if !cfg!(target_os = "linux") || config::find("cargo").is_none() {
             return Err(e);
         }
         load(&dir).and_then(|_| install(&dir, to, tell))
@@ -219,6 +230,26 @@ fn ready_made(dir: &Path, to: &Path, tell: &dyn Fn(u8)) -> Result<(), String> {
         return Err(last(&String::from_utf8_lossy(&o.stderr)));
     }
     let new = new.join("synagy-code");
+    if cfg!(target_os = "macos") {
+        // The app is changed as a whole, because its signature covers all of it.
+        let app = new.join("Synagy Code.app");
+        starts(&app.join("Contents/MacOS").join(SCODE)).map_err(|_| "The new version does not start here")?;
+        let (near, old) = (to.with_extension("new"), to.with_extension("old"));
+        for d in [&near, &old] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let o = os::command("cp").arg("-R").arg(&app).arg(&near).output().map_err(says)?;
+        if !o.status.success() {
+            return Err(last(&String::from_utf8_lossy(&o.stderr)));
+        }
+        std::fs::rename(to, &old).map_err(says)?;
+        if let Err(e) = std::fs::rename(&near, to) {
+            let _ = std::fs::rename(&old, to);
+            return Err(says(e));
+        }
+        let _ = std::fs::remove_dir_all(&old);
+        return Ok(());
+    }
     starts(&new.join(SCODE)).map_err(|_| "The new version does not start here")?;
     for f in [SYC, SCODE] {
         // First beside its place, since the cache may be on another disk.
@@ -304,7 +335,7 @@ impl Stood {
 }
 
 /// On Linux the new version is the same process, and takes over the window of the old one.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod hand {
     use super::{os, program, Stood, HOLD, STOOD};
     use std::io::Read;
@@ -371,8 +402,8 @@ mod hand {
     }
 }
 
-/// On Windows the new version is a process of its own that opens its window where the old one was.
-#[cfg(windows)]
+/// Elsewhere the new version is a process of its own that opens its window where the old one was.
+#[cfg(not(target_os = "linux"))]
 mod hand {
     use super::{os, program, Stood, STOOD};
 

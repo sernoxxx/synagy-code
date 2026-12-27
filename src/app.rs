@@ -4,7 +4,7 @@ use crate::boost;
 use crate::config::{self, Config, Quick};
 use crate::edit::Edit;
 use crate::gfx::{Batch, Gfx};
-use crate::herdr::{self, Herdr, Live, Msg, Owned, Pane, Send, Start, Status};
+use crate::host::{Host, Live, Msg, Pane, Send, Start, Status};
 use crate::keys;
 use crate::lang::{self, Lang, T};
 use crate::lever::Lever;
@@ -39,7 +39,7 @@ pub const HEAD: f32 = 54.0;
 /// Space the text field needs below the text of an agent: its height, the gap, some air.
 pub const FOOT: f32 = 56.0 + G + 22.0;
 pub const SHAPES: [(T, &str, f32); 3] = [(T::wide, "3:2", 1.5), (T::square, "1:1", 1.0), (T::tall, "2:3", 2.0 / 3.0)];
-/// Agents that can be started: (herdr's name, its program, shown name).
+/// Agents that can be started: (name, its program, shown name).
 pub const AGENTS: [(&str, &str, &str); 24] = [
     ("claude", "claude", "Claude Code"),
     ("codex", "codex", "Codex"),
@@ -226,7 +226,8 @@ pub type Target = (Option<String>, Side);
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Saved {
-    herdr: String,
+    #[serde(default)]
+    session: String,
     tree: Option<Node>,
     order: Vec<String>,
     focus: Option<String>,
@@ -273,7 +274,7 @@ pub struct App {
     pub b: Batch,
     pub cfg: Config,
     pub lang: Lang,
-    pub herdr: Herdr,
+    pub host: Host,
     pub send: Send,
     pub w: f32,
     pub h: f32,
@@ -342,7 +343,6 @@ pub struct App {
     /// What each source of limits said last.
     pub found: Vec<(Source, Result<Vec<Limit>, Problem>)>,
     pub limits_to: Sender<Order>,
-    owned: Owned,
     running: runs::Agents,
     pub models: models::Lists,
     /// What was typed to find a model, and the room that its button takes in the text field.
@@ -397,16 +397,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(g: Gfx, cfg: Config, herdr: Herdr, send: Send) -> Self {
+    pub fn new(g: Gfx, cfg: Config, host: Host, send: Send) -> Self {
         let small_list = Arc::new(Mutex::new(vec![]));
-        herdr.watch(send.clone());
-        herdr.read_small(small_list.clone(), send.clone());
-        let owned = Owned::default();
-        herdr.tend(owned.clone());
+        host.watch(send.clone());
+        host.read_small(small_list.clone(), send.clone());
         let running = runs::Agents::default();
-        runs::watch(herdr.clone(), running.clone(), send.clone());
+        runs::watch(host.clone(), running.clone(), send.clone());
         let models = models::Lists::default();
-        models::watch(herdr.clone(), running.clone(), models.clone(), send.clone());
+        models::watch(host.clone(), running.clone(), models.clone(), send.clone());
         let limits_to = limits::watch(send.clone());
         let _ = limits_to.send(Order::Plan(Plan::of(&cfg)));
         update::watch(send.clone());
@@ -419,7 +417,7 @@ impl App {
             b: Batch::new(),
             cfg,
             lang,
-            herdr,
+            host,
             send,
             w: 1280.0,
             h: 800.0,
@@ -480,7 +478,6 @@ impl App {
             limits: vec![],
             found: vec![],
             limits_to,
-            owned,
             running,
             models,
             find: String::new(),
@@ -568,7 +565,7 @@ impl App {
         std::fs::read_to_string(self.state_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
     fn save(&self) {
-        let s = Saved { side: self.share, herdr: self.herdr.session.clone().unwrap_or_default(), tree: self.tree.clone(), order: self.order.clone(), focus: self.focus.clone() };
+        let s = Saved { side: self.share, session: self.host.session.clone().unwrap_or_default(), tree: self.tree.clone(), order: self.order.clone(), focus: self.focus.clone() };
         if let Ok(t) = serde_json::to_string(&s) {
             config::write(&self.state_file(), &t);
         }
@@ -587,7 +584,7 @@ impl App {
             && matches!(self.drag, Drag::None)
             && !matches!(self.voice, Voice::Listening(_) | Voice::Writing(_))
             && self.loading.is_none()
-            && self.herdr.quiet()
+            && self.host.quiet()
             && self.going.is_empty()
             && !self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()))
     }
@@ -606,8 +603,7 @@ impl App {
             let _ = std::fs::create_dir_all(config::state());
             let _ = config::write_private(&self.kept_file(), &t);
         }
-        let ends: Vec<_> = self.sessions.iter_mut().filter_map(|s| s.live.as_mut()).map(Live::end).collect();
-        std::thread::scope(|t| ends.into_iter().for_each(|e| drop(t.spawn(e))));
+        self.sessions.iter_mut().filter_map(|s| s.live.as_mut()).for_each(Live::end);
     }
     /// Takes over what the version before has left.
     fn arrive(&mut self) {
@@ -651,12 +647,12 @@ impl App {
 
     fn panes(&mut self, list: Vec<Pane>) {
         self.offline = None;
-        let ids: Vec<String> = list.iter().map(|p| p.pane_id.clone()).collect();
+        let ids: Vec<String> = list.iter().map(|p| p.id.clone()).collect();
         let mut old: Vec<Session> = std::mem::take(&mut self.sessions);
         let before: Vec<String> = old.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
         let (mut changed, mut asks) = (before != ids, vec![]);
         for p in list {
-            match old.iter().position(|s| s.id() == p.pane_id && !s.gone) {
+            match old.iter().position(|s| s.id() == p.id && !s.gone) {
                 Some(i) => {
                     let mut s = old.remove(i);
                     let (busy, asked) = (s.busy(), s.asks());
@@ -695,7 +691,6 @@ impl App {
             self.card = None;
         }
         *self.running.lock().unwrap() = self.sessions.iter().filter(|s| !s.gone).filter_map(|s| Some((s.id().to_string(), s.pane.agent.clone()?))).collect();
-        *self.owned.lock().unwrap() = self.sessions.iter().filter(|s| !s.gone).filter_map(|s| s.pane.tokens.get(herdr::OWN).map(|n| (s.id().to_string(), n.clone(), s.pane.agent.as_ref().is_some_and(|a| a != n)))).collect();
         self.order.retain(|o| ids.contains(o));
         for i in &ids {
             if !self.order.contains(i) {
@@ -705,7 +700,7 @@ impl App {
         if !self.known {
             self.known = true;
             let saved = self.saved();
-            if saved.herdr == self.herdr.session.clone().unwrap_or_default() {
+            if saved.session == self.host.session.clone().unwrap_or_default() {
                 self.order.sort_by_key(|i| saved.order.iter().position(|o| o == i).unwrap_or(usize::MAX));
                 self.tree = saved.tree;
                 self.focus = saved.focus;
@@ -752,10 +747,14 @@ impl App {
 
     /// A finished session counts as seen once it is in front of the user.
     fn look(&mut self) {
-        if self.window_focus {
-            if let Some(s) = self.focused_mut() {
-                s.seen = true;
-            }
+        if !self.window_focus {
+            return;
+        }
+        let Some(s) = self.focused_mut().filter(|s| !s.seen) else { return };
+        s.seen = true;
+        if s.pane.status == Status::Done {
+            let id = s.id().to_string();
+            self.host.tell(&self.send, "seen", json!({"id": id}));
         }
     }
 
@@ -896,7 +895,7 @@ impl App {
         s.picked = Some(new);
         s.held = s.busy();
         s.sent += 1;
-        let (h, send, id, way) = (self.herdr.clone(), self.send.clone(), id.to_string(), self.herdr.way());
+        let (h, send, id, way) = (self.host.clone(), self.send.clone(), id.to_string(), self.host.way());
         std::thread::spawn(move || {
             let _way = way;
             if let Err(e) = models::change(&h, &id, agent, &m, &e, whole) {
@@ -917,11 +916,11 @@ impl App {
             s.held = s.busy();
         }
         match self.sessions[i].question.as_ref().and_then(|q| q.marked) {
-            None => self.herdr.tell(&self.send, "pane.send_text", json!({"pane_id": id, "text": n.to_string()})),
+            None => self.host.tell(&self.send, "text", json!({"id": id, "text": n.to_string()})),
             Some(m) => {
                 let mut keys = vec![if n > m { "down" } else { "up" }; n.abs_diff(m) as usize];
                 keys.push("enter");
-                self.herdr.tell(&self.send, "pane.send_keys", json!({"pane_id": id, "keys": keys}));
+                self.host.tell(&self.send, "keys", json!({"id": id, "keys": keys}));
             }
         }
         self.sessions[i].question = None;
@@ -1050,7 +1049,7 @@ impl App {
                         s.screen = s.source.clone();
                         s.end = s.end_of(&s.screen).unwrap_or(s.screen.last_row());
                     }
-                    s.live = Live::open(&self.herdr, &id, s.gen, (cols, rows), self.send.clone()).ok();
+                    s.live = Live::open(&self.host, &id, s.gen, (cols, rows), self.send.clone()).ok();
                 }
             }
         }
@@ -1294,7 +1293,7 @@ impl App {
             let p = if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
             msg = if msg.is_empty() { p } else { format!("{msg} {p}") };
         }
-        let (h, send, way, now) = (self.herdr.clone(), self.send.clone(), self.herdr.way(), self.now);
+        let (h, send, way, now) = (self.host.clone(), self.send.clone(), self.host.way(), self.now);
         let Some(i) = self.at(id) else { return };
         let s = &mut self.sessions[i];
         let (id, asks) = (id.to_string(), s.asks());
@@ -1317,15 +1316,14 @@ impl App {
         s.boosted = None;
         std::thread::spawn(move || {
             let _way = way;
-            if wipe > 0 && h.ask("pane.send_input", json!({"pane_id": id, "text": "", "keys": vec!["backspace"; wipe]})).is_ok() {
+            if wipe > 0 && h.ask("keys", json!({"id": id, "keys": vec!["backspace"; wipe]})).is_ok() {
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
-            // herdr waits until the agent has taken a pasted text before it presses Enter.
-            let ok = !asks && h.ask("agent.prompt", json!({"target": id, "text": msg})).is_ok();
-            if !ok {
-                if let Err(e) = h.ask("pane.send_input", json!({"pane_id": id, "text": msg, "keys": ["enter"]})) {
-                    send(Msg::Note(e));
-                }
+            // An agent that asks something takes the text as it is typed. Otherwise the server waits until the agent has
+            // taken all of it before it presses Enter.
+            let r = if asks { h.ask("text", json!({"id": id, "text": msg})).and_then(|_| h.ask("keys", json!({"id": id, "keys": ["enter"]}))) } else { h.ask("prompt", json!({"id": id, "text": msg})) };
+            if let Err(e) = r {
+                send(Msg::Note(e));
             }
         });
     }
@@ -1687,7 +1685,7 @@ impl App {
                     self.arrange(false);
                 }
             }
-            Msg::Frame(id, gen, w, h, _full, bytes) => self.live_frame(id, gen, w, h, bytes),
+            Msg::Frame(id, gen, w, h, bytes) => self.live_frame(id, gen, w, h, bytes),
             Msg::Ended(id, gen) => {
                 if let Some(i) = self.at(&id) {
                     let s = &mut self.sessions[i];
@@ -1994,7 +1992,7 @@ impl App {
             Act::Model(id, m, by) => self.use_model(&id, Some((m, by)), None),
             Act::Close(id) => {
                 self.card = None;
-                self.herdr.tell(&self.send, "pane.close", json!({"pane_id": id}));
+                self.host.tell(&self.send, "close", json!({"id": id}));
             }
             Act::Answer(id, n) => self.answer(&id, n),
             Act::Send => self.submit(),
@@ -2056,13 +2054,12 @@ impl App {
                         Some(o) => Start::Own { name: o.name.trim().into(), command: o.command.trim().into() },
                         None => return,
                     },
-                    Act::Start(Some(k)) => Start::Kind(AGENTS[k].0),
+                    Act::Start(Some(k)) => Start::Kind(AGENTS[k].1),
                     _ => Start::Shell,
                 };
                 let Some(Card::New { cwd, at }) = self.card.take() else { return };
-                let space = self.sessions.iter().find(|s| !s.gone && s.pane.cwd.as_deref() == Some(&cwd)).map(|s| s.pane.workspace_id.clone());
                 self.want = Some((String::new(), at));
-                self.herdr.create(&self.send, cwd, space, what);
+                self.host.create(&self.send, cwd, what);
             }
             Act::Settings => self.toggle(Card::Settings),
             Act::ShowLimit(n) => self.show_limit(n),
@@ -2607,6 +2604,23 @@ impl App {
         let (ctrl, alt, shift) = (m.control_key(), m.alt_key(), m.shift_key());
         let named = if let Key::Named(n) = key { Some(*n) } else { None };
         let letter = if let Key::Character(c) = plain { c.chars().next().map(|c| c.to_ascii_lowercase()) } else { None };
+        if cfg!(target_os = "macos") && m.super_key() {
+            // The command key does what Ctrl does elsewhere, but never reaches a terminal as such.
+            let field = self.card == Some(Card::Settings) || !self.focused().is_some_and(Session::raw);
+            let ours = match letter {
+                Some('c') => self.select.is_some() || self.edit.picked().is_some() || self.form.at.is_some(),
+                Some('v') => true,
+                Some('a' | 'x') => field,
+                _ => field && (digit.is_some() || matches!(named, Some(NamedKey::Enter | NamedKey::Backspace))),
+            };
+            if ours {
+                let clip = matches!(letter, Some('c' | 'v'));
+                self.mods = ModifiersState::CONTROL | if clip { ModifiersState::SHIFT } else { ModifiersState::empty() };
+                self.key(key, plain, digit, None);
+                self.mods = m;
+            }
+            return;
+        }
         if self.view.is_some() {
             match named {
                 Some(NamedKey::Escape) => self.unshow(),
@@ -2708,7 +2722,7 @@ impl App {
             }
         }
         let Some(f) = self.focused() else { return };
-        let (raw, asks, menu) = (f.raw(), f.asks(), f.end_of(&f.screen).is_none() && f.pane.agent_status != Status::Working);
+        let (raw, asks, menu) = (f.raw(), f.asks(), f.end_of(&f.screen).is_none() && f.pane.status != Status::Working);
         if ctrl && letter == Some('v') && (shift || !raw) {
             return self.paste();
         }

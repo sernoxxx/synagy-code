@@ -1,13 +1,14 @@
-//! Synagy Code: one calm, native window for the coding agents that run in herdr.
+//! Synagy Code: one calm, native window for all your coding agents.
 // Without a black window behind it.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agents;
 mod app;
 mod config;
 mod context;
 mod edit;
 mod gfx;
-mod herdr;
+mod host;
 mod icons;
 mod keys;
 mod lang;
@@ -17,10 +18,12 @@ mod sounds;
 mod boost;
 mod limits;
 mod pictures;
+mod procs;
 mod models;
 mod notify;
 mod os;
 mod runs;
+mod server;
 mod session;
 mod settings;
 mod spring;
@@ -50,11 +53,12 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Fullscreen, Window, WindowId};
 
-const HELP: &str = "Synagy Code: one calm window for the coding agents that run in herdr
+const HELP: &str = "Synagy Code: one calm window for all your coding agents
 
 Usage: scode [OPTIONS]        (syc is the same program)
 
-  --session <NAME>   Show a named herdr session instead of the default one
+  --session <NAME>   A window with agents of its own, apart from the usual ones
+  --stop             End all agents and the server that they run in
   -V, --version      Print the version
   -h, --help         Print this help";
 
@@ -65,7 +69,7 @@ struct Gl {
 }
 
 struct Main {
-    proxy: EventLoopProxy<herdr::Msg>,
+    proxy: EventLoopProxy<host::Msg>,
     session: Option<String>,
     gl: Option<Gl>,
     app: Option<app::App>,
@@ -85,7 +89,7 @@ impl Main {
     fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let tiled = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| ["niri", "hyprland", "sway", "river"].iter().any(|t| d.to_lowercase().contains(t)));
         let mut attr = Window::default_attributes().with_title("Synagy Code").with_inner_size(LogicalSize::new(1440.0, 900.0)).with_min_inner_size(LogicalSize::new(380.0, 320.0)).with_decorations(!tiled);
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::WindowAttributesExtX11;
@@ -110,7 +114,7 @@ impl Main {
         }
         if let Some((_, s)) = &self.before {
             // Windows never asks a hidden window to draw, and there the one before is gone already.
-            attr = attr.with_visible(cfg!(windows)).with_maximized(s.max).with_fullscreen(s.full.then_some(Fullscreen::Borderless(None)));
+            attr = attr.with_visible(!cfg!(target_os = "linux")).with_maximized(s.max).with_fullscreen(s.full.then_some(Fullscreen::Borderless(None)));
             if s.size.0 > 0 && !s.max && !s.full {
                 attr = attr.with_inner_size(PhysicalSize::new(s.size.0, s.size.1));
             }
@@ -136,10 +140,10 @@ impl Main {
         let gfx = gfx::Gfx::new(gl)?;
         let proxy = self.proxy.clone();
         let proxy = std::sync::Mutex::new(proxy);
-        let send: herdr::Send = Arc::new(move |m| {
+        let send: host::Send = Arc::new(move |m| {
             let _ = proxy.lock().unwrap().send_event(m);
         });
-        let mut app = app::App::new(gfx, config::Config::load(), herdr::Herdr::new(self.session.clone()), send);
+        let mut app = app::App::new(gfx, config::Config::load(), host::Host::new(self.session.clone()), send);
         let (size, scale) = (window.inner_size(), window.scale_factor() as f32);
         app.resize(size.width as f32 / scale, size.height as f32 / scale, scale);
         window.set_ime_allowed(true);
@@ -194,7 +198,7 @@ impl Main {
     }
 }
 
-impl ApplicationHandler<herdr::Msg> for Main {
+impl ApplicationHandler<host::Msg> for Main {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.gl.is_none() {
             if let Err(e) = self.start(el) {
@@ -204,7 +208,7 @@ impl ApplicationHandler<herdr::Msg> for Main {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, m: herdr::Msg) {
+    fn user_event(&mut self, _: &ActiveEventLoop, m: host::Msg) {
         if let Some(a) = &mut self.app {
             a.message(m);
             if let (Some(token), Some(gl)) = (a.raise.take(), &self.gl) {
@@ -288,7 +292,7 @@ impl ApplicationHandler<herdr::Msg> for Main {
                 MouseScrollDelta::LineDelta(_, y) => app.scroll(y, true),
                 MouseScrollDelta::PixelDelta(p) => app.scroll(p.y as f32 / scale, false),
             },
-            WindowEvent::DroppedFile(p) => app.message(herdr::Msg::Attach(p)),
+            WindowEvent::DroppedFile(p) => app.message(host::Msg::Attach(p)),
             _ => {}
         }
     }
@@ -296,15 +300,25 @@ impl ApplicationHandler<herdr::Msg> for Main {
 
 fn main() {
     os::console();
-    let before = update::arrive();
+    os::path();
     update::program();
-    let mut session = None;
+    if std::env::args().nth(1).as_deref() == Some("server") {
+        let name = std::env::args().skip_while(|a| a != "--session").nth(1);
+        if let Err(e) = server::run(name) {
+            eprintln!("scode server: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let before = update::arrive();
+    let (mut session, mut stop) = (None, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "-h" | "--help" => return println!("{HELP}"),
             "-V" | "--version" => return println!("Synagy Code {}", env!("CARGO_PKG_VERSION")),
             "--session" => session = args.next(),
+            "--stop" => stop = true,
             s => {
                 if let Some(n) = s.strip_prefix("--session=") {
                     session = Some(n.into());
@@ -315,8 +329,13 @@ fn main() {
             }
         }
     }
+    if stop {
+        // No server means that nothing runs.
+        let _ = host::Host::new(session).ask("stop", serde_json::json!({}));
+        return;
+    }
     let other = update::wires();
-    let el = match EventLoop::<herdr::Msg>::with_user_event().build() {
+    let el = match EventLoop::<host::Msg>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
             eprintln!("scode: no display found: {e}");
@@ -325,7 +344,7 @@ fn main() {
     };
     let wire = update::wires().into_iter().filter(|s| !other.contains(s)).collect();
     let frames = std::env::var_os("SCODE_FRAMES").map(|_| (Instant::now(), 0));
-    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, begun: Instant::now(), shown: cfg!(windows) };
+    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, begun: Instant::now(), shown: !cfg!(target_os = "linux") };
     let r = el.run_app(&mut m);
     notify::clear();
     if let Some(e) = m.failed.or(r.err().map(|e| e.to_string())) {

@@ -1,16 +1,16 @@
 # Synagy Code
 
-One window for all your coding agents, on Linux and Windows. See it move on [code.synagy.org](https://code.synagy.org).
+One window for all your coding agents, on macOS, Linux and Windows. See it move on [code.synagy.org](https://code.synagy.org).
 
 https://github.com/user-attachments/assets/37e3ce82-38de-4678-b0e9-845b607f1752
 
 <sub>The film does not play? Older iPhones and Macs need [this version](docs/film.md).</sub>
 
-Claude Code, Codex and the others keep running in real terminals inside [herdr](https://herdr.dev). Synagy Code is the window on top: one session large, the rest live beside it, one text field for all of them. Close it, and no agent stops.
+Claude Code, Codex and the others keep running in real terminals. Synagy Code is the window on top: one session large, the rest live beside it, one text field for all of them. Close it, and no agent stops.
 
 ## Install
 
-Linux (Wayland or X11):
+macOS 11 or newer, and Linux (Wayland or X11):
 
 ```sh
 curl -fsSL https://code.synagy.org/install.sh | sh
@@ -22,12 +22,12 @@ Windows, in PowerShell:
 irm https://code.synagy.org/install.ps1 | iex
 ```
 
-That gets the finished program for your account, and [herdr](https://herdr.dev) if you do not have it. It needs no Rust and no administrator. Then start it from the app menu, or with `scode`.
+That gets the finished program for your account. It needs no Rust and no administrator. Then start it from the app menu (on a Mac: Spotlight), or with `scode`.
 
 <details>
 <summary>Build it yourself</summary>
 
-You need herdr 0.9.2 or newer and [Rust](https://rustup.rs).
+You need [Rust](https://rustup.rs).
 
 ```sh
 git clone https://github.com/sernoxxx/synagy-code
@@ -38,7 +38,7 @@ cd synagy-code
 On Windows, `cargo build --release` puts `scode.exe` and `syc.exe` into `target\release`.
 </details>
 
-It shows your running herdr sessions, and starts the herdr server if there is none. `syc` works as well, and `scode --session work` opens a named herdr session.
+`syc` works as well. `scode --session work` opens a second set of sessions, apart from the others, and `scode --stop` ends them all.
 
 ## See who needs you
 
@@ -85,10 +85,10 @@ Every light and surface, the text, all sixteen terminal colours and a colour for
 - **Running commands** stand in the session with their time, also those in the background.
 - **Pictures** show up beside the line that mentions them. Click one for large, drag it into the text field, or [make new ones](docs/pictures.md).
 - **One text field** for every agent. It writes into the real agent, and `/` opens the agent's own commands.
-- **Every agent that herdr knows**, and your own by [name and command](docs/agents.md).
+- **24 agents it knows by itself**, and your own by [name and command](docs/agents.md).
 - **Sounds** when an agent is done, asks something, or runs into an error or a limit. [Each one can be switched](docs/settings.md#sounds).
 - **Updates in place.** A button shows up, one click, and the window changes into the new version while the agents keep running.
-- **One small program** in Rust with one OpenGL shader. No browser inside, no background service.
+- **One small program** in Rust with one OpenGL shader. No browser inside, and nothing else to install.
 
 ## Read more
 
@@ -110,6 +110,6 @@ Something is broken or missing? [Open an issue](https://github.com/sernoxxx/syna
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The fonts Archivo and JetBrains Mono are under the SIL Open Font License, see [assets/fonts](assets/fonts). The sounds are built from recordings by [Kenney](https://kenney.nl) (CC0). The local speech model is downloaded on request and has its own licenses: Parakeet v3 by NVIDIA (CC BY 4.0), sherpa-onnx (Apache 2.0), Silero VAD (MIT). Music in the film: "Envision" by Kevin MacLeod ([incompetech.com](https://incompetech.com)), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), shortened. Its voice is made by a computer.
+MIT, see [LICENSE](LICENSE). The fonts Archivo and JetBrains Mono are under the SIL Open Font License, see [assets/fonts](assets/fonts). The sounds are built from recordings by [Kenney](https://kenney.nl) (CC0). The local speech model is downloaded on request and has its own licenses: Parakeet v3 by NVIDIA (CC BY 4.0), sherpa-onnx (Apache 2.0), Silero VAD (MIT). Music in the film: "Envision" by Kevin MacLeod ([incompetech.com](https://incompetech.com)), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), shortened. Its voice is made by a computer. The rules that tell what an agent is doing come from [herdr](https://herdr.dev) (Apache 2.0), see [assets/agents](assets/agents).
 
-The logos belong to their owners. Synagy Code is an independent project and not affiliated with herdr, Anthropic, OpenAI or Google.
+The logos belong to their owners. Synagy Code is an independent project and not affiliated with Anthropic, OpenAI or Google.

@@ -1,7 +1,7 @@
 //! Voice input: listening to the microphone, and turning speech into text with a local model or an API key.
 
 use crate::config::{cache, data, key, Config};
-use crate::herdr::{Msg, Send};
+use crate::host::{Msg, Send};
 use crate::os;
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -99,7 +99,7 @@ impl Rec {
 }
 
 /// The microphone: what it hears goes to `take`, until it is dropped.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod mic {
     use std::io::Read;
     use std::process::{Child, Stdio};
@@ -226,6 +226,99 @@ mod mic {
     }
 }
 
+/// The sound system of the Mac, spoken to directly. It brings the microphone into our format by itself.
+#[cfg(target_os = "macos")]
+mod mic {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Format {
+        rate: f64,
+        id: u32,
+        flags: u32,
+        packet: u32,
+        frames: u32,
+        frame: u32,
+        channels: u32,
+        bits: u32,
+        none: u32,
+    }
+    #[repr(C)]
+    struct Buffer {
+        room: u32,
+        data: *const u8,
+        size: u32,
+        user: *mut c_void,
+        room_packets: u32,
+        packets: *mut c_void,
+        count: u32,
+    }
+    type Queue = *mut c_void;
+    type Heard = unsafe extern "C" fn(*mut c_void, Queue, *mut Buffer, *const c_void, u32, *const c_void);
+    #[link(name = "AudioToolbox", kind = "framework")]
+    extern "C" {
+        fn AudioQueueNewInput(format: *const Format, heard: Heard, user: *mut c_void, run: *const c_void, mode: *const c_void, flags: u32, out: *mut Queue) -> i32;
+        fn AudioQueueAllocateBuffer(q: Queue, size: u32, out: *mut *mut Buffer) -> i32;
+        fn AudioQueueEnqueueBuffer(q: Queue, b: *mut Buffer, count: u32, packets: *const c_void) -> i32;
+        fn AudioQueueStart(q: Queue, at: *const c_void) -> i32;
+        fn AudioQueueStop(q: Queue, now: u8) -> i32;
+        fn AudioQueueDispose(q: Queue, now: u8) -> i32;
+    }
+
+    type Take = Box<dyn Fn(&[u8]) + Send>;
+    pub struct Mic {
+        queue: Queue,
+        take: *mut Take,
+    }
+
+    unsafe extern "C" fn heard(user: *mut c_void, q: Queue, b: *mut Buffer, _: *const c_void, _: u32, _: *const c_void) {
+        // Both live until the queue is gone.
+        let (take, buffer) = (&*(user as *const Take), &*b);
+        if buffer.size > 0 {
+            take(std::slice::from_raw_parts(buffer.data, buffer.size as usize));
+        }
+        AudioQueueEnqueueBuffer(q, b, 0, std::ptr::null());
+    }
+
+    pub fn open(take: impl Fn(&[u8]) + Send + 'static) -> Option<Mic> {
+        const PCM: u32 = u32::from_be_bytes(*b"lpcm");
+        const WHOLE_NUMBERS: u32 = 4 | 8;
+        let format = Format { rate: 16_000.0, id: PCM, flags: WHOLE_NUMBERS, packet: 2, frames: 1, frame: 2, channels: 1, bits: 16, none: 0 };
+        let take = Box::into_raw(Box::new(Box::new(take) as Take));
+        let mut m = Mic { queue: std::ptr::null_mut(), take };
+        unsafe {
+            if AudioQueueNewInput(&format, heard, take.cast(), std::ptr::null(), std::ptr::null(), 0, &mut m.queue) != 0 {
+                return None;
+            }
+            for _ in 0..8 {
+                let mut b = std::ptr::null_mut();
+                if AudioQueueAllocateBuffer(m.queue, 1600, &mut b) != 0 || AudioQueueEnqueueBuffer(m.queue, b, 0, std::ptr::null()) != 0 {
+                    return None;
+                }
+            }
+            (AudioQueueStart(m.queue, std::ptr::null()) == 0).then_some(m)
+        }
+    }
+
+    impl Mic {
+        pub fn over(&self) -> bool {
+            false
+        }
+    }
+    impl Drop for Mic {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.queue.is_null() {
+                    // Hands over what is half full, and waits until nothing uses it any more.
+                    AudioQueueStop(self.queue, 1);
+                    AudioQueueDispose(self.queue, 1);
+                }
+                drop(Box::from_raw(self.take));
+            }
+        }
+    }
+}
+
 fn samples(b: &[u8]) -> impl Iterator<Item = f32> + '_ {
     b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
 }
@@ -332,7 +425,7 @@ struct Part {
 }
 
 const ENGINE: &str = if cfg!(windows) { "sherpa-onnx-vad-with-offline-asr.exe" } else { "sherpa-onnx-vad-with-offline-asr" };
-const FILES: [&str; 7] = [ENGINE, if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.so" }, "encoder.int8.onnx", "encoder.int8.weights", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"];
+const FILES: [&str; 7] = [ENGINE, if cfg!(windows) { "onnxruntime.dll" } else if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" }, "encoder.int8.onnx", "encoder.int8.weights", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"];
 
 /// The engine (sherpa-onnx, Apache 2.0), NVIDIA's Parakeet v3 (CC BY 4.0) and a detector of speech (Silero, MIT).
 fn parts() -> Option<[Part; 3]> {
@@ -354,6 +447,18 @@ fn parts() -> Option<[Part; 3]> {
             size: 43_867_763,
             sha: "e17a7c8a8871863f7d6ea5521d33b1ac9700dbf5ee131772834fbe17a1eced4e",
             take: &["*/bin/sherpa-onnx-vad-with-offline-asr", "*/lib/libonnxruntime.so"],
+        },
+        ("macos", "aarch64") => Part {
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts.tar.bz2",
+            size: 30_081_908,
+            sha: "3cc8adbcccd438e6246c830ad27dff1bae7606fe83353a0af513b4c920dda824",
+            take: &["*/bin/sherpa-onnx-vad-with-offline-asr", "*/lib/libonnxruntime*.dylib"],
+        },
+        ("macos", "x86_64") => Part {
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-x64-shared-no-tts.tar.bz2",
+            size: 33_829_674,
+            sha: "d91a4de138514c454adc7f5c684358e1a8d32b6478ea0ac53529b3ff0e72598c",
+            take: &["*/bin/sherpa-onnx-vad-with-offline-asr", "*/lib/libonnxruntime*.dylib"],
         },
         _ => return None,
     };
@@ -469,7 +574,7 @@ fn unpack(p: &Part, file: &Path, to: &Path) -> Result<(), String> {
     }
     let mut c = os::command(os::tar());
     c.arg("-xjf").arg(file).arg("-C").arg(to);
-    if cfg!(windows) {
+    if !cfg!(target_os = "linux") {
         // All files of one archive lie equally deep.
         c.arg("--strip-components").arg(p.take[0].matches('/').count().to_string());
     } else {
@@ -487,7 +592,7 @@ fn local(file: &Path) -> Result<String, Fail> {
     let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 8));
     let o = os::command(dir.join(ENGINE))
         .current_dir(&dir)
-        .env("LD_LIBRARY_PATH", &dir)
+        .env(if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" }, &dir)
         .args(["--silero-vad-model=vad.onnx", "--encoder=encoder.int8.onnx", "--decoder=decoder.int8.onnx", "--joiner=joiner.int8.onnx", "--tokens=tokens.txt", "--model-type=nemo_transducer"])
         .arg(format!("--num-threads={threads}"))
         .arg(file)

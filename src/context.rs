@@ -101,12 +101,12 @@ fn counted(t: &str) -> Option<Full> {
 
 /// The record that one of these processes has open.
 #[cfg(target_os = "linux")]
-pub fn record(pids: &[i64]) -> Option<PathBuf> {
+pub fn record(pids: &[i32]) -> Option<PathBuf> {
     let is = |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rollout-")) && p.extension().is_some_and(|e| e == "jsonl");
     pids.iter().filter_map(|p| std::fs::read_dir(format!("/proc/{p}/fd")).ok()).flat_map(|d| d.flatten()).filter_map(|e| std::fs::read_link(e.path()).ok()).find(|p| is(p))
 }
 #[cfg(not(target_os = "linux"))]
-pub fn record(_: &[i64]) -> Option<PathBuf> {
+pub fn record(_: &[i32]) -> Option<PathBuf> {
     None
 }
 

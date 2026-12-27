@@ -19,14 +19,14 @@ body:
     id: system
     attributes:
       label: System
-      placeholder: Ubuntu 26.04, Wayland, AMD graphics
+      placeholder: Ubuntu 26.04, Wayland, AMD graphics, or macOS 26, M4
     validations:
       required: true
   - type: input
     id: versions
     attributes:
-      label: Versions
-      placeholder: Synagy Code 0.3.0, herdr 0.9.2
+      label: Version
+      placeholder: Synagy Code 0.5.0
     validations:
       required: true
   - type: input

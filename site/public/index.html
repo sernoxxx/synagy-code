@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Synagy Code: one window for all your coding agents</title>
-<meta name="description" content="Claude Code, Codex and other coding agents side by side in one native window. See at once which one needs you. Free and open source, for Linux and Windows.">
+<meta name="description" content="Claude Code, Codex and other coding agents side by side in one native window. See at once which one needs you. Free and open source, for macOS, Linux and Windows.">
 <meta name="theme-color" content="#000000">
 <meta name="color-scheme" content="dark">
 <link rel="canonical" href="https://code.synagy.org/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://code.synagy.org/">
 <meta property="og:title" content="Synagy Code">
-<meta property="og:description" content="One window for all your coding agents. Free and open source, for Linux and Windows.">
+<meta property="og:description" content="One window for all your coding agents. Free and open source, for macOS, Linux and Windows.">
 <meta property="og:image" content="https://code.synagy.org/img/social.png">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -39,7 +39,7 @@
 			<div class="words">
 				<p class="lead">One window for all your coding agents. Claude Code, Codex and others run side by side, and you see at once which one needs you.</p>
 				<div class="get" data-get></div>
-				<p class="price">Free and open source, for Linux and Windows.</p>
+				<p class="price">Free and open source, for macOS, Linux and Windows.</p>
 			</div>
 		</div>
 	</section>
@@ -103,7 +103,7 @@
 	<section data-long="1.7" data-side="left">
 		<div class="pin"><div class="words">
 			<h2>Agents keep running</h2>
-			<p>Close the window whenever you like. The agents run in <a href="https://herdr.dev">herdr</a>, a server on your computer. Open it again, and everything is where it was.</p>
+			<p>Close the window whenever you like. The agents go on in the background, on your computer. Open it again, and everything is where it was.</p>
 		</div></div>
 	</section>
 
@@ -118,11 +118,11 @@
 		<div class="pin"><div class="words">
 			<h2>Install it</h2>
 			<ol>
-				<li><p>Copy this into a terminal. It also installs herdr if you do not have it yet.</p><div class="get" data-get></div></li>
+				<li><p>Copy this into a terminal.</p><div class="get" data-get></div></li>
 				<li><p>Start it with <code>scode</code> or from the app menu.</p></li>
 				<li><p>Click the plus to open a folder and start an agent in it.</p></li>
 			</ol>
-			<p class="fine">You need Claude Code, Codex or another agent that runs in a terminal. <a href="/install.sh">Read the Linux script</a> or <a href="/install.ps1">the Windows script</a> first, or <a href="https://github.com/sernoxxx/synagy-code#readme">build it yourself</a>.</p>
+			<p class="fine">You need Claude Code, Codex or another agent that runs in a terminal. <a href="/install.sh">Read the script for macOS and Linux</a> or <a href="/install.ps1">the one for Windows</a> first, or <a href="https://github.com/sernoxxx/synagy-code#readme">build it yourself</a>.</p>
 		</div></div>
 	</section>
 </main>
@@ -137,9 +137,9 @@
 </footer>
 
 <template id="get">
-	<div class="tabs" role="group" aria-label="Your system"><button type="button" data-os="linux">Linux</button><button type="button" data-os="windows">Windows</button></div>
+	<div class="tabs" role="group" aria-label="Your system"><button type="button" data-os="macos">macOS</button><button type="button" data-os="linux">Linux</button><button type="button" data-os="windows">Windows</button></div>
 	<div class="command"><code></code><button type="button" class="copy">Copy</button></div>
 </template>
-<noscript><style>.get{display:none}</style><p class="noscript">Linux: <code>curl -fsSL https://code.synagy.org/install.sh | sh</code><br>Windows: <code>irm https://code.synagy.org/install.ps1 | iex</code></p></noscript>
+<noscript><style>.get{display:none}</style><p class="noscript">macOS and Linux: <code>curl -fsSL https://code.synagy.org/install.sh | sh</code><br>Windows: <code>irm https://code.synagy.org/install.ps1 | iex</code></p></noscript>
 </body>
 </html>

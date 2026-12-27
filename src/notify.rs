@@ -1,13 +1,13 @@
 //! Notifications of the desktop: an agent asks something, or it is done. A click brings its session to the front.
 
-use crate::herdr::Send;
+use crate::host::Send;
 
 pub struct Notice {
     pub id: String,
     pub title: String,
     pub text: String,
     /// What the button says, on desktops that show one.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub open: &'static str,
 }
 
@@ -22,10 +22,10 @@ pub fn clear() {
 }
 
 /// Straight to the notification service: with notify-send, Ubuntu lets nobody hear of a click.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod sys {
     use super::Notice;
-    use crate::herdr::{Msg, Send};
+    use crate::host::{Msg, Send};
     use rustbus::connection::{ll_conn::DuplexConn, ll_conn::SendConn, Timeout};
     use rustbus::message_builder::{MarshalledMessage, MessageBuilder, MessageType};
     use std::collections::HashMap;
@@ -135,10 +135,86 @@ mod sys {
     }
 }
 
+/// The notification centre knows a program only by its bundle, so without one there are none.
+#[cfg(target_os = "macos")]
+mod sys {
+    use super::Notice;
+    use crate::host::{Msg, Send};
+    use block2::{DynBlock, RcBlock};
+    use objc2::rc::Retained;
+    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{define_class, msg_send, AnyThread};
+    use objc2_foundation::{NSArray, NSBundle, NSError, NSString};
+    use objc2_user_notifications::{UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate};
+    use std::sync::{Mutex, OnceLock};
+
+    static SEND: Mutex<Option<Send>> = Mutex::new(None);
+
+    define_class!(
+        // It has no state, so it may be used from anywhere.
+        #[unsafe(super(NSObject))]
+        #[name = "SynagyCodeNotices"]
+        struct Clicks;
+
+        unsafe impl NSObjectProtocol for Clicks {}
+        unsafe impl UNUserNotificationCenterDelegate for Clicks {
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn clicked(&self, _: &UNUserNotificationCenter, r: &UNNotificationResponse, done: &DynBlock<dyn Fn()>) {
+                // Each one goes by the name of its session.
+                let id = r.notification().request().identifier().to_string();
+                if let Some(s) = SEND.lock().unwrap().clone() {
+                    s(Msg::Open(id, String::new()));
+                }
+                done.call(());
+            }
+        }
+    );
+
+    fn centre() -> Option<Retained<UNUserNotificationCenter>> {
+        NSBundle::mainBundle().bundleIdentifier()?;
+        static CLICKS: OnceLock<usize> = OnceLock::new();
+        let c = UNUserNotificationCenter::currentNotificationCenter();
+        CLICKS.get_or_init(|| {
+            let d: Retained<Clicks> = unsafe { msg_send![Clicks::alloc(), init] };
+            c.setDelegate(Some(ProtocolObject::from_ref(&*d)));
+            // The centre does not keep it, so it stays for as long as this program runs.
+            Retained::into_raw(d) as usize
+        });
+        Some(c)
+    }
+
+    pub fn show(n: Notice, send: Send) {
+        let Some(c) = centre() else { return };
+        *SEND.lock().unwrap() = Some(send);
+        // Asks the user the first time, and calls back at once after that.
+        let then = RcBlock::new(move |yes: Bool, _: *mut NSError| {
+            if !yes.as_bool() {
+                return;
+            }
+            let what = UNMutableNotificationContent::new();
+            what.setTitle(&NSString::from_str(&n.title));
+            what.setBody(&NSString::from_str(&n.text));
+            let r = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&n.id), &what, None);
+            UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&r, None);
+        });
+        c.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &then);
+    }
+
+    pub fn clear() {
+        if SEND.lock().unwrap().is_none() {
+            return;
+        }
+        if let Some(c) = centre() {
+            c.removeAllDeliveredNotifications();
+            c.removePendingNotificationRequestsWithIdentifiers(&NSArray::new());
+        }
+    }
+}
+
 #[cfg(windows)]
 mod sys {
     use super::Notice;
-    use crate::herdr::{Msg, Send};
+    use crate::host::{Msg, Send};
     use crate::os;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::channel;

@@ -132,7 +132,7 @@ impl Player {
 /// What plays a file, without waiting for its end.
 #[cfg(unix)]
 fn player() -> Option<impl Fn(&Path)> {
-    let ways: [(&str, &[&str]); 3] = [("pw-play", &[]), ("paplay", &[]), ("aplay", &["-q"])];
+    let ways: [(&str, &[&str]); 4] = [("afplay", &[]), ("pw-play", &[]), ("paplay", &[]), ("aplay", &["-q"])];
     let (program, args) = ways.iter().find_map(|w| Some((crate::config::find(w.0)?, w.1.to_vec())))?;
     Some(move |p: &Path| {
         if let Ok(mut c) = crate::os::command(&program).args(&args).arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {

@@ -56,6 +56,8 @@ pub fn bytes(key: &Key, text: Option<&str>, m: ModifiersState) -> Option<Vec<u8>
             };
             esc(&(b as char).to_string())
         }
+        // On a Mac this key is needed to write @ and the like.
+        _ if cfg!(target_os = "macos") => text?.into(),
         _ => esc(text?),
     };
     Some(out.into_bytes())

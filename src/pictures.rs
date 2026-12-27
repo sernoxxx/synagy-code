@@ -2,7 +2,7 @@
 
 use crate::config::{cache, find, home, Config};
 use crate::os;
-use crate::herdr::{Msg, Send};
+use crate::host::{Msg, Send};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,16 @@ fn dialog(folder: bool, title: &str) -> Option<Option<Vec<PathBuf>>> {
     let d = rfd::FileDialog::new().set_title(title);
     Some(if folder { d.pick_folders() } else { d.add_filter("*.png *.jpg *.webp *.gif", &["png", "jpg", "jpeg", "webp", "gif"]).pick_files() })
 }
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn dialog(folder: bool, title: &str) -> Option<Option<Vec<PathBuf>>> {
+    // The title goes in as an argument, so nothing in it can be read as a command.
+    let what = if folder { "{choose folder with prompt (item 1 of a)}" } else { "choose file with prompt (item 1 of a) of type {\"public.image\"} with multiple selections allowed" };
+    let script = format!("on run a\nactivate\nset l to {what}\nset t to \"\"\nrepeat with f in l\nset t to t & POSIX path of f & linefeed\nend repeat\nreturn t\nend run");
+    let out = os::command("osascript").args(["-e", &script, title]).output().ok()?;
+    let l: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect();
+    Some((!l.is_empty()).then_some(l))
+}
+#[cfg(target_os = "linux")]
 fn dialog(folder: bool, title: &str) -> Option<Option<Vec<PathBuf>>> {
     let out = if let Some(z) = find("zenity") {
         let mut c = os::command(z);
@@ -126,7 +135,7 @@ fn key() -> Option<String> {
 }
 
 fn folder() -> PathBuf {
-    if cfg!(windows) {
+    if !cfg!(target_os = "linux") {
         return home().join("Pictures").join("Synagy Code");
     }
     let pics = os::command("xdg-user-dir").arg("PICTURES").output().ok().map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())).filter(|p| p.is_absolute() && *p != home());

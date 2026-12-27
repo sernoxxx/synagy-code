@@ -3,7 +3,7 @@
 //! It came from https://github.com/sernoxxx/claude-prompt-boost, which does the same as a hook of Claude Code.
 
 use crate::config::{self, find, key, Boost};
-use crate::herdr::{Msg, Send};
+use crate::host::{Msg, Send};
 use crate::lang::T;
 use crate::{limits, os};
 use serde_json::{json, Value};
@@ -339,9 +339,9 @@ mod tests {
 
     #[test]
     fn the_settings_shape_what_it_is_told() {
-        let c = Boost { mode: "brief".into(), level: "ultra".into(), english: false, names: "herdr".into(), ..Default::default() };
+        let c = Boost { mode: "brief".into(), level: "ultra".into(), english: false, names: "Tauri".into(), ..Default::default() };
         let t = told(&c);
-        assert!(t.contains("Goal, Done") && t.contains("biggest risk") && t.contains("herdr") && t.contains("language of the request."));
+        assert!(t.contains("Goal, Done") && t.contains("biggest risk") && t.contains("Tauri") && t.contains("language of the request."));
         let t = told(&Boost { level: "ultra".into(), ..Default::default() });
         assert!(!t.contains("biggest risk") && t.contains("in English, whatever"));
     }

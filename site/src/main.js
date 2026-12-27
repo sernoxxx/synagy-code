@@ -2,7 +2,7 @@
 const root = document.documentElement, $ = (s, e = document) => [...e.querySelectorAll(s)];
 
 // ── The command ──
-const COMMANDS = { linux: 'curl -fsSL https://code.synagy.org/install.sh | sh', windows: 'irm https://code.synagy.org/install.ps1 | iex' };
+const SH = 'curl -fsSL https://code.synagy.org/install.sh | sh', COMMANDS = { linux: SH, macos: SH, windows: 'irm https://code.synagy.org/install.ps1 | iex' };
 const gets = $('[data-get]');
 for (const g of gets) g.append(document.getElementById('get').content.cloneNode(true));
 function pick(os) {
@@ -12,7 +12,7 @@ function pick(os) {
 		for (const b of $('[data-os]', g)) b.setAttribute('aria-pressed', b.dataset.os === os);
 	}
 }
-pick(/Windows/.test(navigator.userAgent) ? 'windows' : 'linux');
+pick(/Windows/.test(navigator.userAgent) ? 'windows' : /Mac/.test(navigator.userAgent) ? 'macos' : 'linux');
 for (const g of gets) g.addEventListener('click', async e => {
 	const b = e.target.closest('button');
 	if (b?.dataset.os) return pick(b.dataset.os);

@@ -1,7 +1,10 @@
 # Good to know
 
-- A large session gets the size of the stage. If the same session is open in the herdr terminal interface at the same time, the window that connected last decides its size.
+- A large session gets the size of the stage. If two windows show the same session large, the one that connected last decides its size.
 - The text field replaces the agent's own input box while that is empty. This is tested with Claude Code and Codex. Other agents may keep showing theirs, OpenCode does on its start screen. For everything the field cannot do there is `Alt` `T`.
 - The model is changed with the agent's own command. Claude Code and Antigravity also keep it for new sessions, Codex and Hermes only change the running one. In OpenCode its own list is opened for a moment. Claude Code may ask first, because a switch reads the whole conversation again.
 - Running commands are read from the list of processes. One appears after two to four seconds, and one that an agent cuts loose completely (`nohup … &`) is not found.
+- After a restart of the computer your sessions open again in their folders. Claude Code and Codex go on with the same conversation, other agents start anew.
+- On a Mac, `Cmd` with `C`, `V`, `X`, `A`, `Enter`, `Backspace` or a number does what `Ctrl` does. All other shortcuts are the same as on Linux, with the option key as `Alt`.
+- The Mac app is not signed by Apple yet. The command on the page installs it without a warning. If you load the file with a browser instead, macOS will not open it.
 - Dropping files from a file manager does not work on Wayland yet. Paste them or use the plus button.

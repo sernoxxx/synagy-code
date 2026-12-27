@@ -230,9 +230,7 @@ words! {
     copied: "Copied", "Kopiert";
     empty: "No session yet", "Noch keine Session";
     empty_2: "Alt N opens one", "Alt N öffnet eine";
-    no_herdr: "herdr is not installed", "herdr ist nicht installiert";
-    no_herdr_2: "Synagy Code shows your herdr sessions. Get it at herdr.dev and start again.", "Synagy Code zeigt deine herdr-Sessions. Hol es dir auf herdr.dev und starte neu.";
-    offline: "herdr does not answer. Trying again", "herdr antwortet nicht. Neuer Versuch läuft";
+    offline: "The server does not answer. Trying again", "Der Server antwortet nicht. Neuer Versuch läuft";
     no_dialog: "No file dialog found (zenity or kdialog)", "Kein Dateidialog gefunden (zenity oder kdialog)";
     no_picture: "The picture could not be made", "Das Bild konnte nicht erzeugt werden";
     voice: "Voice input", "Spracheingabe";
