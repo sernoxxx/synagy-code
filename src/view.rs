@@ -7,10 +7,10 @@ use crate::icons;
 use crate::lang::{Lang, T};
 use crate::pictures;
 use crate::session::{Role, Session};
-use crate::settings::{Field, Hue, Slide};
+use crate::settings::{Field, Hue, Page, Slide};
 use crate::spring::{Rect, Spring};
 use crate::term::{self, Screen};
-use crate::theme::{self, ground, ink, on_accent, veil};
+use crate::theme::{self, ground, ink, on_accent, veil, Tint};
 use crate::voice::{self, Voice};
 use std::hash::{Hash, Hasher};
 
@@ -22,10 +22,10 @@ pub fn tx() -> Rgba {
     ink(0xe2e2e6, 1.0)
 }
 pub fn t2() -> Rgba {
-    ink(0xb4b4bb, 1.0)
+    theme::quiet(0xb4b4bb)
 }
 pub fn t3() -> Rgba {
-    ink(0x7f7f88, 1.0)
+    theme::quiet(0x7f7f88)
 }
 pub fn blue() -> Rgba {
     theme::glow(theme::ACCENT, 1.0)
@@ -56,6 +56,14 @@ pub enum Row {
     Lever { id: String, levels: Vec<String>, at: Option<usize> },
     Slider { text: String, s: Slide },
     Paint { text: String, h: Hue },
+    /// A colour with a page of its own.
+    Color { text: String, h: Hue },
+    /// All shades of a colour, and all hues.
+    Picker(Hue),
+    /// The colours of the terminal, one by one.
+    Sixteen,
+    /// Leads to a page, and says what is set there.
+    Go { text: String, logo: Option<&'static str>, value: String, page: Page },
     Input { text: String, f: Field, hint: String },
     /// A set of terminal colours.
     Dots { text: String, dots: [u32; 16], tick: bool, act: Act },
@@ -132,7 +140,7 @@ impl App {
         self.hits.clear();
         let (glass, there) = (self.cfg.glass.clone(), self.glassy());
         if there > 0.0 {
-            self.b.backdrop(Rect::new(0.0, 0.0, self.w, self.h), theme::back(), theme::glow(0x1e62ff, glass.backdrop * there), theme::glow(0x7fb0ff, 1.0), self.flow);
+            self.b.backdrop(Rect::new(0.0, 0.0, self.w, self.h), theme::back(), theme::tint(Tint::Behind, 0x1e62ff, glass.backdrop * there), theme::tint(Tint::Behind, 0x7fb0ff, 1.0), self.flow, self.shift());
             self.b.cut(glass.blur);
         }
         self.numbers = self.sessions.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
@@ -160,6 +168,7 @@ impl App {
             self.marks_row();
         }
         self.toolbar();
+        self.gap();
         if self.sessions.is_empty() {
             self.nothing();
         }
@@ -201,6 +210,18 @@ impl App {
         }
     }
 
+    /// The gap beside the small sessions, with a grip to pull it.
+    fn gap(&mut self) {
+        if self.narrow() || self.small().is_empty() || matches!(self.drag, Drag::Pane { .. }) {
+            return;
+        }
+        let k = if matches!(self.drag, Drag::Side { .. }) { 1.0 } else { self.warm(&Act::Side) };
+        let r = Rect::new(self.w - self.side - 2.0 * G, 0.0, G, self.h);
+        let (w, h) = (3.0 + k, 36.0 + 28.0 * k);
+        self.b.boxed(Rect::new(r.cx() - w / 2.0, r.cy() - h / 2.0, w, h), w / 2.0, mix(veil(0.2), sky(0x4d97ff), k));
+        self.hot(r.inset(-2.0), Act::Side);
+    }
+
     fn dividers_(&mut self) {
         if self.narrow() || matches!(self.drag, Drag::Pane { .. }) {
             return;
@@ -233,9 +254,10 @@ impl App {
         let own = name.and_then(|n| self.color_of(n)).map(|c| rgb(c, 1.0));
         let ink = match s.status() {
             Status::Blocked => {
-                self.b.halo(r, d / 2.0, 7.0, theme::glow(0x1e68ff, 0.95), -1.0, 0.0);
-                self.b.framed(r, d / 2.0, blue(), theme::glow(0x9cc6ff, 1.0), 1.0);
-                return self.mid(cx, cy, "?", 16.0, 750, on_accent());
+                let glow = |c, a| theme::tint(Tint::Asks, c, a);
+                self.b.halo(r, d / 2.0, 7.0, glow(0x1e68ff, 0.95), -1.0, 0.0);
+                self.b.framed(r, d / 2.0, glow(theme::ACCENT, 1.0), glow(0x9cc6ff, 1.0), 1.0);
+                return self.mid(cx, cy, "?", 16.0, 750, theme::on_tint(Tint::Asks));
             }
             Status::Done => {
                 self.b.boxed(r, d / 2.0, t1());
@@ -750,18 +772,34 @@ impl App {
                 self.choice(l, x + w - 14.0, cy, 34.0, 14.0, "shape");
             }
         }
+        let ask = ss.iter().find(|s| s.id() == focus).and_then(Session::waiting);
+        if let Some((l, button)) = self.boosted_lines(ask) {
+            for (i, t) in l.iter().enumerate() {
+                self.txt(x + 24.0, y + 22.0 + 20.0 * i as f32, t, 14.0, 420, t2());
+            }
+            let act = Act::OwnWords;
+            let k = self.warm(&act);
+            let r = Rect::new(x + w - 12.0 - button, y + 7.0, button, 30.0);
+            self.b.boxed(r, 15.0, veil(0.08 + 0.06 * k));
+            self.mid(r.cx(), r.cy(), self.lang.t(T::boost_undo), 14.0, 600, mix(t2(), t1(), k));
+            self.hot(r, act);
+        }
         // Buttons and the text itself
+        let boosting = self.boosting();
         let by = f.bottom() - 28.0;
         let turn = self.making || self.card == Some(Card::Plus);
         self.round(x + 28.0, by, 44.0, if turn { icons::X } else { icons::PLUS }, 19.0, Act::Plus);
         let full = self.full();
         let k = self.warm(&Act::Send);
         let r = Rect::new(x + w - 50.0, by - 22.0, 44.0, 44.0);
-        if full {
+        if boosting {
+            let (c, c2) = self.ring_of(None);
+            self.b.spinner(r.inset(3.0), 2.0, (self.now / 1.5).fract() as f32, c, c2);
+        } else if full {
             self.b.halo(r, 22.0, 9.0, theme::glow(0x1e68ff, 0.6 * glow), -1.0, 0.0);
             self.b.framed(r, 22.0, mix(blue(), theme::glow(0x3d86ff, 1.0), k), theme::glow(0x8fc0ff, 1.0), 1.0);
         }
-        self.icon(r.cx(), r.cy(), icons::SEND, 19.0, 2.2, if full { on_accent() } else { mix(t3(), t1(), k) });
+        self.icon(r.cx(), r.cy(), icons::SEND, 19.0, 2.2, if boosting { t1() } else if full { on_accent() } else { mix(t3(), t1(), k) });
         self.hot(r, Act::Send);
 
         self.microphone(x + w - 72.0, by);
@@ -793,13 +831,13 @@ impl App {
                 let to = self.t.width(&self.b, &self.edit.text[a..q.clamp(a, b)], 16.0, 420) + if q > b { 5.0 } else { 0.0 };
                 self.b.boxed(Rect::new(left + from, cy - 12.0, to - from, 24.0), 4.0, theme::glow(0x1a6dff, 0.5));
             }
-            self.t.draw(&self.g, &mut self.b, left, cy, &self.edit.text[a..b], 16.0, 420, t1());
+            self.t.draw(&self.g, &mut self.b, left, cy, &self.edit.text[a..b], 16.0, 420, if boosting { t2() } else { t1() });
         }
         if self.window_focus && self.view.is_none() && self.card != Some(Card::Settings) {
-            let on = self.light.l.x > 0.4 || (self.now / 0.53) as i64 % 2 == 0;
+            let on = self.light.busy() || (self.now / 0.53) as i64 % 2 == 0;
             if on {
                 let cy = top + 12.0 + self.caret.1.x - 24.0 * self.first_line as f32;
-                self.b.boxed(Rect::new(left + self.caret.0.x, cy - 10.0, 2.0, 20.0), 1.0, sky(0xa9d0ff));
+                self.b.boxed(Rect::new(left + self.caret.0.x, cy - 10.0, 2.0, 20.0), 1.0, if theme::light() { blue() } else { theme::tint(Tint::Field, 0xa9d0ff, 1.0) });
             }
         }
         self.b.free(self.w, self.h);
@@ -1279,9 +1317,10 @@ impl App {
                 self.hot(r, act);
             }
             Row::Choice { text, options } => {
-                self.txt(left, r.cy(), &text, 15.0, 420, tx());
+                let two = r.h > 60.0;
+                self.txt(left, if two { r.y + 20.0 } else { r.cy() }, &text, 15.0, 420, tx());
                 let key = text.clone();
-                self.choice(options, r.right() - 8.0, r.cy(), 34.0, 14.0, &key);
+                self.choice(options, r.right() - 8.0, if two { r.y + 58.0 } else { r.cy() }, 34.0, 14.0, &key);
             }
             Row::Service(l) => {
                 let y = r.y + 20.0;
@@ -1412,6 +1451,8 @@ impl App {
         use winit::window::CursorIcon as C;
         match (&self.drag, &self.hover) {
             (Drag::Pane { .. } | Drag::Shot { .. }, _) => C::Grabbing,
+            (Drag::Side { .. }, _) | (_, Some(Act::Side)) => C::ColResize,
+            (Drag::Shade(_), _) | (_, Some(Act::Shade(_))) => C::Crosshair,
             (Drag::Divider { d, .. }, _) => if d.across { C::ColResize } else { C::RowResize },
             (_, Some(Act::Divider(i))) => if self.dividers.get(*i).is_some_and(|d| d.across) { C::ColResize } else { C::RowResize },
             (_, Some(Act::Field | Act::Body(_) | Act::Input(_))) => C::Text,

@@ -10,12 +10,20 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct Colors {
     pub accent: String,
+    /// The light of the text field, the light behind the glass, and that of a session that asks. Empty: the accent.
+    pub light: String,
+    pub backdrop: String,
+    pub asks: String,
     pub background: String,
     pub text: String,
+    /// Writing that stays in the background.
+    pub quiet: String,
     /// Body of the small sessions.
     pub cards: String,
     /// Name of a set of terminal colours, see theme.rs.
     pub terminal: String,
+    /// Those of the sixteen terminal colours that differ from the set, by the names in theme.rs.
+    pub sixteen: BTreeMap<String, String>,
     /// Every agent has a colour of its own.
     pub agents: bool,
     pub agent: BTreeMap<String, String>,
@@ -23,7 +31,8 @@ pub struct Colors {
 
 impl Default for Colors {
     fn default() -> Self {
-        Self { accent: String::new(), background: String::new(), text: String::new(), cards: String::new(), terminal: "Synagy".into(), agents: true, agent: BTreeMap::new() }
+        let none = String::new;
+        Self { accent: none(), light: none(), backdrop: none(), asks: none(), background: none(), text: none(), quiet: none(), cards: none(), terminal: "Synagy".into(), sixteen: BTreeMap::new(), agents: true, agent: BTreeMap::new() }
     }
 }
 
@@ -40,11 +49,15 @@ pub struct Motion {
     pub field: bool,
     /// Buttons light up softly.
     pub hover: bool,
+    /// The light behind the glass moves with the mouse: how far (1 is normal), and how fast it comes after.
+    pub follow: bool,
+    pub sway: f32,
+    pub pace: f32,
 }
 
 impl Default for Motion {
     fn default() -> Self {
-        Self { speed: 1.0, strength: 1.0, windows: true, field: true, hover: true }
+        Self { speed: 1.0, strength: 1.0, windows: true, field: true, hover: true, follow: true, sway: 1.0, pace: 1.0 }
     }
 }
 
@@ -75,7 +88,76 @@ pub struct Glass {
 
 impl Default for Glass {
     fn default() -> Self {
-        Self { on: true, blur: 0.15, bend: 0.6, tint: 0.5, shine: 0.7, backdrop: 0.5, wander: true }
+        Self { on: true, blur: 0.0, bend: 1.0, tint: 0.0, shine: 0.1, backdrop: 0.45, wander: true }
+    }
+}
+
+/// Which sounds there are, and how loud, 0 to 1. Only those are on that say something one would miss.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sounds {
+    pub on: bool,
+    pub volume: f32,
+    /// By the names in sounds.rs. What is not in here is as it was designed.
+    pub each: BTreeMap<String, bool>,
+}
+
+impl Default for Sounds {
+    fn default() -> Self {
+        Self { on: true, volume: 0.6, each: BTreeMap::new() }
+    }
+}
+
+/// Prompt Boost: a second model rewrites a message before the agent gets it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Boost {
+    pub on: bool,
+    /// Who decides whether a message needs it: "model", "rule" or "all".
+    pub gate: String,
+    /// Empty: the standard one.
+    pub gate_model: String,
+    /// How sure that model has to be, 0 to 1.
+    pub from: f32,
+    /// Who rewrites, by the ids in boost.rs. Empty: the first one that is ready.
+    pub by: String,
+    /// The model of each of them, where it is not the standard one.
+    pub models: BTreeMap<String, String>,
+    /// Empty: the model decides.
+    pub effort: String,
+    /// "english", "precise", "brief", "context" or "grammar".
+    pub mode: String,
+    /// How far it may go: "lite", "full" or "ultra".
+    pub level: String,
+    /// Write in English, whatever language it was typed in.
+    pub english: bool,
+    /// Further wishes, and names that have to be spelled right.
+    pub style: String,
+    pub names: String,
+    /// It sees the last messages and the end of the screen, to know what "this" means.
+    pub context: bool,
+    /// The new version waits in the text field instead of being sent.
+    pub review: bool,
+}
+
+impl Default for Boost {
+    fn default() -> Self {
+        Self {
+            on: false,
+            gate: "model".into(),
+            gate_model: String::new(),
+            from: 0.5,
+            by: String::new(),
+            models: BTreeMap::new(),
+            effort: "low".into(),
+            mode: "english".into(),
+            level: "lite".into(),
+            english: true,
+            style: String::new(),
+            names: String::new(),
+            context: true,
+            review: false,
+        }
     }
 }
 
@@ -114,12 +196,18 @@ pub struct Config {
     pub openrouter_model: String,
     /// Who writes down speech: "local", "openrouter", "openai", "groq", "deepgram", or "" for not chosen yet.
     pub voice: String,
-    pub openrouter_voice_model: String,
+    /// The model of each provider, where it is not the standard one.
+    pub voice_models: BTreeMap<String, String>,
+    /// What this was called before there was one for each.
+    #[serde(skip_serializing)]
+    openrouter_voice_model: String,
     /// Agents that are installed but not offered for new sessions, by herdr's name.
     pub hidden_agents: Vec<String>,
     pub colors: Colors,
     pub motion: Motion,
     pub glass: Glass,
+    pub sounds: Sounds,
+    pub boost: Boost,
     pub agents: Vec<Own>,
 }
 
@@ -129,7 +217,7 @@ impl Default for Config {
             language: "en".into(),
             glow: 1.0,
             words: true,
-            text: 14.0,
+            text: 13.0,
             copy_on_select: true,
             limits_command: String::new(),
             hidden_limits: vec![],
@@ -137,10 +225,13 @@ impl Default for Config {
             pictures: "chatgpt".into(),
             openrouter_model: "google/gemini-nano-banana-3".into(),
             voice: String::new(),
-            openrouter_voice_model: "openai/gpt-transcribe".into(),
+            voice_models: BTreeMap::new(),
+            openrouter_voice_model: String::new(),
             colors: Colors::default(),
             motion: Motion::default(),
             glass: Glass::default(),
+            sounds: Sounds::default(),
+            boost: Boost::default(),
             agents: vec![],
             hidden_agents: vec![],
         }
@@ -213,10 +304,18 @@ pub fn save_key(id: &str, key: &str) -> std::io::Result<()> {
 impl Config {
     pub fn load() -> Self {
         let text = std::fs::read_to_string(dir().join("config.toml")).unwrap_or_default();
-        toml::from_str(&text).unwrap_or_else(|e| {
+        Self::read(&text).unwrap_or_else(|e| {
             eprintln!("synagy code: config.toml is ignored: {e}");
             Self::default()
         })
+    }
+    fn read(text: &str) -> Result<Self, toml::de::Error> {
+        let mut c: Self = toml::from_str(text)?;
+        let old = std::mem::take(&mut c.openrouter_voice_model);
+        if !old.is_empty() {
+            c.voice_models.entry("openrouter".into()).or_insert(old);
+        }
+        Ok(c)
     }
     pub fn save(&self) {
         if let Ok(t) = toml::to_string_pretty(self) {
@@ -238,6 +337,16 @@ mod tests {
         c.agents.push(Own { name: "GLM \"5\"".into(), command: "A=1 claude --x 'y'".into(), ..Default::default() });
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert!(back.agents == c.agents && back.colors.agent == c.colors.agent && back.hidden_limits == c.hidden_limits && back.glow == c.glow && back.glass == c.glass);
+    }
+
+    #[test]
+    fn the_voice_model_moves_to_its_new_place() {
+        let c = Config::read("openrouter_voice_model = \"a/b\"\n[boost]\nby = \"codex\"").unwrap();
+        assert_eq!(c.voice_models["openrouter"], "a/b");
+        let t = toml::to_string_pretty(&c).unwrap();
+        assert!(!t.contains("openrouter_voice_model"));
+        let back = Config::read(&t).unwrap();
+        assert!(back.voice_models == c.voice_models && back.boost == c.boost && back.sounds == c.sounds);
     }
 
     #[test]

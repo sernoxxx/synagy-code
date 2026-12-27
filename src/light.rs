@@ -1,7 +1,7 @@
 //! The light: a sharp white core inside a thick blue glow that rises from the lower rim of a body.
 
 use crate::gfx::{fade, rgb, Batch};
-use crate::theme::glow;
+use crate::theme::{self, Tint};
 use crate::spring::{Rect, Spring};
 
 pub struct Light {
@@ -12,12 +12,15 @@ pub struct Light {
     pub rest: f32,
     /// How far it flares: 0 stays at rest, 1 as designed.
     pub power: f32,
+    /// Where it lies when nothing holds it up.
+    base: f32,
+    tint: Tint,
     until: f64,
 }
 
 impl Light {
-    pub fn new(rest: f32) -> Self {
-        Self { gx: Spring::px(0.0, 120.0, 0.95), half: Spring::px(200.0, 120.0, 0.95), l: Spring::unit(rest, 26.0, 1.0), rest, power: 1.0, until: 0.0 }
+    pub fn new(rest: f32, tint: Tint) -> Self {
+        Self { gx: Spring::px(0.0, 120.0, 0.95), half: Spring::px(200.0, 120.0, 0.95), l: Spring::unit(rest, 26.0, 1.0), rest, power: 1.0, base: rest, tint, until: 0.0 }
     }
     /// Flares up and sinks back to rest after `secs`.
     pub fn flare(&mut self, to: f32, now: f64, secs: f64) {
@@ -25,29 +28,32 @@ impl Light {
             return;
         }
         self.l.k = 420.0;
-        self.l.t = self.rest + (to - self.rest) * self.power;
+        self.l.t = self.at(to);
         self.until = now + secs;
+    }
+    /// How bright `to` is with the power that is set.
+    pub fn at(&self, to: f32) -> f32 {
+        self.base + (to - self.base) * self.power
     }
     pub fn busy(&self) -> bool {
         self.until > 0.0
     }
     pub fn calm(&mut self, rest: f32) {
         self.rest = rest;
-        if !self.busy() {
+        if !self.busy() && self.l.t != rest {
             self.l.k = 40.0;
             self.l.t = rest;
         }
     }
-    /// Returns (still moving, just sank back).
-    pub fn step(&mut self, now: f64, dt: f32) -> (bool, bool) {
-        let ended = self.busy() && now > self.until;
-        if ended {
+    /// Returns whether it still moves.
+    pub fn step(&mut self, now: f64, dt: f32) -> bool {
+        if self.busy() && now > self.until {
             self.until = 0.0;
             self.l.k = 26.0;
             self.l.t = self.rest;
         }
         let m = self.gx.step(dt) | self.half.step(dt) | self.l.step(dt);
-        (m || self.busy(), ended)
+        m || self.busy()
     }
     fn parts(&self, strength: f32) -> Option<(f32, f32, f32)> {
         let l = self.l.x.clamp(0.0, 1.15);
@@ -57,6 +63,7 @@ impl Light {
     /// The glow around and below the body. Draw before the body.
     pub fn behind(&self, b: &mut Batch, r: Rect, radius: f32, strength: f32) {
         let Some((l, st, h)) = self.parts(strength) else { return };
+        let glow = |c, a| theme::tint(self.tint, c, a);
         let (x, y) = (r.x + self.gx.x, r.bottom());
         let at = |w: f32, up: f32| Rect::new(x - w, y - up, 2.0 * w, 2.0 * up);
         let o = st * (0.1 + 0.9 * l).min(1.0);
@@ -70,12 +77,14 @@ impl Light {
     /// The light inside the body.
     pub fn inside(&self, b: &mut Batch, r: Rect, radius: f32, strength: f32) {
         let Some((l, st, h)) = self.parts(strength) else { return };
+        let glow = |c, a| theme::tint(self.tint, c, a);
         let o = st * (0.36 + 0.64 * l).min(1.0);
         b.lit(r, radius, self.gx.x, h * 0.9, 52.0 * (0.66 + 0.44 * l), 0.0, glow(0x96c8ff, 0.8 * o), glow(0x2878ff, 0.62 * o), 0.32, 0.68);
     }
     /// The rim: thick blue with the white core on top.
     pub fn rim(&self, b: &mut Batch, r: Rect, radius: f32, strength: f32) {
         let Some((l, st, h)) = self.parts(strength) else { return };
+        let glow = |c, a| theme::tint(self.tint, c, a);
         let o = st * (0.45 + 0.55 * l).min(1.0);
         b.lit(r, radius, self.gx.x, h * 1.05, 46.0 * (0.7 + 0.35 * l), 2.0, glow(0x8fc4ff, o), glow(0x2a7dff, o), 0.42, 0.72);
         let o = st * (0.3 + 0.7 * l).min(1.0);

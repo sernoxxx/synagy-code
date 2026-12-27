@@ -10,6 +10,8 @@ mod keys;
 mod lang;
 mod lever;
 mod light;
+mod sounds;
+mod boost;
 mod limits;
 mod pictures;
 mod models;

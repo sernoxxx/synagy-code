@@ -22,17 +22,18 @@ pub struct Api {
     pub name: &'static str,
     pub logo: &'static str,
     env: &'static str,
-    model: &'static str,
+    /// The model that is used until another one is picked.
+    pub model: &'static str,
     /// Where one gets a key.
     pub page: &'static str,
     url: &'static str,
 }
 
 pub const APIS: [Api; 4] = [
-    Api { id: "openrouter", name: "OpenRouter", logo: "openrouter", env: "OPENROUTER_API_KEY", model: "", page: "https://openrouter.ai/keys", url: "https://openrouter.ai/api/v1/audio/transcriptions" },
+    Api { id: "openrouter", name: "OpenRouter", logo: "openrouter", env: "OPENROUTER_API_KEY", model: "openai/gpt-transcribe", page: "https://openrouter.ai/keys", url: "https://openrouter.ai/api/v1/audio/transcriptions" },
     Api { id: "openai", name: "OpenAI", logo: "codex", env: "OPENAI_API_KEY", model: "gpt-transcribe", page: "https://platform.openai.com/api-keys", url: "https://api.openai.com/v1/audio/transcriptions" },
     Api { id: "groq", name: "Groq", logo: "", env: "GROQ_API_KEY", model: "whisper-large-v3-turbo", page: "https://console.groq.com/keys", url: "https://api.groq.com/openai/v1/audio/transcriptions" },
-    Api { id: "deepgram", name: "Deepgram", logo: "", env: "DEEPGRAM_API_KEY", model: "nova-3", page: "https://console.deepgram.com", url: "https://api.deepgram.com/v1/listen?model=nova-3&detect_language=true&smart_format=true" },
+    Api { id: "deepgram", name: "Deepgram", logo: "", env: "DEEPGRAM_API_KEY", model: "nova-3", page: "https://console.deepgram.com", url: "https://api.deepgram.com/v1/listen?detect_language=true&smart_format=true&model=" },
 ];
 
 pub fn api(id: &str) -> Option<&'static Api> {
@@ -42,6 +43,11 @@ pub fn api(id: &str) -> Option<&'static Api> {
 /// Whether speech can be written down this way right now.
 pub fn ready(id: &str) -> bool {
     if id == LOCAL { installed() } else { api(id).is_some_and(|a| key(a.id, a.env).is_some()) }
+}
+
+/// The model of a provider: the id that was typed in, or the standard one.
+pub fn model(cfg: &Config, a: &Api) -> String {
+    cfg.voice_models.get(a.id).map(|m| m.trim()).filter(|m| !m.is_empty()).unwrap_or(a.model).into()
 }
 
 #[derive(Debug, PartialEq)]
@@ -152,14 +158,15 @@ fn wav(sound: &[u8]) -> Vec<u8> {
 
 /// Writes down what was said and reports it under the number `n`.
 pub fn write_down(n: u64, cfg: &Config, sound: Arc<Vec<u8>>, send: Send) {
-    let (source, model) = (cfg.voice.clone(), cfg.openrouter_voice_model.clone());
+    let source = cfg.voice.clone();
+    let model = api(&source).map_or(String::new(), |a| model(cfg, a));
     std::thread::spawn(move || {
         // Speech does not belong on the disk, so it goes where the system keeps things in memory.
         let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(cache);
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join(format!("synagy-code-{}-{n}.wav", std::process::id()));
         let r = crate::config::write_private(&file, &wav(&sound)).map_err(|e| Fail::Says(e.to_string())).and_then(|_| match api(&source) {
-            Some(a) => ask(a, a.url, if a.model.is_empty() { &model } else { a.model }, &key(a.id, a.env).ok_or(Fail::Key)?, &file),
+            Some(a) => ask(a, a.url, &model, &key(a.id, a.env).ok_or(Fail::Key)?, &file),
             None => local(&file),
         });
         let _ = std::fs::remove_file(&file);
@@ -171,7 +178,10 @@ fn ask(a: &Api, url: &str, model: &str, key: &str, file: &Path) -> Result<String
     let says = |e: std::io::Error| Fail::Says(e.to_string());
     let mut c = Command::new("curl");
     c.args(["-sS", "-m", "180", "-K", "-", "-w", "\n%{http_code}"]);
+    let mut url = url.to_string();
     let word = if a.id == "deepgram" {
+        // Its model is part of the address, so whatever has a meaning there is written in numbers.
+        url += &model.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
         c.args(["-H", "Content-Type: audio/wav", "--data-binary"]).arg(format!("@{}", file.display()));
         "Token"
     } else {

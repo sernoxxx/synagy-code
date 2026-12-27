@@ -91,13 +91,16 @@ void main(){
     float sheen=e*e*e*(0.03*up+lit*hit*0.32)+lit*0.03*exp(-far/36000.0);
     x*=1.0-0.25*e*e*down; x+=c2.rgb*(line*edge+sheen); o=vec4(clamp(x+grain(p),0.0,1.0),1.0)*m*c2.a; }
   else if(kind==10){
-    vec2 z=r.zw, s=(glass.xy-z*0.5)*0.035; float t=q.y; vec3 x=u.rgb;
+    vec2 z=r.zw, s=q.zw; float t=q.y; vec3 x=u.rgb;
     vec2 A=arc(vec2(0.2*z.x,1.5*z.y)+s+z.y*0.03*vec2(sin(t*0.11),cos(t*0.09)),1.12*z.y,0.2*z.y,-1.25+0.35*sin(t*0.05),5.0);
     vec2 B=arc(vec2(0.88*z.x,-0.6*z.y)+s*1.7+z.y*0.03*vec2(cos(t*0.08),sin(t*0.1)),1.02*z.y,0.16*z.y,1.75+0.3*sin(t*0.06+2.0),6.0);
     vec2 C=arc(vec2(0.6*z.x,0.86*z.y)+s*2.6+z.y*0.04*vec2(sin(t*0.07+1.0),sin(t*0.09)),0.36*z.y,0.1*z.y,-0.5+0.8*sin(t*0.04),4.0);
     vec3 i=vec3(A.x*A.y,B.x*B.y*0.85,C.x*C.y*0.6); vec3 g=vec3(A.x,B.x,C.x); g*=g*g;
     for(int j=0;j<3;j++) x=mix(x,mix(c.rgb,c2.rgb,g[j]),clamp(i[j]*c.a,0.0,1.0));
     o=vec4(x+grain(p),1.0); }
+  else if(kind==11){ float d=box(a,h,min(q.y,min(h.x,h.y))); vec2 v=clamp(t,0.0,1.0); float hue=q.z>0.5? v.x : u.x;
+    vec3 x=clamp(abs(fract(hue+vec3(0.0,2.0,1.0)/3.0)*6.0-3.0)-1.0,0.0,1.0); if(q.z<0.5) x=mix(vec3(1.0),x,v.x)*(1.0-v.y);
+    o=vec4(x+grain(p),1.0)*c.a*clamp(0.5-d,0.0,1.0); }
   if(f.y>f.x) o*=smoothstep(f.x,f.y,p.y);
   if(f.w>f.z) o*=1.0-smoothstep(f.z,f.w,p.y);
 }"#;
@@ -214,6 +217,10 @@ impl Batch {
     pub fn fill(&mut self, r: Rect, radius: f32, c: Rgba, c2: Rgba, bend: f32) {
         self.push(self.px(r), [0.0; 4], c, c2, [8.0, radius * self.s, bend, 0.0], 0);
     }
+    /// All shades of one hue: from grey to full from left to right, and down to black. Without a hue: all of those.
+    pub fn shades(&mut self, r: Rect, radius: f32, hue: Option<f32>) {
+        self.push(self.px(r), [hue.unwrap_or(0.0), 0.0, 0.0, 0.0], [1.0; 4], [0.0; 4], [11.0, radius * self.s, hue.is_none() as u8 as f32, 0.0], 0);
+    }
     pub fn cut(&mut self, blur: f32) {
         self.cuts.push((self.quads.len(), blur));
     }
@@ -228,9 +235,9 @@ impl Batch {
         self.alpha = a;
         debug_assert!(self.quads.len() == n + 1);
     }
-    /// The light behind all glass: `c` in its glow, `c2` on its sharp edge.
-    pub fn backdrop(&mut self, r: Rect, back: Rgba, c: Rgba, c2: Rgba, time: f32) {
-        self.push(self.px(r), back, c, c2, [10.0, time, 0.0, 0.0], 0);
+    /// The light behind all glass: `c` in its glow, `c2` on its sharp edge, and how far the mouse has moved it.
+    pub fn backdrop(&mut self, r: Rect, back: Rgba, c: Rgba, c2: Rgba, time: f32, by: (f32, f32)) {
+        self.push(self.px(r), back, c, c2, [10.0, time, by.0 * self.s, by.1 * self.s], 0);
     }
     pub fn ring(&mut self, r: Rect, w: f32, part: f32, c: Rgba, rest: Rgba) {
         self.push(self.px(r), [part, 0.0, 0.0, 0.0], c, rest, [7.0, 0.0, w * self.s, 0.0], 0);

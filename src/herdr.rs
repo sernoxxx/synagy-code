@@ -101,6 +101,8 @@ pub enum Msg {
     Made(u64, Result<PathBuf, String>),
     /// What was said: its number, and the text or what went wrong.
     Heard(u64, Result<String, crate::voice::Fail>),
+    /// A message that was to be rewritten: its number, and the new version or what went wrong.
+    Boosted(u64, Result<crate::boost::Out, String>),
     /// Percent of the local speech model that is here.
     Loading(u8),
     /// The end of that download. None when the user stopped it.

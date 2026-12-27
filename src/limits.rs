@@ -263,7 +263,12 @@ fn wait(mut c: Child, secs: u64) -> bool {
     }
 }
 
-pub fn run(mut c: Command, input: &str, secs: u64) -> Result<String, Problem> {
+pub fn run(c: Command, input: &str, secs: u64) -> Result<String, Problem> {
+    let (ok, text) = finish(c, input, secs)?;
+    if ok || !text.trim().is_empty() { Ok(text) } else { Err(Problem::Refused) }
+}
+/// Runs a program to its end: whether it says that all went well, and what it printed.
+pub fn finish(mut c: Command, input: &str, secs: u64) -> Result<(bool, String), Problem> {
     let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Problem::Missing)?;
     if let Some(mut i) = c.stdin.take() {
         let _ = i.write_all(input.as_bytes());
@@ -284,8 +289,7 @@ pub fn run(mut c: Command, input: &str, secs: u64) -> Result<String, Problem> {
             return Err(Problem::Says(String::new()));
         }
     }
-    let text = reader.join().unwrap_or_default();
-    if ok || !text.trim().is_empty() { Ok(text) } else { Err(Problem::Refused) }
+    Ok((ok, reader.join().unwrap_or_default()))
 }
 
 fn read(t: &str) -> Result<Value, Problem> {

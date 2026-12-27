@@ -1,5 +1,6 @@
 //! The window's state: which session is where, what the mouse and keys do. Drawing lives in view.rs.
 
+use crate::boost;
 use crate::config::{self, Config};
 use crate::edit::Edit;
 use crate::gfx::{Batch, Gfx};
@@ -12,11 +13,13 @@ use crate::limits::{self, Limit, Order, Plan, Problem, Source};
 use crate::models::{self, Model, Used};
 use crate::pictures;
 use crate::runs;
-use crate::session::{Role, Session, Shot};
-use crate::settings::{Field, Form, Hue, Page, Slide, Tab, Toggle};
+use crate::session::{Boosted, Role, Session, Shot};
+use crate::settings::{Field, Form, Hue, Page, Pick, Slide, Tab, Toggle};
+use crate::sounds::{Player, Sound};
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
 use crate::text::Text;
+use crate::theme::Tint;
 use crate::tree::{self, Divider, Node, Side};
 use crate::update::{self, News};
 use crate::voice::{self, Fail, Rec, Voice};
@@ -105,6 +108,7 @@ pub enum Act {
     Terminal(usize),
     Plain,
     PlainGlass,
+    PlainSixteen,
     /// German or not.
     Language(bool),
     Toggle(Toggle),
@@ -121,6 +125,13 @@ pub enum Act {
     Offer(usize),
     Shot(PathBuf),
     Divider(usize),
+    /// The gap between the stage and the small sessions.
+    Side,
+    /// The field of shades of a colour, or the strip with all hues.
+    Shade(bool),
+    Choose(Pick),
+    /// Takes back what Prompt Boost wrote.
+    OwnWords,
     NewAt(String, u8),
     Only(String),
     All,
@@ -154,6 +165,9 @@ pub enum Drag {
     Press { act: Act, x: f32, y: f32, right: bool },
     Pane { id: String, small: bool },
     Divider { d: Divider, x: f32, y: f32, a: f32, b: f32, sum: f32 },
+    /// Where the mouse took hold of the gap, and how wide the small sessions were.
+    Side { x: f32, side: f32 },
+    Shade(bool),
     Select,
     Field,
     Slide(Slide),
@@ -200,6 +214,17 @@ struct Saved {
     tree: Option<Node>,
     order: Vec<String>,
     focus: Option<String>,
+    /// How much of the width the small sessions have, if the user has set that.
+    #[serde(default)]
+    side: Option<f32>,
+}
+
+/// A message on its way through Prompt Boost: its number, its session, the text and the pictures that go with it.
+struct Going {
+    n: u64,
+    id: String,
+    text: String,
+    hold: Vec<PathBuf>,
 }
 
 /// What else the next version needs, so that nothing is lost when this one changes into it.
@@ -245,6 +270,7 @@ pub struct App {
     pub focus: Option<String>,
     pub stage: Rect,
     pub side: f32,
+    share: Option<f32>,
     pub dividers: Vec<Divider>,
     pub tools: RectSpring,
     pub field: RectSpring,
@@ -274,6 +300,8 @@ pub struct App {
     pub lever: Lever,
     /// The light over the glass follows the mouse, and the one behind it wanders by itself.
     pub lamp: (Spring, Spring),
+    /// Where the mouse has moved the light behind the glass.
+    sway: (Spring, Spring),
     pub glass_o: Spring,
     pub flow: f32,
     /// When a card was last scrolled.
@@ -320,6 +348,13 @@ pub struct App {
     pub change: bool,
     pressed: f64,
     copied: Option<String>,
+    pub sounds: Player,
+    going: Vec<Going>,
+    boosts: u64,
+    /// Sessions that just finished, and when that is sure. Some stop for a moment and go on.
+    ended: Vec<(String, f64)>,
+    /// How full each limit was at the last look.
+    pub filled: HashMap<String, u32>,
     heard: u64,
     said: Option<Arc<Vec<u8>>>,
     epoch: Instant,
@@ -376,6 +411,7 @@ impl App {
             focus: None,
             stage: Rect::default(),
             side: 0.0,
+            share: None,
             dividers: vec![],
             tools: RectSpring::new(Rect::default(), 200.0, 0.95),
             field: RectSpring::new(Rect::default(), 260.0, 0.95),
@@ -389,8 +425,8 @@ impl App {
             making: false,
             shape: 0,
             made: 0,
-            light: Light::new(0.2),
-            ask: Light::new(0.0),
+            light: Light::new(0.2, Tint::Field),
+            ask: Light::new(0.0, Tint::Asks),
             ask_r: RectSpring::new(Rect::default(), 200.0, 0.95),
             ask_id: None,
             card: None,
@@ -404,6 +440,7 @@ impl App {
             slide: HashMap::new(),
             lever: Lever::new(),
             lamp: (Spring::px(400.0, 90.0, 0.9), Spring::px(-60.0, 90.0, 0.9)),
+            sway: (Spring::px(400.0, 90.0, 0.9), Spring::px(-60.0, 90.0, 0.9)),
             flow: 0.0,
             glass_o,
             rolled: 0.0,
@@ -443,6 +480,11 @@ impl App {
             change: false,
             pressed: -9.0,
             copied: None,
+            sounds: Player::new(),
+            going: vec![],
+            boosts: 0,
+            ended: vec![],
+            filled: HashMap::new(),
             heard: 0,
             said: None,
             epoch: Instant::now(),
@@ -458,8 +500,12 @@ impl App {
             clicked: (-9.0, 0.0, 0.0, 0),
             slashed: -9.0,
         };
+        app.share = app.saved().side;
         app.apply();
         app
+    }
+    pub fn play(&mut self, s: Sound) {
+        self.sounds.play(&self.cfg, s);
     }
 
     // ── Sessions ──
@@ -492,8 +538,11 @@ impl App {
     fn state_file(&self) -> PathBuf {
         config::state().join("arrangement.json")
     }
+    fn saved(&self) -> Saved {
+        std::fs::read_to_string(self.state_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
     fn save(&self) {
-        let s = Saved { herdr: self.herdr.session.clone().unwrap_or_default(), tree: self.tree.clone(), order: self.order.clone(), focus: self.focus.clone() };
+        let s = Saved { side: self.share, herdr: self.herdr.session.clone().unwrap_or_default(), tree: self.tree.clone(), order: self.order.clone(), focus: self.focus.clone() };
         if let Ok(t) = serde_json::to_string(&s) {
             config::write(&self.state_file(), &t);
         }
@@ -513,6 +562,7 @@ impl App {
             && !matches!(self.voice, Voice::Listening(_) | Voice::Writing(_))
             && self.loading.is_none()
             && self.herdr.quiet()
+            && self.going.is_empty()
             && !self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()))
     }
     /// The last thing before the next version takes over.
@@ -578,14 +628,21 @@ impl App {
         let ids: Vec<String> = list.iter().map(|p| p.pane_id.clone()).collect();
         let mut old: Vec<Session> = std::mem::take(&mut self.sessions);
         let before: Vec<String> = old.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
-        let mut changed = before != ids;
+        let (mut changed, mut asks) = (before != ids, false);
         for p in list {
             match old.iter().position(|s| s.id() == p.pane_id && !s.gone) {
                 Some(i) => {
                     let mut s = old.remove(i);
+                    let (busy, asked) = (s.busy(), s.asks());
                     if s.update(p) {
                         changed = true;
                         s.read();
+                    }
+                    asks |= s.asks() && !asked;
+                    if s.busy() || s.asks() {
+                        self.ended.retain(|e| e.0 != s.id());
+                    } else if busy {
+                        self.ended.push((s.id().into(), self.now + 0.6));
                     }
                     self.sessions.push(s);
                 }
@@ -598,6 +655,9 @@ impl App {
             s.o.t = 0.0;
             s.role = Role::Hidden;
             self.sessions.push(s);
+        }
+        if asks {
+            self.play(Sound::Asks);
         }
         // An agent that asks something wants an answer first.
         if matches!(&self.card, Some(Card::Models(id)) if self.session(id).is_none_or(Session::asks)) {
@@ -613,7 +673,7 @@ impl App {
         }
         if !self.known {
             self.known = true;
-            let saved: Saved = std::fs::read_to_string(self.state_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let saved = self.saved();
             if saved.herdr == self.herdr.session.clone().unwrap_or_default() {
                 self.order.sort_by_key(|i| saved.order.iter().position(|o| o == i).unwrap_or(usize::MAX));
                 self.tree = saved.tree;
@@ -728,6 +788,7 @@ impl App {
         self.focus_on(id);
         self.arrange(false);
         self.save();
+        self.play(Sound::Session);
     }
 
     fn away(&mut self, id: &str) {
@@ -858,6 +919,10 @@ impl App {
         let small = self.small();
         let narrow = self.narrow();
         self.side = if small.is_empty() || narrow { 520f32.min(w - 2.0 * G) } else if w >= 2300.0 { (w * 0.4).round() } else { (w * 0.29).clamp(340.0, 580.0).round() };
+        if let Some(k) = self.share.filter(|_| !small.is_empty() && !narrow) {
+            // The stage keeps room to work in, and the small ones keep room for a line of text.
+            self.side = (w * k).min(w - 440.0).clamp(240.0, w * 0.7).round();
+        }
         self.stage = if narrow {
             Rect::new(0.0, 66.0, w, h - 66.0)
         } else if small.is_empty() {
@@ -936,7 +1001,7 @@ impl App {
             let (foot, hide) = if s.raw() && s.slash == 0 { (18.0, 0) } else { (FOOT, s.hide) };
             let rows = (((r.h - HEAD - foot) / chh).floor() as i64).clamp(4, 300) as usize + hide;
             match &mut s.live {
-                Some(l) if matches!(self.drag, Drag::Divider { .. }) && l.size != (cols, rows) => {}
+                Some(l) if matches!(self.drag, Drag::Divider { .. } | Drag::Side { .. }) && l.size != (cols, rows) => {}
                 Some(l) => {
                     if l.size != (cols, rows) {
                         l.resize(cols, rows);
@@ -970,12 +1035,9 @@ impl App {
         let f = Rect::new(r.x + G, r.bottom() - G - self.field_h, r.w - 2.0 * G, self.field_h);
         self.field_o.t = if raw { 0.0 } else { 1.0 };
         if snap || self.field_o.x < 0.02 { self.field.snap(f) } else { self.field.to(f) }
-        if !self.light.busy() {
-            self.light.gx.t = f.w / 2.0;
-            self.light.half.t = (f.w * 0.42).min(460.0);
-            if snap {
-                self.light.gx.snap(f.w / 2.0);
-            }
+        self.rest_light();
+        if snap && !self.light.busy() {
+            self.light.gx.snap(self.light.gx.t);
         }
     }
 
@@ -989,6 +1051,20 @@ impl App {
     pub fn wake(&mut self) {
         self.awake = true;
     }
+    /// Whether the light of the text field stays with what is written there.
+    fn holds_light(&self) -> bool {
+        self.light.power > 0.01 && !self.edit.text.is_empty()
+    }
+    /// As long as something stands in the text field the light stays at the caret, bright. After that it lies in the
+    /// middle, dim.
+    fn rest_light(&mut self) {
+        let held = self.holds_light();
+        self.light.calm(if held { self.light.at(0.92) } else { 0.2 });
+        if !self.light.busy() {
+            let w = self.field.goal().w;
+            (self.light.gx.t, self.light.half.t) = if held { (56.0 + self.caret.0.t, 230.0) } else { (w / 2.0, (w * 0.42).min(460.0)) };
+        }
+    }
     /// The text field flares where it was touched.
     fn flash(&mut self, x: Option<f32>) {
         let w = self.field.goal().w.max(200.0);
@@ -997,13 +1073,20 @@ impl App {
         }
         self.light.gx.snap(x.unwrap_or(w / 2.0).clamp(60.0, w - 60.0));
         self.light.half.snap(70.0);
-        self.light.gx.t = w / 2.0;
-        self.light.half.t = w * 0.6;
+        (self.light.gx.t, self.light.half.t) = if self.holds_light() { (56.0 + self.caret.0.t, 230.0) } else { (w / 2.0, w * 0.6) };
         self.light.flare(1.0, self.now, 0.95);
         self.wake();
     }
     /// While typing the light follows the caret.
     fn typed(&mut self) {
+        let (id, text) = (self.focus.clone(), self.edit.text.trim());
+        // Whoever goes on writing does not want the message to leave yet.
+        self.going.retain(|g| Some(&g.id) != id.as_ref() || g.text == text);
+        if text.is_empty() {
+            if let Some(s) = self.focused_mut() {
+                s.boosted = None;
+            }
+        }
         self.fold();
         if self.light.power > 0.01 {
             self.light.gx.t = 56.0 + self.caret.0.t;
@@ -1060,8 +1143,19 @@ impl App {
         if self.making {
             h += 44.0;
         }
+        let ask = self.focused().and_then(Session::waiting);
+        h += self.boosted_lines(ask).map_or(0.0, |l| 20.0 * l.0.len() as f32 + 18.0);
         h += self.answer_rows();
         self.field_h = h;
+    }
+    /// The line above a message that was rewritten: what it says, and the width of the button that takes it back.
+    pub fn boosted_lines(&mut self, ask: Option<String>) -> Option<(Vec<String>, f32)> {
+        let ask = ask?;
+        let button = self.t.width(&self.b, self.lang.t(T::boost_undo), 14.0, 600) + 28.0;
+        let text = if ask.is_empty() { self.lang.t(T::boost_look).to_string() } else { ask };
+        let mut l = self.t.wrap(&self.b, &text, (self.field.goal().w - 48.0 - button).max(80.0), 14.0, 420);
+        l.truncate(4);
+        Some((l, button))
     }
     /// Height of the answer buttons above the text.
     fn answer_rows(&mut self) -> f32 {
@@ -1128,36 +1222,119 @@ impl App {
             }
             self.making = false;
         } else {
-            let mut msg = text.clone();
-            for p in &self.hold {
-                let p = p.to_string_lossy();
-                let p = if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
-                msg = if msg.is_empty() { p } else { format!("{msg} {p}") };
+            let Some(id) = self.focus.clone() else { return };
+            // Enter once more while it is being rewritten: then it goes out as it is.
+            let waits = self.going.iter().position(|g| g.id == id).map(|i| self.going.remove(i)).is_some();
+            if !waits && self.wants_boost(&text) {
+                return self.start_boost(id, text);
             }
-            let (h, send, way) = (self.herdr.clone(), self.send.clone(), self.herdr.way());
-            let Some(s) = self.focused_mut() else { return };
-            let (id, asks) = (s.id().to_string(), s.asks());
-            if !text.is_empty() {
-                s.past.push(text);
-            }
-            s.back = 0;
-            std::thread::spawn(move || {
-                let _way = way;
-                // herdr waits until the agent has taken a pasted text before it presses Enter.
-                let ok = !asks && h.ask("agent.prompt", json!({"target": id, "text": msg})).is_ok();
-                if !ok {
-                    if let Err(e) = h.ask("pane.send_input", json!({"pane_id": id, "text": msg, "keys": ["enter"]})) {
-                        send(Msg::Note(e));
-                    }
-                }
-            });
+            let hold = self.hold.clone();
+            self.deliver(&id, &text, &text, &hold);
         }
+        self.play(Sound::Sent);
         self.edit.set("");
         self.hold.clear();
         self.fold();
         self.flash(None);
         self.light.flare(1.1, now, 0.8);
         self.arrange(false);
+    }
+
+    /// Gives a message to a session. `typed` is what the user wrote, `text` what the agent gets.
+    fn deliver(&mut self, id: &str, typed: &str, text: &str, hold: &[PathBuf]) {
+        let mut msg = text.to_string();
+        for p in hold {
+            let p = p.to_string_lossy();
+            let p = if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
+            msg = if msg.is_empty() { p } else { format!("{msg} {p}") };
+        }
+        let (h, send, way) = (self.herdr.clone(), self.send.clone(), self.herdr.way());
+        let Some(i) = self.at(id) else { return };
+        let s = &mut self.sessions[i];
+        let (id, asks) = (id.to_string(), s.asks());
+        if !typed.is_empty() {
+            s.past.push(typed.into());
+        }
+        s.back = 0;
+        s.boosted = None;
+        std::thread::spawn(move || {
+            let _way = way;
+            // herdr waits until the agent has taken a pasted text before it presses Enter.
+            let ok = !asks && h.ask("agent.prompt", json!({"target": id, "text": msg})).is_ok();
+            if !ok {
+                if let Err(e) = h.ask("pane.send_input", json!({"pane_id": id, "text": msg, "keys": ["enter"]})) {
+                    send(Msg::Note(e));
+                }
+            }
+        });
+    }
+
+    // ── Prompt Boost ──
+
+    /// Whether what stands in the text field is being rewritten right now.
+    pub fn boosting(&self) -> bool {
+        self.going.iter().any(|g| self.focus.as_ref() == Some(&g.id) && g.text == self.edit.text.trim())
+    }
+    fn wants_boost(&self, text: &str) -> bool {
+        let Some(s) = self.focused() else { return false };
+        let Some(agent) = s.pane.agent.as_deref() else { return false };
+        self.cfg.boost.on && s.boosted.is_none() && !s.asks() && !boost::plain(text) && boost::who(&self.cfg.boost).is_some() && !boost::by_itself(agent)
+    }
+    fn start_boost(&mut self, id: String, text: String) {
+        self.boosts += 1;
+        let about = self.focused().filter(|_| self.cfg.boost.context).map_or(String::new(), Session::about);
+        boost::run(self.boosts, self.cfg.boost.clone(), text.clone(), about, self.send.clone());
+        self.going.push(Going { n: self.boosts, id, text, hold: self.hold.clone() });
+        self.wake();
+    }
+    fn boosted(&mut self, n: u64, r: Result<boost::Out, String>) {
+        let Some(g) = self.going.iter().position(|g| g.n == n).map(|i| self.going.remove(i)) else { return };
+        let Some(i) = self.at(&g.id) else { return };
+        let here = self.focus.as_ref() == Some(&g.id);
+        let now = if here { &self.edit.text } else { &self.sessions[i].draft };
+        // Changed in the meantime, or the agent asks something by now and would take it for the answer.
+        if now.trim() != g.text || self.sessions[i].asks() {
+            return;
+        }
+        let new = match r {
+            Ok(boost::Out::Keep) => g.text.clone(),
+            Ok(boost::Out::New(t, ask)) if self.cfg.boost.review || !ask.is_empty() => {
+                self.sessions[i].boosted = Some(Boosted { was: g.text, ask });
+                if !here {
+                    self.sessions[i].draft = t;
+                    return;
+                }
+                self.edit.set(&t);
+                self.fold();
+                self.flash(None);
+                return self.arrange(false);
+            }
+            Ok(boost::Out::New(t, _)) => t,
+            Err(e) => {
+                self.play(Sound::Error);
+                self.note = Some((format!("{}. {e}", self.lang.t(T::boost_failed)).trim_end_matches(". ").into(), self.now + 8.0));
+                g.text.clone()
+            }
+        };
+        self.deliver(&g.id, &g.text, &new, &g.hold);
+        self.play(Sound::Sent);
+        if !here {
+            return self.sessions[i].draft.clear();
+        }
+        self.edit.set("");
+        self.hold.clear();
+        self.fold();
+        self.flash(None);
+        self.light.flare(1.1, self.now, 0.8);
+        self.arrange(false);
+    }
+    /// The user's own words again. They go out without another try.
+    fn own_words(&mut self) {
+        let Some(b) = self.focused_mut().and_then(|s| s.boosted.as_mut()) else { return };
+        b.ask.clear();
+        let was = std::mem::take(&mut b.was);
+        self.edit.set(&was);
+        self.typed();
     }
 
     fn attach(&mut self, p: PathBuf) {
@@ -1241,7 +1418,10 @@ impl App {
                 self.card = None;
                 self.note = None;
                 match Rec::start() {
-                    Some(r) => self.voice = Voice::Listening(r),
+                    Some(r) => {
+                        self.voice = Voice::Listening(r);
+                        self.play(Sound::MicOn);
+                    }
                     None => self.say(T::no_mic, 6.0),
                 }
             }
@@ -1249,6 +1429,7 @@ impl App {
     }
     fn heard_all(&mut self, r: Rec) {
         let sound = r.stop();
+        self.play(Sound::MicOff);
         if voice::silent(&sound) { self.say(T::heard_nothing, 4.0) } else { self.write_down(Arc::new(sound)) }
     }
     fn write_down(&mut self, sound: Arc<Vec<u8>>) {
@@ -1270,6 +1451,7 @@ impl App {
             Err(e) => e,
         };
         self.voice = said.map_or(Voice::Off, Voice::Failed);
+        self.play(Sound::Error);
         match e {
             Fail::Key => {
                 self.say(T::key_wrong, 6.0);
@@ -1403,6 +1585,7 @@ impl App {
                 if let Some(p) = &ok {
                     self.want_picture(p);
                 }
+                self.play(if ok.is_some() { Sound::Picture } else { Sound::Error });
                 for s in &mut self.sessions {
                     match &ok {
                         Some(p) => {
@@ -1425,6 +1608,7 @@ impl App {
                     self.heard(r);
                 }
             }
+            Msg::Boosted(n, r) => self.boosted(n, r),
             Msg::Loading(p) => {
                 if let Some(l) = &mut self.loading {
                     l.0 = p;
@@ -1579,6 +1763,7 @@ impl App {
             let _ = self.limits_to.send(Order::Look);
         }
         self.card = Some(c);
+        self.play(Sound::Window);
         self.wake();
     }
     fn toggle(&mut self, c: Card) {
@@ -1591,7 +1776,8 @@ impl App {
 
     pub fn act(&mut self, a: Act, x: f32, y: f32) {
         match a {
-            Act::Nothing | Act::Field | Act::Divider(_) | Act::Lever(_) => {}
+            Act::Nothing | Act::Field | Act::Divider(_) | Act::Lever(_) | Act::Side | Act::Shade(_) => {}
+            Act::OwnWords => self.own_words(),
             Act::Body(id) | Act::Head(id) => self.focus_on_and_place(&id),
             Act::Small(id) | Act::Mark(id) => self.go(&id),
             Act::Away(id) => {
@@ -1851,6 +2037,13 @@ impl App {
                 }
                 self.arrange(true);
             }
+            Drag::Side { x: x0, side } => {
+                self.share = Some((side + x0 - x) / self.w.max(1.0));
+                self.arrange(true);
+                // So that the hand can turn around at once at the end of the way.
+                self.share = Some(self.side / self.w.max(1.0));
+            }
+            Drag::Shade(all) => self.shade_to(*all, x, y),
             Drag::Select => {
                 let Some(id) = self.select.as_ref().map(|s| s.id.clone()) else { return };
                 if let (Some(c), Some(s)) = (self.cell_under(&id, x, y), &mut self.select) {
@@ -1953,6 +2146,20 @@ impl App {
                     self.drag = Drag::Slide(*s);
                     return self.slide_to(*s, x);
                 }
+                Act::Side => {
+                    if twice {
+                        self.share = None;
+                        self.arrange(false);
+                        self.save();
+                    } else {
+                        self.drag = Drag::Side { x, side: self.side };
+                    }
+                    return;
+                }
+                Act::Shade(all) => {
+                    self.drag = Drag::Shade(*all);
+                    return self.shade_to(*all, x, y);
+                }
                 Act::Lever(_) => {
                     self.drag = Drag::Lever;
                     return self.lever.grab(x);
@@ -2033,6 +2240,9 @@ impl App {
                     };
                     self.open(Card::Menu { id, x, y });
                 } else if self.hit(x, y).as_ref() == Some(&act) {
+                    if !matches!(act, Act::Nothing | Act::Send | Act::Small(_) | Act::Head(_) | Act::Mark(_)) {
+                        self.play(Sound::Button);
+                    }
                     self.act(act, x, y);
                 }
             }
@@ -2052,6 +2262,7 @@ impl App {
                         self.fold();
                         self.arrange(false);
                         self.save();
+                        self.play(Sound::Session);
                     }
                     None if !small && x > self.stage.right() => {
                         self.away(&id);
@@ -2060,7 +2271,7 @@ impl App {
                     None => self.arrange(false),
                 }
             }
-            Drag::Divider { .. } => {
+            Drag::Divider { .. } | Drag::Side { .. } => {
                 self.arrange(false);
                 self.save();
             }
@@ -2075,7 +2286,8 @@ impl App {
                 }
                 self.copy_selected();
             }
-            Drag::Slide(_) => self.slid(),
+            Drag::Slide(s) => self.slid(s),
+            Drag::Shade(_) => self.cfg.save(),
             Drag::Lever => self.lever.let_go(self.now),
             Drag::Shot { path } => {
                 self.ghost = None;
@@ -2178,7 +2390,7 @@ impl App {
         if self.card == Some(Card::Settings) {
             return match named {
                 _ if self.form.at.is_some() => self.field_key(key, letter, text),
-                Some(NamedKey::Escape) if self.form.page.is_some() => self.set(Act::Page(None)),
+                Some(NamedKey::Escape) if self.form.page.is_some() => self.set(Act::Page(self.form.from.clone())),
                 Some(NamedKey::Escape) => self.card = None,
                 _ if ctrl && letter == Some('v') => self.paste_key(),
                 _ => {}
@@ -2219,6 +2431,9 @@ impl App {
         let raw = self.focused().is_some_and(Session::raw);
         if !raw && self.card.is_none() && !matches!(self.voice, Voice::Off) {
             if named == Some(NamedKey::Escape) {
+                if matches!(self.voice, Voice::Listening(_)) {
+                    self.play(Sound::MicOff);
+                }
                 self.voice = Voice::Off;
                 self.said = None;
                 self.note = None;
@@ -2227,6 +2442,10 @@ impl App {
             if named == Some(NamedKey::Enter) && !shift && matches!(self.voice, Voice::Listening(_)) {
                 return self.talk();
             }
+        }
+        if !raw && self.card.is_none() && named == Some(NamedKey::Escape) && self.boosting() {
+            let id = self.focus.clone();
+            return self.going.retain(|g| Some(&g.id) != id.as_ref());
         }
         // A terminal gets Alt V itself, unless it ends the listening.
         if alt && !ctrl && letter == Some('v') && (!raw || matches!(self.voice, Voice::Listening(_))) {
@@ -2339,6 +2558,7 @@ impl App {
             }
             if let Some(t) = text.filter(|t| !t.chars().any(char::is_control)) {
                 self.edit.insert(t);
+                self.play(Sound::Key(0));
                 self.typed();
             }
             return;
@@ -2356,6 +2576,7 @@ impl App {
             NamedKey::Enter => self.submit(),
             NamedKey::Space => {
                 self.edit.insert(" ");
+                self.play(Sound::Key(0));
                 self.typed();
             }
             NamedKey::Backspace | NamedKey::Delete => {
@@ -2369,6 +2590,7 @@ impl App {
                 } else {
                     self.edit.backspace(ctrl);
                 }
+                self.play(Sound::Key(0));
                 self.typed();
             }
             NamedKey::Escape => on(self),
@@ -2424,6 +2646,7 @@ impl App {
             return;
         }
         s.back = n;
+        s.boosted = None;
         let t = if n == 0 { String::new() } else { s.past[s.past.len() - n].clone() };
         self.edit.set(&t);
         self.fold();
@@ -2435,6 +2658,12 @@ impl App {
     /// Whether new text lights up.
     fn words(&self) -> bool {
         self.cfg.words && self.cfg.motion.strength > 0.01
+    }
+
+    /// How far the mouse has moved the light behind the glass.
+    pub fn shift(&self) -> (f32, f32) {
+        let k = 0.035 * self.cfg.motion.sway.clamp(0.0, 4.0);
+        ((self.sway.0.x - self.w / 2.0) * k, (self.sway.1.x - self.h / 2.0) * k)
     }
 
     /// Moves everything on. Returns when the next picture is needed.
@@ -2461,6 +2690,7 @@ impl App {
         }
         // The settings decide what moves and how fast. `real` is for what is no decoration.
         let (real, mo) = (dt, &self.cfg.motion);
+        let (follow, pace) = (mo.follow, mo.pace.clamp(0.1, 6.0));
         let (dt, big, soft) = (mo.step(dt, true), mo.step(dt, mo.windows), mo.step(dt, mo.hover));
         let mut m = self.t.tick();
         for s in &mut self.sessions {
@@ -2474,11 +2704,8 @@ impl App {
         self.sessions.retain(|s| !s.gone || s.o.x > 0.01);
         m |= self.tools.step(big) | self.field.step(big) | self.field_o.step(big) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(big) | self.place.step(big) | self.place_o.step(big);
         m |= self.card_scroll.step(dt);
-        let (l, sank) = self.light.step(self.now, dt);
-        m |= l;
-        if sank {
-            self.place_field(false);
-        }
+        self.rest_light();
+        m |= self.light.step(self.now, dt);
         let asking = self.ask_id.as_ref().and_then(|i| self.session(i)).map(|s| s.r.goal());
         self.ask.calm(if asking.is_some() { 0.7 } else { 0.0 });
         if let Some(r) = asking {
@@ -2486,7 +2713,7 @@ impl App {
             self.ask.gx.t = r.w / 2.0;
             self.ask.half.t = (r.w * 0.44).max(34.0);
         }
-        m |= self.ask_r.step(dt) | self.ask.step(self.now, dt).0;
+        m |= self.ask_r.step(dt) | self.ask.step(self.now, dt);
         for s in self.warm.values_mut() {
             m |= s.step(soft);
         }
@@ -2502,6 +2729,8 @@ impl App {
             // Without a mouse the light hangs over the upper edge.
             (self.lamp.0.t, self.lamp.1.t) = if self.mouse.0 < 0.0 { (self.w * 0.3, -60.0) } else { self.mouse };
             m |= self.lamp.0.step(dt) | self.lamp.1.step(dt);
+            (self.sway.0.t, self.sway.1.t) = if follow { (self.lamp.0.t, self.lamp.1.t) } else { (self.w / 2.0, self.h / 2.0) };
+            m |= self.sway.0.step(dt * pace) | self.sway.1.step(dt * pace);
             if wanders {
                 self.flow += dt;
             }
@@ -2521,6 +2750,15 @@ impl App {
         if self.note.as_ref().is_some_and(|n| n.1 < self.now) {
             self.note = None;
         }
+        let now = self.now;
+        let sure: Vec<String> = self.ended.iter().filter(|e| e.1 <= now).map(|e| e.0.clone()).collect();
+        self.ended.retain(|e| e.1 > now);
+        let mut heard: Vec<Sound> = self.sessions.iter_mut().filter_map(|s| s.alarm.take()).collect();
+        // What ended with an error has made its own sound.
+        if sure.iter().filter_map(|id| self.session(id)).any(|s| !s.failed()) {
+            heard.push(Sound::Done);
+        }
+        heard.into_iter().for_each(|s| self.play(s));
         if matches!(&self.voice, Voice::Listening(r) if r.over()) {
             self.talk();
         }
@@ -2546,9 +2784,9 @@ impl App {
         let making = self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()));
         if self.moving {
             Next::Now
-        } else if wanders || (open && (self.lever.alive() || self.lever.waits())) || making || talking || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
+        } else if wanders || (open && (self.lever.alive() || self.lever.waits())) || making || talking || !self.going.is_empty() || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
             Next::In(1.0 / 30.0)
-        } else if self.note.is_some() || self.ready {
+        } else if self.note.is_some() || self.ready || !self.ended.is_empty() {
             Next::In(0.3)
         } else if self.window_focus && (self.field_o.x > 0.5 || self.form.at.is_some()) {
             Next::In(0.53)

@@ -4,6 +4,7 @@ use crate::herdr::{Live, Pane, Status};
 use crate::lang::{Lang, T};
 use crate::models::Used;
 use crate::runs::Run;
+use crate::sounds::{self, Sound};
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
 use std::path::PathBuf;
@@ -23,6 +24,14 @@ pub struct Shot {
     pub shape: f32,
     pub at: Option<Rect>,
     pub o: Spring,
+}
+
+/// What Prompt Boost made of the message in the text field: it waits there for the user to read it.
+pub struct Boosted {
+    /// The user's own words. Empty once they were taken back.
+    pub was: String,
+    /// What was unclear.
+    pub ask: String,
 }
 
 pub struct Session {
@@ -65,6 +74,10 @@ pub struct Session {
     /// 1 while the command is being typed, 2 after Enter.
     pub slash: u8,
     pub draft: String,
+    pub boosted: Option<Boosted>,
+    /// An error or a reached limit at the end of its text, and whether that is new. None before the first look.
+    trouble: Option<Option<Sound>>,
+    pub alarm: Option<Sound>,
     pub past: Vec<String>,
     pub back: usize,
     pub role: Role,
@@ -108,6 +121,9 @@ impl Session {
             direct: false,
             slash: 0,
             draft: String::new(),
+            boosted: None,
+            trouble: None,
+            alarm: None,
             past: vec![],
             back: 0,
             role: Role::Hidden,
@@ -177,6 +193,25 @@ impl Session {
     pub fn busy(&self) -> bool {
         self.pane.agent_status == Status::Working
     }
+    /// The question about a rewritten message that waits in the text field. It can be empty.
+    pub fn waiting(&self) -> Option<String> {
+        self.boosted.as_ref().filter(|b| !b.was.is_empty() && !self.raw()).map(|b| b.ask.clone())
+    }
+    /// What Prompt Boost sees of the conversation: the last messages, and the end of the text.
+    pub fn about(&self) -> String {
+        let past = &self.past[self.past.len().saturating_sub(3)..];
+        let mut out: String = past.iter().map(|p| format!("The user wrote: {}\n", p.chars().take(300).collect::<String>())).collect();
+        let lines = (0..self.end.min(self.screen.rows)).map(|r| self.screen.line(r)).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+        let from = lines.char_indices().rev().nth(1499).map_or(0, |c| c.0);
+        if !lines.is_empty() {
+            out += &format!("The end of the screen:\n{}", &lines[from..]);
+        }
+        out
+    }
+    /// Whether its text ends with an error or a reached limit.
+    pub fn failed(&self) -> bool {
+        self.trouble.flatten().is_some()
+    }
     pub fn asks(&self) -> bool {
         self.switch || self.pane.agent_status == Status::Blocked
     }
@@ -190,6 +225,12 @@ impl Session {
         self.switch = self.busy() && (self.switch || self.picked.is_some()) && term::switches(s);
         self.question = if self.asks() { term::question(s) } else { None };
         self.doing = if self.busy() { term::doing(s) } else { None };
+        // While it works it may still try again by itself.
+        let trouble = if self.pane.agent.is_some() && !self.busy() { sounds::trouble(s, s.input_box().map_or(s.last_row(), |b| b.0)) } else { None };
+        if self.trouble == Some(None) {
+            self.alarm = trouble.or(self.alarm);
+        }
+        self.trouble = Some(trouble);
         if asked && !self.switch && self.busy() {
             self.unasked();
         }
