@@ -1,0 +1,44 @@
+[package]
+name = "synagy-code"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "A calm, native window for all your coding agents, running on herdr"
+license = "MIT"
+repository = "https://github.com/sernoxxx/synagy-code"
+readme = "README.md"
+
+[[bin]]
+name = "scode"
+path = "src/main.rs"
+
+[[bin]]
+name = "syc"
+path = "src/syc.rs"
+
+[dependencies]
+winit = { version = "0.30.12", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "wayland", "x11"] }
+glutin-winit = { version = "0.5.0", default-features = false, features = ["egl", "wayland", "x11"] }
+raw-window-handle = "0.6.2"
+glow = "0.16"
+swash = "0.2"
+fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap", "fontconfig"] }
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+base64 = "0.22"
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2

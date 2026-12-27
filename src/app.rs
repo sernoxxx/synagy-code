@@ -1,0 +1,1918 @@
+//! The window's state: which session is where, what the mouse and keys do. Drawing lives in view.rs.
+
+use crate::config::{self, Config};
+use crate::edit::Edit;
+use crate::gfx::{Batch, Gfx};
+use crate::herdr::{Herdr, Live, Msg, Pane, Send, Status};
+use crate::keys;
+use crate::lang::{self, Lang, T};
+use crate::light::Light;
+use crate::limits::{self, Limit};
+use crate::pictures;
+use crate::session::{Role, Session, Shot};
+use crate::spring::{Rect, RectSpring, Spring};
+use crate::term::{self, Screen};
+use crate::text::Text;
+use crate::tree::{self, Divider, Node, Side};
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+pub const G: f32 = 12.0;
+pub const HEAD: f32 = 54.0;
+/// Space the text field needs below the text of an agent: its height, the gap, some air.
+pub const FOOT: f32 = 56.0 + G + 22.0;
+pub const SHAPES: [(T, &str, f32); 3] = [(T::wide, "3:2", 1.5), (T::square, "1:1", 1.0), (T::tall, "2:3", 2.0 / 3.0)];
+/// Agents that can be started: (herdr's name, its program, shown name).
+pub const AGENTS: [(&str, &str, &str); 7] = [
+    ("claude", "claude", "Claude Code"),
+    ("codex", "codex", "Codex"),
+    ("agy", "agy", "Antigravity"),
+    ("gemini", "gemini", "Gemini"),
+    ("opencode", "opencode", "OpenCode"),
+    ("cursor", "cursor-agent", "Cursor"),
+    ("copilot", "copilot", "Copilot"),
+];
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Act {
+    Nothing,
+    Body(String),
+    Head(String),
+    Small(String),
+    Mark(String),
+    Away(String),
+    AskClose(String),
+    Close(String),
+    Answer(String, u8),
+    Field,
+    Send,
+    Plus,
+    Attach,
+    Make,
+    Sources,
+    Source(&'static str),
+    Shape(usize),
+    Drop(usize),
+    Limits,
+    New,
+    In(String),
+    OtherFolder,
+    Start(Option<usize>),
+    Settings,
+    ShowLimit(String),
+    Glow(u8),
+    Words,
+    Size(u8),
+    Shot(PathBuf),
+    Divider(usize),
+    NewAt(String, u8),
+    Only(String),
+    All,
+    Direct(String),
+    ViewClose,
+    ViewInsert,
+    ViewChange,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Card {
+    Plus,
+    Sources,
+    Limits,
+    New { cwd: String, at: Option<(String, Side)> },
+    Settings,
+    Menu { id: String, x: f32, y: f32 },
+    Sure { id: String, x: f32, y: f32 },
+}
+
+pub enum Drag {
+    None,
+    Press { act: Act, x: f32, y: f32, right: bool },
+    Pane { id: String, small: bool },
+    Divider { d: Divider, x: f32, y: f32, a: f32, b: f32, sum: f32 },
+    Select,
+    Field,
+    Shot { path: PathBuf },
+}
+
+pub struct Ghost {
+    pub id: Option<String>,
+    pub path: Option<PathBuf>,
+    pub x: Spring,
+    pub y: Spring,
+}
+
+pub struct View {
+    pub path: PathBuf,
+    pub from: Rect,
+    pub r: RectSpring,
+    pub o: Spring,
+    pub closing: bool,
+}
+
+pub struct Pic {
+    pub tex: u64,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Selected terminal text: session, and two ends as (row, column).
+pub struct Select {
+    pub id: String,
+    pub a: (i32, i32),
+    pub b: (i32, i32),
+    pub done: bool,
+}
+
+/// Where a dragged session would land.
+pub type Target = (Option<String>, Side);
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Saved {
+    herdr: String,
+    tree: Option<Node>,
+    order: Vec<String>,
+    focus: Option<String>,
+}
+
+pub enum Next {
+    Now,
+    In(f32),
+    Rest,
+}
+
+pub struct App {
+    pub g: Gfx,
+    pub t: Text,
+    pub b: Batch,
+    pub cfg: Config,
+    pub lang: Lang,
+    pub herdr: Herdr,
+    pub send: Send,
+    pub w: f32,
+    pub h: f32,
+    pub scale: f32,
+    pub sessions: Vec<Session>,
+    pub known: bool,
+    pub offline: Option<String>,
+    pub tree: Option<Node>,
+    pub order: Vec<String>,
+    pub focus: Option<String>,
+    pub stage: Rect,
+    pub side: f32,
+    pub dividers: Vec<Divider>,
+    pub tools: RectSpring,
+    pub field: RectSpring,
+    pub field_o: Spring,
+    pub field_h: f32,
+    pub edit: Edit,
+    pub lines: Vec<(usize, usize)>,
+    pub first_line: usize,
+    pub caret: (Spring, Spring),
+    pub hold: Vec<PathBuf>,
+    pub making: bool,
+    pub shape: usize,
+    pub made: u64,
+    pub light: Light,
+    pub ask: Light,
+    pub ask_r: RectSpring,
+    pub ask_id: Option<String>,
+    pub card: Option<Card>,
+    pub card_o: Spring,
+    pub card_r: Rect,
+    pub hits: Vec<(Rect, Act)>,
+    pub hover: Option<Act>,
+    pub warm: HashMap<u64, Spring>,
+    pub slide: HashMap<u64, (Spring, Spring)>,
+    pub mouse: (f32, f32),
+    pub mods: ModifiersState,
+    pub drag: Drag,
+    pub ghost: Option<Ghost>,
+    pub target: Option<Target>,
+    pub place: RectSpring,
+    pub place_o: Spring,
+    pub view: Option<View>,
+    pub pics: HashMap<PathBuf, Option<Pic>>,
+    pub limits: Vec<Limit>,
+    pub note: Option<(String, f64)>,
+    pub select: Option<Select>,
+    pub agents: Vec<usize>,
+    /// Ids in the order of Alt 1 to 9.
+    pub numbers: Vec<String>,
+    pub now: f64,
+    pub awake: bool,
+    pub window_focus: bool,
+    epoch: Instant,
+    last: f64,
+    moving: bool,
+    small_list: Arc<Mutex<Vec<(String, bool)>>>,
+    gen: u64,
+    want: Option<(String, Option<(String, Side)>)>,
+    clip: Option<arboard::Clipboard>,
+    wheel: f32,
+    scrolled: f64,
+    sized: f64,
+    clicked: (f64, f32, f32, u8),
+    slashed: f64,
+}
+
+impl App {
+    pub fn new(g: Gfx, cfg: Config, herdr: Herdr, send: Send) -> Self {
+        let small_list = Arc::new(Mutex::new(vec![]));
+        herdr.watch(send.clone());
+        herdr.read_small(small_list.clone(), send.clone());
+        limits::watch(cfg.limits_command.clone(), send.clone());
+        let agents = (0..AGENTS.len()).filter(|&i| config::find(AGENTS[i].1).is_some()).collect();
+        let lang = lang::pick(&cfg.language);
+        Self {
+            g,
+            t: Text::new(),
+            b: Batch::new(),
+            cfg,
+            lang,
+            herdr,
+            send,
+            w: 1280.0,
+            h: 800.0,
+            scale: 1.0,
+            sessions: vec![],
+            known: false,
+            offline: None,
+            tree: None,
+            order: vec![],
+            focus: None,
+            stage: Rect::default(),
+            side: 0.0,
+            dividers: vec![],
+            tools: RectSpring::new(Rect::default(), 200.0, 0.95),
+            field: RectSpring::new(Rect::default(), 260.0, 0.95),
+            field_o: Spring::unit(0.0, 200.0, 1.0),
+            field_h: 56.0,
+            edit: Edit::default(),
+            lines: vec![(0, 0)],
+            first_line: 0,
+            caret: (Spring::px(0.0, 1400.0, 1.0), Spring::px(0.0, 1400.0, 1.0)),
+            hold: vec![],
+            making: false,
+            shape: 0,
+            made: 0,
+            light: Light::new(0.2),
+            ask: Light::new(0.0),
+            ask_r: RectSpring::new(Rect::default(), 200.0, 0.95),
+            ask_id: None,
+            card: None,
+            card_o: Spring::unit(0.0, 380.0, 0.85),
+            card_r: Rect::default(),
+            hits: vec![],
+            hover: None,
+            warm: HashMap::new(),
+            slide: HashMap::new(),
+            mouse: (-1.0, -1.0),
+            mods: ModifiersState::empty(),
+            drag: Drag::None,
+            ghost: None,
+            target: None,
+            place: RectSpring::new(Rect::default(), 260.0, 0.95),
+            place_o: Spring::unit(0.0, 260.0, 1.0),
+            view: None,
+            pics: HashMap::new(),
+            limits: vec![],
+            note: None,
+            select: None,
+            agents,
+            numbers: vec![],
+            now: 0.0,
+            awake: true,
+            window_focus: true,
+            epoch: Instant::now(),
+            last: 0.0,
+            moving: false,
+            small_list,
+            gen: 0,
+            want: None,
+            clip: None,
+            wheel: 0.0,
+            scrolled: -9.0,
+            sized: -9.0,
+            clicked: (-9.0, 0.0, 0.0, 0),
+            slashed: -9.0,
+        }
+    }
+
+    // ── Sessions ──
+
+    pub fn at(&self, id: &str) -> Option<usize> {
+        self.sessions.iter().position(|s| s.id() == id && !s.gone)
+    }
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.at(id).map(|i| &self.sessions[i])
+    }
+    pub fn focused(&self) -> Option<&Session> {
+        self.focus.as_ref().and_then(|f| self.session(f))
+    }
+    fn focused_mut(&mut self) -> Option<&mut Session> {
+        let i = self.at(self.focus.as_ref()?)?;
+        Some(&mut self.sessions[i])
+    }
+    pub fn big(&self) -> Vec<String> {
+        self.tree.as_ref().map_or(vec![], Node::ids)
+    }
+    /// Sessions beside the stage, in their order.
+    pub fn small(&self) -> Vec<String> {
+        let big = self.big();
+        self.order.iter().filter(|i| !big.contains(i)).cloned().collect()
+    }
+    pub fn narrow(&self) -> bool {
+        self.w < 760.0
+    }
+
+    fn state_file(&self) -> PathBuf {
+        config::state().join("arrangement.json")
+    }
+    fn save(&self) {
+        let s = Saved { herdr: self.herdr.session.clone().unwrap_or_default(), tree: self.tree.clone(), order: self.order.clone(), focus: self.focus.clone() };
+        if let Ok(t) = serde_json::to_string(&s) {
+            config::write(&self.state_file(), &t);
+        }
+    }
+
+    fn panes(&mut self, list: Vec<Pane>) {
+        self.offline = None;
+        let ids: Vec<String> = list.iter().map(|p| p.pane_id.clone()).collect();
+        let mut old: Vec<Session> = std::mem::take(&mut self.sessions);
+        let before: Vec<String> = old.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
+        let mut changed = before != ids;
+        for p in list {
+            match old.iter().position(|s| s.id() == p.pane_id && !s.gone) {
+                Some(i) => {
+                    let mut s = old.remove(i);
+                    if s.update(p) {
+                        changed = true;
+                        s.read();
+                    }
+                    self.sessions.push(s);
+                }
+                None => self.sessions.push(Session::new(p)),
+            }
+        }
+        for mut s in old {
+            s.gone = true;
+            s.live = None;
+            s.o.t = 0.0;
+            s.role = Role::Hidden;
+            self.sessions.push(s);
+        }
+        self.order.retain(|o| ids.contains(o));
+        for i in &ids {
+            if !self.order.contains(i) {
+                self.order.push(i.clone());
+            }
+        }
+        if !self.known {
+            self.known = true;
+            let saved: Saved = std::fs::read_to_string(self.state_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            if saved.herdr == self.herdr.session.clone().unwrap_or_default() {
+                self.order.sort_by_key(|i| saved.order.iter().position(|o| o == i).unwrap_or(usize::MAX));
+                self.tree = saved.tree;
+                self.focus = saved.focus;
+            }
+        }
+        for id in self.big() {
+            if !ids.contains(&id) {
+                self.tree = self.tree.take().and_then(|t| t.without(&id));
+            }
+        }
+        if let Some((id, at)) = self.want.clone() {
+            if ids.contains(&id) {
+                self.want = None;
+                changed = true;
+                match at.filter(|a| self.big().contains(&a.0)) {
+                    Some((t, side)) => {
+                        self.tree = self.tree.take().map(|n| n.dropped(&id, Some(&t), side));
+                        self.focus_on(&id);
+                    }
+                    None => self.go(&id),
+                }
+            }
+        }
+        if self.tree.is_none() && !ids.is_empty() {
+            let first = self.sessions.iter().find(|s| s.asks()).or(self.sessions.iter().find(|s| s.busy())).unwrap_or(&self.sessions[0]).id().to_string();
+            self.tree = Some(tree::leaf(&first));
+            changed = true;
+        }
+        let big = self.big();
+        if self.focus.as_ref().is_none_or(|f| !big.contains(f)) {
+            match big.first() {
+                Some(f) => self.focus_on(&f.clone()),
+                None => self.focus = None,
+            }
+        }
+        if changed {
+            self.arrange(false);
+        }
+        self.look();
+    }
+
+    /// A finished session counts as seen once it is in front of the user.
+    fn look(&mut self) {
+        if self.window_focus {
+            if let Some(s) = self.focused_mut() {
+                s.seen = true;
+            }
+        }
+    }
+
+    pub fn focus_changed(&mut self) {
+        self.look();
+        self.wake();
+    }
+
+    /// Text from an input method.
+    pub fn commit(&mut self, t: &str) {
+        if self.focused().is_some_and(Session::raw) {
+            self.typing(t.as_bytes());
+        } else {
+            self.edit.insert(t);
+            self.typed();
+        }
+    }
+
+    pub fn focus_on(&mut self, id: &str) {
+        if self.focus.as_deref() != Some(id) {
+            let text = std::mem::take(&mut self.edit).text;
+            if let Some(s) = self.focused_mut() {
+                s.draft = text;
+            }
+            self.focus = Some(id.to_string());
+            self.hold.clear();
+            self.making = false;
+            let draft = self.focused_mut().map(|s| std::mem::take(&mut s.draft)).unwrap_or_default();
+            self.edit.set(&draft);
+            self.flash(None);
+        }
+        self.look();
+        self.wake();
+    }
+
+    /// Brings a session to the stage. A small one swaps places with the one in focus.
+    pub fn go(&mut self, id: &str) {
+        self.card = None;
+        if !self.big().iter().any(|b| b == id) {
+            match (self.focus.clone().filter(|f| self.big().contains(f)), &mut self.tree) {
+                (Some(f), Some(t)) => {
+                    t.swap(&f, id);
+                    let (a, b) = (self.order.iter().position(|o| *o == f), self.order.iter().position(|o| o == id));
+                    if let (Some(a), Some(b)) = (a, b) {
+                        self.order.swap(a, b);
+                    }
+                }
+                _ => self.tree = Some(tree::leaf(id)),
+            }
+        }
+        self.focus_on(id);
+        self.arrange(false);
+        self.save();
+    }
+
+    fn away(&mut self, id: &str) {
+        if self.big().len() < 2 {
+            let Some(n) = self.small().first().cloned() else { return };
+            return self.go(&n);
+        }
+        self.tree = self.tree.take().and_then(|t| t.without(id));
+        if self.focus.as_deref() == Some(id) {
+            if let Some(f) = self.big().first().cloned() {
+                self.focus_on(&f);
+            }
+        }
+        self.arrange(false);
+        self.save();
+    }
+
+    fn step(&mut self, d: i32) {
+        let ids: Vec<String> = self.sessions.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
+        let Some(i) = self.focus.as_ref().and_then(|f| ids.iter().position(|i| i == f)) else { return };
+        let n = (i as i32 + d).rem_euclid(ids.len() as i32) as usize;
+        self.go(&ids[n].clone());
+    }
+
+    /// The next session that waits for the user.
+    fn waiting(&self) -> Option<String> {
+        let me = self.focus.as_deref();
+        let mut l = self.sessions.iter().filter(|s| !s.gone && Some(s.id()) != me);
+        l.clone().find(|s| s.asks()).or_else(|| l.find(|s| s.status() == Status::Done)).map(|s| s.id().to_string())
+    }
+
+    fn all(&mut self) {
+        let ids: Vec<String> = self.order.clone();
+        if ids.is_empty() {
+            return;
+        }
+        self.tree = Some(if self.big().len() == ids.len() && ids.len() > 1 { tree::leaf(self.focus.as_deref().unwrap_or(&ids[0])) } else { tree::grid(&ids) });
+        self.card = None;
+        self.arrange(false);
+        self.save();
+    }
+
+    fn answer(&mut self, id: &str, n: u8) {
+        let Some(i) = self.at(id) else { return };
+        match self.sessions[i].question.as_ref().and_then(|q| q.marked) {
+            None => self.herdr.tell(&self.send, "pane.send_text", json!({"pane_id": id, "text": n.to_string()})),
+            Some(m) => {
+                let mut keys = vec![if n > m { "down" } else { "up" }; n.abs_diff(m) as usize];
+                keys.push("enter");
+                self.herdr.tell(&self.send, "pane.send_keys", json!({"pane_id": id, "keys": keys}));
+            }
+        }
+        self.sessions[i].question = None;
+        self.arrange(false);
+        self.wake();
+    }
+
+    // ── Places ──
+
+    pub fn cell(&mut self, small: bool) -> (f32, f32, f32, f32) {
+        let size = ((if small { 12.0 } else { self.cfg.text }) * self.scale).round();
+        let (w, h, b) = self.t.cell(size, if small { 1.6 } else { 1.5 });
+        (size, w, h, b)
+    }
+    pub fn pad(&self, r: &Rect) -> f32 {
+        if self.narrow() { 16.0 } else if r.w > 900.0 { 40.0 } else { 28.0 }
+    }
+    /// Width that pictures take at the right of a large session.
+    pub fn shot_width(&self, w: f32) -> f32 {
+        if w >= 1000.0 { (w * 0.3).min(420.0).round() } else if w >= 560.0 { 150.0 } else { 84.0 }
+    }
+
+    pub fn arrange(&mut self, snap: bool) {
+        let (w, h) = (self.w, self.h);
+        let small = self.small();
+        let narrow = self.narrow();
+        self.side = if small.is_empty() || narrow { 520f32.min(w - 2.0 * G) } else if w >= 2300.0 { (w * 0.4).round() } else { (w * 0.29).clamp(340.0, 580.0).round() };
+        self.stage = if narrow {
+            Rect::new(0.0, 66.0, w, h - 66.0)
+        } else if small.is_empty() {
+            Rect::new(0.0, 0.0, w, h - 56.0 - 2.0 * G)
+        } else {
+            Rect::new(0.0, 0.0, w - self.side - G, h)
+        };
+        let mut place: HashMap<String, (Rect, Role)> = HashMap::new();
+        self.dividers.clear();
+        if narrow {
+            if let Some(f) = &self.focus {
+                place.insert(f.clone(), (self.stage, Role::Big));
+            }
+        } else if let Some(t) = &self.tree {
+            let mut o = HashMap::new();
+            t.place(self.stage, &mut o, &mut self.dividers, &mut vec![]);
+            place.extend(o.into_iter().map(|(k, r)| (k, (r, Role::Big))));
+        }
+        if !narrow && !small.is_empty() {
+            let n = small.len();
+            let room = h - 56.0 - 2.0 * G;
+            let one = room / n as f32;
+            let cols = if n > 1 && (self.side >= 800.0 || (one < 150.0 && self.side >= 440.0)) { 2 } else { 1 };
+            let rows = n.div_ceil(cols);
+            let ch = (room / rows as f32 - G).max(50.0);
+            let cw = (self.side - (cols - 1) as f32 * G) / cols as f32;
+            for (k, id) in small.iter().enumerate() {
+                let alone = cols > 1 && k == n - 1 && n % 2 == 1;
+                let r = Rect::new(self.stage.w + (k % cols) as f32 * (cw + G), G + (k / cols) as f32 * (ch + G), if alone { self.side } else { cw }, ch);
+                place.insert(id.clone(), (r, Role::Small));
+            }
+        }
+        let t = if narrow { Rect::new(w - G - 98.0, G, 98.0, 54.0) } else { Rect::new(w - G - self.side, h - G - 56.0, self.side, 56.0) };
+        if snap { self.tools.snap(t) } else { self.tools.to(t) }
+
+        let dragged = match &self.drag {
+            Drag::Pane { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        let (px, cw, chh, _) = self.cell(false);
+        let (cw, chh) = (cw / self.scale, chh / self.scale);
+        let _ = px;
+        let mut ss = std::mem::take(&mut self.sessions);
+        for s in ss.iter_mut().filter(|s| !s.gone) {
+            let id = s.id().to_string();
+            let Some(&(r, role)) = place.get(&id) else {
+                s.role = Role::Hidden;
+                s.o.t = 0.0;
+                s.live = None;
+                continue;
+            };
+            if s.role == Role::Hidden && s.o.x < 0.02 {
+                s.r.snap(r);
+                s.m.snap((role == Role::Small) as u8 as f32);
+            } else if snap {
+                s.r.snap(r);
+            }
+            s.r.to(r);
+            s.role = role;
+            s.m.t = (role == Role::Small) as u8 as f32;
+            s.o.t = if dragged.as_deref() == Some(id.as_str()) { 0.35 } else { 1.0 };
+            if role == Role::Small {
+                s.live = None;
+                continue;
+            }
+            // The live terminal always has the size it will have when the movement ends.
+            let p = self.pad(&r);
+            let pics = if s.shots.is_empty() { 0.0 } else { self.shot_width(r.w) + 24.0 };
+            let cols = (((r.w - 2.0 * p - pics) / cw).floor() as i64).clamp(20, 400) as usize;
+            let (foot, hide) = if s.raw() && s.slash == 0 { (18.0, 0) } else { (FOOT, s.hide) };
+            let rows = (((r.h - HEAD - foot) / chh).floor() as i64).clamp(4, 300) as usize + hide;
+            match &mut s.live {
+                Some(l) if matches!(self.drag, Drag::Divider { .. }) && l.size != (cols, rows) => {}
+                Some(l) => {
+                    if l.size != (cols, rows) {
+                        l.resize(cols, rows);
+                        self.sized = self.now;
+                    }
+                }
+                None => {
+                    self.gen += 1;
+                    s.gen = self.gen;
+                    s.fresh = true;
+                    if s.screen.rows == 0 {
+                        s.screen = s.source.clone();
+                        s.end = s.screen.input_box().map_or(s.screen.last_row(), |b| b.0);
+                    }
+                    s.live = Live::open(&self.herdr, &id, s.gen, (cols, rows), self.send.clone()).ok();
+                }
+            }
+        }
+        self.sessions = ss;
+        *self.small_list.lock().unwrap() = self.sessions.iter().filter(|s| s.role != Role::Big && !s.gone).map(|s| (s.id().to_string(), s.busy())).collect();
+        self.place_field(snap);
+        self.ask_id = self.sessions.iter().find(|s| s.asks() && s.role == Role::Small && !s.gone).map(|s| s.id().to_string());
+        self.wake();
+    }
+
+    pub fn place_field(&mut self, snap: bool) {
+        let Some((r, raw)) = self.focused().map(|s| (s.r.goal(), s.raw())) else {
+            self.field_o.t = 0.0;
+            return;
+        };
+        let f = Rect::new(r.x + G, r.bottom() - G - self.field_h, r.w - 2.0 * G, self.field_h);
+        self.field_o.t = if raw { 0.0 } else { 1.0 };
+        if snap || self.field_o.x < 0.02 { self.field.snap(f) } else { self.field.to(f) }
+        if !self.light.busy() {
+            self.light.gx.t = f.w / 2.0;
+            self.light.half.t = (f.w * 0.42).min(460.0);
+            if snap {
+                self.light.gx.snap(f.w / 2.0);
+            }
+        }
+    }
+
+    pub fn resize(&mut self, w: f32, h: f32, scale: f32) {
+        (self.w, self.h, self.scale) = (w, h, scale);
+        self.arrange(true);
+    }
+
+    // ── Light ──
+
+    pub fn wake(&mut self) {
+        self.awake = true;
+    }
+    /// The text field flares where it was touched.
+    fn flash(&mut self, x: Option<f32>) {
+        let w = self.field.goal().w.max(200.0);
+        self.light.gx.snap(x.unwrap_or(w / 2.0).clamp(60.0, w - 60.0));
+        self.light.half.snap(70.0);
+        self.light.gx.t = w / 2.0;
+        self.light.half.t = w * 0.6;
+        self.light.flare(1.0, self.now, 0.95);
+        self.wake();
+    }
+    /// While typing the light follows the caret.
+    fn typed(&mut self) {
+        self.fold();
+        let x = self.caret.0.t;
+        self.light.gx.t = 56.0 + x;
+        self.light.half.t = 230.0;
+        self.light.flare(0.92, self.now, 0.62);
+        self.arrange(false);
+    }
+
+    // ── Text field ──
+
+    pub fn field_text_width(&self) -> f32 {
+        (self.field.goal().w - 112.0).max(60.0)
+    }
+    /// Folds the message into lines and finds the caret.
+    pub fn fold(&mut self) {
+        let max = self.field_text_width();
+        let mut out = vec![];
+        let text = std::mem::take(&mut self.edit.text);
+        let mut start = 0;
+        for para in text.split('\n') {
+            let (mut a, mut x, mut gap) = (start, 0.0, None);
+            for (i, c) in para.char_indices() {
+                let at = start + i;
+                let w = self.t.advance(&self.b, c, 16.0, 420);
+                if x + w > max && at > a {
+                    let cut = gap.filter(|g| *g > a).unwrap_or(at);
+                    out.push((a, cut));
+                    a = cut;
+                    x = text[a..at].chars().map(|c| self.t.advance(&self.b, c, 16.0, 420)).sum();
+                    gap = None;
+                }
+                x += w;
+                if c == ' ' {
+                    gap = Some(at + 1);
+                }
+            }
+            out.push((a, start + para.len()));
+            start += para.len() + 1;
+        }
+        let at = self.edit.at;
+        let row = out.iter().rposition(|l| l.0 <= at).unwrap_or(0);
+        let x = self.t.width(&self.b, &text[out[row].0..at.min(out[row].1).max(out[row].0)], 16.0, 420);
+        self.edit.text = text;
+        self.caret.0.t = x;
+        self.caret.1.t = row as f32 * 24.0;
+        let show = out.len().min(8);
+        self.first_line = self.first_line.min(out.len() - show).max((row + 1).saturating_sub(show)).min(row);
+        self.lines = out;
+        let mut h = 32.0 + 24.0 * show as f32;
+        if !self.hold.is_empty() {
+            h += 78.0;
+        }
+        if self.making {
+            h += 44.0;
+        }
+        h += self.answer_rows();
+        self.field_h = h;
+    }
+    /// Height of the answer buttons above the text.
+    fn answer_rows(&mut self) -> f32 {
+        let Some(q) = self.focused().filter(|s| !s.raw()).and_then(|s| s.question.clone()) else { return 0.0 };
+        let w = self.field.goal().w - 24.0;
+        let rows = self.flow(&q.list, w).last().map_or(0, |l| l.1 as usize + 1);
+        if rows == 0 { 0.0 } else { rows as f32 * 46.0 + 12.0 }
+    }
+    /// Places answer buttons in rows: (x, row, width, text).
+    pub fn flow(&mut self, o: &[(u8, String)], w: f32) -> Vec<(f32, f32, f32, String)> {
+        let (mut x, mut row, mut out) = (0.0, 0.0, vec![]);
+        for (_, s) in o {
+            let s = self.t.fit(&self.b, s, (w - 32.0).min(420.0), 15.0, 600);
+            let bw = self.t.width(&self.b, &s, 15.0, 600) + 32.0;
+            if x > 0.0 && x + bw > w {
+                x = 0.0;
+                row += 1.0;
+            }
+            out.push((x, row, bw, s));
+            x += bw + 8.0;
+        }
+        out
+    }
+
+    fn caret_at(&mut self, x: f32, y: f32) -> usize {
+        let f = self.field.now();
+        let top = f.bottom() - 16.0 - 24.0 * self.lines.len().min(8) as f32;
+        let row = (self.first_line as f32 + ((y - top) / 24.0).floor()).clamp(0.0, self.lines.len() as f32 - 1.0) as usize;
+        let (a, b) = self.lines[row];
+        let (x, mut left) = (x - f.x - 56.0, 0.0);
+        let line = self.edit.text[a..b].to_string();
+        for (i, c) in line.char_indices() {
+            let w = self.t.advance(&self.b, c, 16.0, 420);
+            if x < left + w / 2.0 {
+                return a + i;
+            }
+            left += w;
+        }
+        b
+    }
+
+    pub fn full(&self) -> bool {
+        !self.edit.text.trim().is_empty() || (!self.hold.is_empty() && !self.making)
+    }
+
+    fn submit(&mut self) {
+        let text = self.edit.text.trim().to_string();
+        if !self.full() {
+            return;
+        }
+        let now = self.now;
+        if self.making {
+            if !pictures::ready(&self.cfg.pictures) {
+                return self.open(Card::Sources);
+            }
+            self.made += 1;
+            let n = self.made;
+            let from = self.hold.first().cloned();
+            let shape = from.as_ref().and_then(|p| self.pics.get(p)?.as_ref()).map_or(SHAPES[self.shape].2, |p| p.w / p.h);
+            pictures::make(n, &self.cfg, text, SHAPES[self.shape].1, from, self.send.clone());
+            if let Some(s) = self.focused_mut() {
+                s.shots.push(Shot { path: PathBuf::new(), row: None, making: Some(n), shape, at: None, o: Spring::unit(0.0, 120.0, 1.0) });
+                s.shots.last_mut().unwrap().o.t = 1.0;
+            }
+            self.making = false;
+        } else {
+            let mut msg = text.clone();
+            for p in &self.hold {
+                let p = p.to_string_lossy();
+                let p = if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
+                msg = if msg.is_empty() { p } else { format!("{msg} {p}") };
+            }
+            let (h, send) = (self.herdr.clone(), self.send.clone());
+            let Some(s) = self.focused_mut() else { return };
+            let (id, asks) = (s.id().to_string(), s.asks());
+            if !text.is_empty() {
+                s.past.push(text);
+            }
+            s.back = 0;
+            std::thread::spawn(move || {
+                // herdr waits until the agent has taken a pasted text before it presses Enter.
+                let ok = !asks && h.ask("agent.prompt", json!({"target": id, "text": msg})).is_ok();
+                if !ok {
+                    if let Err(e) = h.ask("pane.send_input", json!({"pane_id": id, "text": msg, "keys": ["enter"]})) {
+                        send(Msg::Note(e));
+                    }
+                }
+            });
+        }
+        self.edit.set("");
+        self.hold.clear();
+        self.fold();
+        self.flash(None);
+        self.light.flare(1.1, now, 0.8);
+        self.arrange(false);
+    }
+
+    fn attach(&mut self, p: PathBuf) {
+        if self.hold.len() < 6 && !self.hold.contains(&p) {
+            self.want_picture(&p);
+            self.hold.push(p);
+            self.fold();
+            self.arrange(false);
+        }
+    }
+    pub fn want_picture(&mut self, p: &Path) {
+        if !self.pics.contains_key(p) {
+            self.pics.insert(p.to_path_buf(), None);
+            pictures::load(p.to_path_buf(), self.send.clone());
+        }
+    }
+
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clip.is_none() {
+            self.clip = arboard::Clipboard::new().ok();
+        }
+        self.clip.as_mut()
+    }
+    fn copy(&mut self, s: String) {
+        if let Some(c) = self.clipboard() {
+            let _ = c.set_text(s);
+        }
+        self.note = Some((self.lang.t(T::copied).into(), self.now + 1.2));
+        self.wake();
+    }
+    fn paste(&mut self) {
+        let raw = self.focused().is_some_and(Session::raw);
+        let Some(c) = self.clipboard() else { return };
+        if let Ok(t) = c.get_text() {
+            let t = t.replace("\r\n", "\n");
+            if !raw {
+                self.edit.insert(&t);
+                return self.typed();
+            }
+            if let Some(l) = self.focused_mut().and_then(|s| s.live.as_mut()) {
+                l.keys(format!("\x1b[200~{t}\x1b[201~").as_bytes());
+            }
+        } else if let Ok(i) = c.get_image() {
+            pictures::save_clip(i.width, i.height, i.bytes.into_owned(), self.send.clone());
+        }
+    }
+
+    // ── What the threads report ──
+
+    pub fn message(&mut self, m: Msg) {
+        self.wake();
+        match m {
+            Msg::Panes(p) => self.panes(p),
+            Msg::Offline(e) => {
+                self.offline = Some(e);
+                self.known = false;
+                self.sessions.clear();
+                self.tree = None;
+                self.order.clear();
+                self.focus = None;
+            }
+            Msg::Text(id, text) => {
+                let (_, _, ch, _) = self.cell(true);
+                let (now, words) = (self.now as f32, self.cfg.words);
+                let Some(i) = self.at(&id) else { return };
+                let s = &mut self.sessions[i];
+                let longest = text.lines().map(|l| l.len()).max().unwrap_or(0).clamp(20, 400);
+                let mut n = Screen::new(longest, 0);
+                n.feed(text.as_bytes(), true);
+                s.source = n;
+                let asked = s.question.is_some();
+                s.read();
+                if s.small_cols > 0 {
+                    let mut f = term::small(&s.source, s.small_cols, s.question.is_none());
+                    let k = f.follow(&s.small, now, words && s.busy());
+                    let d = (f.rows as i32 - s.small.rows as i32 + k) as f32 * ch / self.scale;
+                    s.small_off.x = if d.abs() < 260.0 { s.small_off.x + d } else { 0.0 };
+                    s.small = f;
+                }
+                if asked != self.sessions[i].question.is_some() {
+                    self.arrange(false);
+                }
+            }
+            Msg::Frame(id, gen, w, h, _full, bytes) => self.live_frame(id, gen, w, h, bytes),
+            Msg::Ended(id, gen) => {
+                if let Some(i) = self.at(&id) {
+                    let s = &mut self.sessions[i];
+                    if s.gen == gen {
+                        s.live = None;
+                        // Once more by itself; after that only when the user touches it, because
+                        // another window may have taken the terminal over on purpose.
+                        if s.tries == 0 {
+                            s.tries = 1;
+                            self.arrange(false);
+                        }
+                    }
+                }
+            }
+            Msg::Limits(l) => self.limits = l,
+            Msg::Picture(p, w, h, data) => {
+                let tex = self.g.add_picture(w, h, &data);
+                self.pics.insert(p, Some(Pic { tex, w: w as f32, h: h as f32 }));
+                self.arrange(false);
+            }
+            Msg::NoPicture(p) => {
+                self.hold.retain(|h| *h != p);
+                for s in &mut self.sessions {
+                    s.shots.retain(|q| q.path != p);
+                }
+                self.fold();
+                self.arrange(false);
+            }
+            Msg::Attach(p) => self.attach(p),
+            Msg::Made(n, r) => {
+                let ok = r.as_ref().ok().cloned();
+                if let Some(p) = &ok {
+                    self.want_picture(p);
+                }
+                for s in &mut self.sessions {
+                    match &ok {
+                        Some(p) => {
+                            for q in s.shots.iter_mut().filter(|q| q.making == Some(n)) {
+                                q.making = None;
+                                q.path = p.clone();
+                            }
+                        }
+                        None => s.shots.retain(|q| q.making != Some(n)),
+                    }
+                }
+                if let Err(e) = r {
+                    self.note = Some((format!("{}. {e}", self.lang.t(T::no_picture)), self.now + 6.0));
+                }
+                self.arrange(false);
+            }
+            Msg::Folder(f) => {
+                if let Some(Card::New { cwd, .. }) = &mut self.card {
+                    *cwd = f;
+                } else {
+                    self.open(Card::New { cwd: f, at: None });
+                }
+            }
+            Msg::Created(id) => {
+                let at = self.want.take().and_then(|w| w.1);
+                self.want = Some((id, at));
+            }
+            Msg::Note(n) => self.note = Some((n, self.now + 5.0)),
+        }
+    }
+
+    fn live_frame(&mut self, id: String, gen: u64, w: usize, h: usize, bytes: Vec<u8>) {
+        let (_, _, ch, _) = self.cell(false);
+        let ch = ch / self.scale;
+        let calm = self.now - self.scrolled > 0.5 && self.now - self.sized > 0.8;
+        let (now, words) = (self.now, self.cfg.words);
+        let Some(i) = self.at(&id) else { return };
+        let s = &mut self.sessions[i];
+        if s.gen != gen {
+            return;
+        }
+        let same = s.screen.cols == w && s.screen.rows == h && !s.fresh;
+        let mut n = if same { s.screen.clone() } else { Screen::new(w, h) };
+        n.feed(&bytes, false);
+        if s.slash > 0 && now - self.slashed > 0.5 && n.input_box().is_some() {
+            s.slash = 0;
+        }
+        let raw = s.raw();
+        let mut shift = 0;
+        if same {
+            shift = n.follow(&s.screen, now as f32, words && calm && !raw);
+        }
+        let found = if raw { None } else { n.input_box() };
+        let end = match found {
+            _ if raw => h,
+            Some(b) => b.0,
+            None => n.last_row(),
+        };
+        // One or two blank lines above the hidden box are only air. More of them belong to the layout of the
+        // agent: cutting those would make everything jump whenever its status line comes and goes.
+        let blank = |r: usize| n.row(r).iter().all(|c| c.c == ' ');
+        let end = if raw { end } else { (0..2).fold(end, |e, _| if e > 1 && blank(e - 1) { e - 1 } else { e }) };
+        if same && !raw {
+            let d = (end as i32 - s.end as i32 + shift) as f32 * ch;
+            s.off.x = if d.abs() < h as f32 * ch * 0.7 { s.off.x + d } else { 0.0 };
+        }
+        s.end = end;
+        s.screen = n;
+        s.fresh = false;
+        if let Some(sel) = self.select.as_mut().filter(|x| x.id == id && shift != 0) {
+            sel.a.0 -= shift;
+            sel.b.0 -= shift;
+        }
+        let s = &mut self.sessions[i];
+        let asked = s.question.clone();
+        s.read();
+        let mut again = asked != s.question;
+        if let Some((a, b)) = found {
+            if b - a != s.hide && calm {
+                s.hide = b - a;
+                again = true;
+            }
+        }
+        again |= raw != (self.field_o.t < 0.5) && self.focus.as_deref() == Some(s.id());
+        let had = !s.shots.is_empty();
+        let new = self.find_shots(i);
+        for p in new {
+            self.want_picture(&p);
+        }
+        if had == self.sessions[i].shots.is_empty() {
+            again = true;
+        }
+        if again {
+            self.fold();
+            self.arrange(false);
+        }
+    }
+
+    /// Looks for picture files in the visible text and keeps each beside its line.
+    fn find_shots(&mut self, i: usize) -> Vec<PathBuf> {
+        let s = &mut self.sessions[i];
+        if s.raw() {
+            return vec![];
+        }
+        let cwd = s.cwd().to_string();
+        let mut seen: Vec<(PathBuf, usize)> = vec![];
+        for r in 0..s.end.min(s.screen.rows) {
+            for p in pictures::paths_in(&s.screen.line(r), &cwd) {
+                seen.retain(|q| q.0 != p);
+                seen.push((p, r));
+            }
+        }
+        let mut new = vec![];
+        for q in s.shots.iter_mut().filter(|q| q.row.is_some()) {
+            match seen.iter().position(|p| p.0 == q.path) {
+                Some(k) => q.row = Some(seen.remove(k).1),
+                // Its line has scrolled away, the picture stays where it was until others need the room.
+                None => q.row = Some(0),
+            }
+        }
+        for (p, r) in seen {
+            if p.is_file() && !matches!(self.pics.get(&p), Some(None)) || !self.pics.contains_key(&p) && p.is_file() {
+                s.shots.push(Shot { path: p.clone(), row: Some(r), making: None, shape: 1.5, at: None, o: Spring::unit(0.0, 120.0, 1.0) });
+                new.push(p);
+            }
+        }
+        s.shots.sort_by_key(|q| q.row.unwrap_or(usize::MAX));
+        while s.shots.len() > 6 {
+            s.shots.remove(0);
+        }
+        new
+    }
+
+    // ── Doing things ──
+
+    pub fn open(&mut self, c: Card) {
+        self.card_o.snap(0.0);
+        self.card_o.t = 1.0;
+        self.card = Some(c);
+        self.wake();
+    }
+    fn toggle(&mut self, c: Card) {
+        if self.card.as_ref().is_some_and(|k| std::mem::discriminant(k) == std::mem::discriminant(&c)) { self.card = None } else { self.open(c) }
+        self.wake();
+    }
+    fn folder(&self) -> String {
+        self.focused().map(|s| s.cwd().to_string()).unwrap_or_else(|| config::home().to_string_lossy().into())
+    }
+
+    pub fn act(&mut self, a: Act, x: f32, y: f32) {
+        match a {
+            Act::Nothing | Act::Field | Act::Divider(_) => {}
+            Act::Body(id) | Act::Head(id) => self.focus_on_and_place(&id),
+            Act::Small(id) | Act::Mark(id) => self.go(&id),
+            Act::Away(id) => {
+                self.card = None;
+                self.away(&id)
+            }
+            Act::AskClose(id) => self.open(Card::Sure { id, x, y }),
+            Act::Close(id) => {
+                self.card = None;
+                self.herdr.tell(&self.send, "pane.close", json!({"pane_id": id}));
+            }
+            Act::Answer(id, n) => self.answer(&id, n),
+            Act::Send => self.submit(),
+            Act::Plus => {
+                if self.making {
+                    self.making = false;
+                    self.fold();
+                    self.arrange(false);
+                } else {
+                    self.toggle(Card::Plus);
+                }
+            }
+            Act::Attach => {
+                self.card = None;
+                pictures::choose(self.lang.t(T::attach), self.lang.t(T::no_dialog), self.send.clone());
+            }
+            Act::Make => {
+                self.card = None;
+                self.making = true;
+                self.fold();
+                self.arrange(false);
+            }
+            Act::Sources => self.toggle(Card::Sources),
+            Act::Source(s) => {
+                if pictures::ready(s) {
+                    self.cfg.pictures = s.into();
+                    self.cfg.save();
+                    self.card = None;
+                }
+            }
+            Act::Shape(i) => self.shape = i,
+            Act::Drop(i) => {
+                if i < self.hold.len() {
+                    self.hold.remove(i);
+                }
+                self.fold();
+                self.arrange(false);
+            }
+            Act::Limits => self.toggle(Card::Limits),
+            Act::New => {
+                let cwd = self.folder();
+                self.toggle(Card::New { cwd, at: None });
+            }
+            Act::In(f) => {
+                if let Some(Card::New { cwd, .. }) = &mut self.card {
+                    *cwd = f;
+                }
+            }
+            Act::OtherFolder => pictures::choose_folder(self.lang.t(T::other_folder), self.lang.t(T::no_dialog), self.send.clone()),
+            Act::Start(k) => {
+                let Some(Card::New { cwd, at }) = self.card.take() else { return };
+                let space = self.sessions.iter().find(|s| !s.gone && s.pane.cwd.as_deref() == Some(&cwd)).map(|s| s.pane.workspace_id.clone());
+                self.want = Some((String::new(), at));
+                self.herdr.create(&self.send, cwd, space, k.map(|k| AGENTS[k].0));
+            }
+            Act::Settings => self.toggle(Card::Settings),
+            Act::ShowLimit(n) => {
+                if let Some(i) = self.cfg.hidden_limits.iter().position(|h| *h == n) {
+                    self.cfg.hidden_limits.remove(i);
+                } else {
+                    self.cfg.hidden_limits.push(n);
+                }
+                self.cfg.save();
+            }
+            Act::Glow(n) => {
+                self.cfg.glow = [0.0, 0.55, 1.0][n as usize];
+                self.cfg.save();
+                self.light.flare(1.0, self.now, 0.7);
+            }
+            Act::Words => {
+                self.cfg.words = !self.cfg.words;
+                self.cfg.save();
+            }
+            Act::Size(n) => {
+                self.cfg.text = [13.0, 14.0, 16.0][n as usize];
+                self.cfg.save();
+                self.arrange(false);
+            }
+            Act::Shot(p) => self.show(p),
+            Act::NewAt(id, side) => {
+                let cwd = self.session(&id).map_or_else(|| self.folder(), |s| s.cwd().into());
+                self.open(Card::New { cwd, at: Some((id, if side == 0 { Side::Right } else { Side::Below })) });
+            }
+            Act::Only(id) => {
+                self.card = None;
+                self.tree = Some(tree::leaf(&id));
+                self.focus_on(&id);
+                self.arrange(false);
+                self.save();
+            }
+            Act::All => self.all(),
+            Act::Direct(id) => {
+                self.card = None;
+                if let Some(i) = self.at(&id) {
+                    self.sessions[i].direct = !self.sessions[i].direct;
+                    self.sessions[i].fresh = true;
+                    let s = &mut self.sessions[i];
+                    s.end = if s.direct { s.screen.rows } else { s.screen.input_box().map_or(s.screen.last_row(), |b| b.0) };
+                }
+                self.arrange(false);
+            }
+            Act::ViewClose => self.unshow(),
+            Act::ViewInsert | Act::ViewChange => {
+                if let Some(v) = &self.view {
+                    let p = v.path.clone();
+                    self.making = a == Act::ViewChange;
+                    if self.making {
+                        self.hold.clear();
+                    }
+                    self.attach(p);
+                }
+                self.unshow();
+            }
+        }
+        self.wake();
+    }
+    fn focus_on_and_place(&mut self, id: &str) {
+        if self.focus.as_deref() != Some(id) {
+            self.focus_on(id);
+            self.fold();
+            self.arrange(false);
+        }
+    }
+
+    fn show(&mut self, p: PathBuf) {
+        if self.pics.get(&p).is_none_or(|p| p.is_none()) {
+            return;
+        }
+        let from = self.sessions.iter().flat_map(|s| &s.shots).find(|q| q.path == p).and_then(|q| q.at).unwrap_or(Rect::new(self.w / 2.0, self.h / 2.0, 10.0, 10.0));
+        let mut r = RectSpring::new(self.view.as_ref().map_or(from, |v| v.r.now()), 190.0, 0.92);
+        r.to(self.view_place(&p));
+        let mut o = Spring::unit(self.view.as_ref().map_or(0.0, |v| v.o.x), 190.0, 1.0);
+        o.t = 1.0;
+        self.view = Some(View { path: p, from, r, o, closing: false });
+    }
+    fn view_place(&self, p: &Path) -> Rect {
+        let k = self.pics.get(p).and_then(|p| p.as_ref()).map_or(1.5, |p| p.w / p.h);
+        let h = (self.h - 150.0).min((self.w - 80.0) / k);
+        Rect::new((self.w - h * k) / 2.0, (self.h - 60.0 - h) / 2.0, h * k, h)
+    }
+    fn unshow(&mut self) {
+        if let Some(v) = &mut self.view {
+            v.closing = true;
+            v.r.to(v.from);
+            v.o.t = 0.0;
+        }
+    }
+    fn leaf_through(&mut self, d: i32) {
+        let Some(v) = &self.view else { return };
+        let l: Vec<PathBuf> = self.sessions.iter().filter(|s| s.shots.iter().any(|q| q.path == v.path)).flat_map(|s| s.shots.iter().filter(|q| q.making.is_none()).map(|q| q.path.clone())).collect();
+        if let Some(p) = l.iter().position(|p| *p == v.path).and_then(|i| l.get((i as i32 + d) as usize)).cloned() {
+            self.show(p);
+        }
+    }
+
+    // ── Mouse ──
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<Act> {
+        self.hits.iter().rev().find(|h| h.0.has(x, y)).map(|h| h.1.clone())
+    }
+
+    /// Row and column of the large terminal under the mouse.
+    fn cell_under(&mut self, id: &str, x: f32, y: f32) -> Option<(i32, i32)> {
+        let (_, cw, ch, _) = self.cell(false);
+        let (cw, ch) = (cw / self.scale, ch / self.scale);
+        let s = self.session(id)?;
+        let r = s.r.now();
+        let (left, top) = (r.x + self.pad(&r), self.text_top(s, ch));
+        Some((((y - top) / ch).floor() as i32, ((x - left) / cw).floor() as i32))
+    }
+    /// Height of the first terminal row in the window.
+    pub fn text_top(&self, s: &Session, ch: f32) -> f32 {
+        let r = s.r.now();
+        if s.slash > 0 {
+            return r.bottom() - 16.0 - s.end as f32 * ch;
+        }
+        if s.raw() {
+            return r.y + HEAD + 4.0;
+        }
+        let mine = self.focus.as_deref() == Some(s.id());
+        let foot = if mine { r.bottom() - self.field.now().y + 22.0 } else { 20.0 + s.question.as_ref().map_or(0.0, |_| 46.0) };
+        r.bottom() - foot - s.end as f32 * ch + s.off.x
+    }
+
+    pub fn moved(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        self.wake();
+        match &self.drag {
+            Drag::Press { act, x: x0, y: y0, right } if (x - x0).hypot(y - y0) > 5.0 => {
+                let (act, right, x0, y0) = (act.clone(), *right, *x0, *y0);
+                self.begin(act, right, x0, y0);
+                if !matches!(self.drag, Drag::None | Drag::Press { .. }) {
+                    self.moved(x, y);
+                }
+            }
+            Drag::Pane { id, .. } => {
+                let id = id.clone();
+                self.target = self.aim(&id, x, y);
+                if let Some(t) = self.target.clone() {
+                    let mut o = HashMap::new();
+                    let tree = self.tree.clone().map_or(tree::leaf(&id), |n| n.dropped(&id, t.0.as_deref(), t.1));
+                    tree.place(self.stage, &mut o, &mut vec![], &mut vec![]);
+                    if let Some(r) = o.get(&id) {
+                        let r = Rect::new(r.x + 8.0, r.y + G, r.w - 16.0, r.h - 2.0 * G);
+                        if self.place_o.x < 0.03 { self.place.snap(r) } else { self.place.to(r) }
+                    }
+                }
+                self.place_o.t = self.target.is_some() as u8 as f32;
+                if let Some(g) = &mut self.ghost {
+                    (g.x.t, g.y.t) = (x, y);
+                }
+            }
+            Drag::Shot { .. } => {
+                if let Some(g) = &mut self.ghost {
+                    (g.x.t, g.y.t) = (x, y);
+                }
+            }
+            Drag::Divider { d, x: x0, y: y0, a, b, sum } => {
+                let by = (if d.across { x - x0 } else { y - y0 }) / d.total * sum;
+                let m = sum * 0.14;
+                let v = (a + by).clamp(m.min(*a), a + b - m.min(*b));
+                let (d, rest) = (d.clone(), a + b - v);
+                if let Some(t) = &mut self.tree {
+                    t.shares(&d, Some((v, rest)));
+                }
+                self.arrange(true);
+            }
+            Drag::Select => {
+                let Some(id) = self.select.as_ref().map(|s| s.id.clone()) else { return };
+                if let (Some(c), Some(s)) = (self.cell_under(&id, x, y), &mut self.select) {
+                    s.b = c;
+                }
+            }
+            Drag::Field => {
+                let at = self.caret_at(x, y);
+                self.edit.go(at, true);
+                self.fold();
+            }
+            _ => {}
+        }
+    }
+
+    fn begin(&mut self, act: Act, right: bool, x: f32, y: f32) {
+        match act {
+            Act::Small(id) => self.lift(id, true, x, y),
+            Act::Head(id) => self.lift(id, false, x, y),
+            Act::Body(id) if right => self.lift(id, false, x, y),
+            Act::Shot(path) if !right => {
+                let k = |v| Spring::px(v, 420.0, 0.9);
+                self.ghost = Some(Ghost { id: None, path: Some(path.clone()), x: k(x), y: k(y) });
+                self.drag = Drag::Shot { path };
+            }
+            _ => {}
+        }
+    }
+    fn lift(&mut self, id: String, small: bool, x: f32, y: f32) {
+        self.card = None;
+        self.select = None;
+        let k = |v| Spring::px(v, 420.0, 0.9);
+        self.ghost = Some(Ghost { id: Some(id.clone()), path: None, x: k(x), y: k(y) });
+        self.drag = Drag::Pane { id, small };
+        self.arrange(false);
+    }
+
+    fn aim(&self, id: &str, x: f32, y: f32) -> Option<Target> {
+        let f = self.stage;
+        if self.narrow() || !f.has(x, y) {
+            return None;
+        }
+        let big = self.big();
+        if big.len() > 1 && !(big.len() == 2 && big.iter().any(|b| b == id)) {
+            let k = 22.0;
+            let edge = if x < f.x + k {
+                Some(Side::Left)
+            } else if x > f.right() - k {
+                Some(Side::Right)
+            } else if y < f.y + k {
+                Some(Side::Above)
+            } else if y > f.bottom() - k {
+                Some(Side::Below)
+            } else {
+                None
+            };
+            if let Some(s) = edge {
+                return Some((None, s));
+            }
+        }
+        let t = self.sessions.iter().find(|s| s.role == Role::Big && s.r.goal().has(x, y))?;
+        if t.id() == id {
+            return None;
+        }
+        let r = t.r.goal();
+        let (u, v) = ((x - r.x) / r.w, (y - r.y) / r.h);
+        let d = [(u, Side::Left), (1.0 - u, Side::Right), (v, Side::Above), (1.0 - v, Side::Below)];
+        let m = d.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some((Some(t.id().to_string()), if m.0 > 0.32 { Side::Swap } else { m.1 }))
+    }
+
+    pub fn press(&mut self, right: bool) {
+        let (x, y) = self.mouse;
+        let act = self.hit(x, y);
+        self.wake();
+        let inside = self.card.is_some() && self.card_r.has(x, y);
+        if self.card.is_some() && !inside {
+            let keep = matches!(act, Some(Act::Plus | Act::Sources | Act::Limits | Act::New | Act::Settings));
+            if !keep {
+                self.card = None;
+            }
+        }
+        let Some(act) = act else { return };
+        let twice = self.now - self.clicked.0 < 0.35 && (x - self.clicked.1).hypot(y - self.clicked.2) < 5.0;
+        self.clicked = (self.now, x, y, if twice { self.clicked.3 + 1 } else { 1 });
+        if !right {
+            match &act {
+                Act::Field => {
+                    let at = self.caret_at(x, y);
+                    if twice { self.edit.all() } else { self.edit.go(at, self.mods.shift_key()) }
+                    self.fold();
+                    self.flash(Some(x - self.field.now().x));
+                    self.drag = Drag::Field;
+                    return;
+                }
+                Act::Divider(i) => {
+                    let (Some(d), Some(t)) = (self.dividers.get(*i).cloned(), &mut self.tree) else { return };
+                    let (a, b, sum) = t.shares(&d, None);
+                    if twice {
+                        t.shares(&d, Some(((a + b) / 2.0, (a + b) / 2.0)));
+                        self.arrange(false);
+                    } else {
+                        self.drag = Drag::Divider { d, x, y, a, b, sum };
+                    }
+                    return;
+                }
+                Act::Body(id) => {
+                    let id = id.clone();
+                    self.focus_on_and_place(&id);
+                    self.revive();
+                    if let Some(c) = self.cell_under(&id, x, y) {
+                        let mut s = Select { id: id.clone(), a: c, b: c, done: false };
+                        if twice {
+                            if let Some(t) = self.session(&id).filter(|s| c.0 >= 0 && (c.0 as usize) < s.screen.rows) {
+                                let row = t.screen.row(c.0 as usize);
+                                let word = |i: i32| i >= 0 && (i as usize) < row.len() && !(row[i as usize].c.is_whitespace() || "()[]{}\"'`│,;".contains(row[i as usize].c));
+                                let whole = self.clicked.3 > 2;
+                                while if whole { s.a.1 > 0 } else { word(s.a.1 - 1) } {
+                                    s.a.1 -= 1;
+                                }
+                                while if whole { s.b.1 < row.len() as i32 } else { word(s.b.1 + 1) } {
+                                    s.b.1 += 1;
+                                }
+                            }
+                            s.b.1 += 1;
+                            s.done = true;
+                        }
+                        self.select = Some(s);
+                        self.drag = if twice { Drag::None } else { Drag::Select };
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.drag = Drag::Press { act, x, y, right };
+    }
+
+    pub fn release(&mut self) {
+        let (x, y) = self.mouse;
+        self.wake();
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::Press { act, right, .. } => {
+                if right {
+                    let id = match act {
+                        Act::Small(id) | Act::Head(id) | Act::Body(id) | Act::Mark(id) => id,
+                        _ => return,
+                    };
+                    self.open(Card::Menu { id, x, y });
+                } else if self.hit(x, y).as_ref() == Some(&act) {
+                    self.act(act, x, y);
+                }
+            }
+            Drag::Pane { id, small } => {
+                self.ghost = None;
+                self.place_o.t = 0.0;
+                match self.target.take() {
+                    Some((t, side)) => {
+                        if let (Some(t), Side::Swap, true) = (&t, side, small) {
+                            let (a, b) = (self.order.iter().position(|o| o == t), self.order.iter().position(|o| *o == id));
+                            if let (Some(a), Some(b)) = (a, b) {
+                                self.order.swap(a, b);
+                            }
+                        }
+                        self.tree = Some(self.tree.take().map_or(tree::leaf(&id), |n| n.dropped(&id, t.as_deref(), side)));
+                        self.focus_on(&id);
+                        self.fold();
+                        self.arrange(false);
+                        self.save();
+                    }
+                    None if !small && x > self.stage.w => {
+                        self.away(&id);
+                        self.arrange(false);
+                    }
+                    None => self.arrange(false),
+                }
+            }
+            Drag::Divider { .. } => {
+                self.arrange(false);
+                self.save();
+            }
+            Drag::Select => {
+                if let Some(s) = &mut self.select {
+                    s.done = true;
+                    if s.a == s.b {
+                        let (id, at) = (s.id.clone(), s.a);
+                        self.select = None;
+                        self.follow_link(&id, at);
+                    }
+                }
+            }
+            Drag::Shot { path } => {
+                self.ghost = None;
+                let over = self.sessions.iter().find(|s| s.role != Role::Hidden && s.r.goal().has(x, y)).map(|s| s.id().to_string());
+                if let Some(id) = over {
+                    if self.focus.as_deref() != Some(&id) {
+                        self.go(&id);
+                    }
+                    self.attach(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens a web address that was clicked in a terminal.
+    fn follow_link(&mut self, id: &str, at: (i32, i32)) {
+        let Some(s) = self.session(id).filter(|s| at.0 >= 0 && (at.0 as usize) < s.screen.rows) else { return };
+        let row = s.screen.row(at.0 as usize);
+        let Some(c) = usize::try_from(at.1).ok().and_then(|i| row.get(i)) else { return };
+        let named = (c.link > 0).then(|| s.screen.links.get(c.link as usize - 1).cloned()).flatten();
+        let plain = || {
+            let ok = |c: &term::Cell| !c.c.is_whitespace() && !"\"'<>()[]│`".contains(c.c);
+            let a = row[..at.1 as usize].iter().rposition(|c| !ok(c)).map_or(0, |i| i + 1);
+            let b = row[at.1 as usize..].iter().position(|c| !ok(c)).map_or(row.len(), |i| i + at.1 as usize);
+            (a < b).then(|| row[a..b].iter().map(|c| c.c).collect::<String>().trim_end_matches(['.', ',', ':']).to_string())
+        };
+        if let Some(u) = named.or_else(plain).filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
+            let _ = std::process::Command::new("xdg-open").arg(u).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let s = self.select.as_ref()?;
+        let t = &self.session(&s.id)?.screen;
+        let (a, b) = if s.a <= s.b { (s.a, s.b) } else { (s.b, s.a) };
+        let mut out = vec![];
+        for r in a.0.max(0)..=b.0.min(t.rows as i32 - 1) {
+            let row = t.row(r as usize);
+            let from = if r == a.0 { a.1.clamp(0, t.cols as i32) as usize } else { 0 };
+            let to = if r == b.0 { b.1.clamp(0, t.cols as i32) as usize } else { t.cols };
+            let l: String = row[from.min(to)..to].iter().filter(|c| c.at & term::TAIL == 0).map(|c| c.c).collect();
+            out.push(l.trim_end().to_string());
+        }
+        let t = out.join("\n");
+        (!t.trim().is_empty()).then_some(t)
+    }
+
+    pub fn scroll(&mut self, dy: f32, lines: bool) {
+        let (x, y) = self.mouse;
+        let (_, _, ch, _) = self.cell(false);
+        self.wheel += if lines { dy * 3.0 } else { dy / (ch / self.scale) };
+        let n = self.wheel.trunc();
+        if n == 0.0 {
+            return;
+        }
+        self.wheel -= n;
+        let Some(id) = self.sessions.iter().find(|s| s.role == Role::Big && s.r.now().has(x, y)).map(|s| s.id().to_string()) else { return };
+        let Some((r, c)) = self.cell_under(&id, x, y) else { return };
+        self.scrolled = self.now;
+        if let Some(i) = self.at(&id) {
+            let s = &mut self.sessions[i];
+            let (r, c) = (r.clamp(0, s.end.max(1) as i32 - 1), c.clamp(0, s.screen.cols.max(1) as i32 - 1));
+            if let Some(l) = &mut s.live {
+                l.scroll(n > 0.0, n.abs() as u16, c as u16, r as u16);
+            }
+        }
+    }
+
+    // ── Keys ──
+
+    pub fn key(&mut self, key: &Key, plain: &Key, digit: Option<u8>, text: Option<&str>) {
+        self.wake();
+        let m = self.mods;
+        let (ctrl, alt, shift) = (m.control_key(), m.alt_key(), m.shift_key());
+        let named = if let Key::Named(n) = key { Some(*n) } else { None };
+        let letter = if let Key::Character(c) = plain { c.chars().next().map(|c| c.to_ascii_lowercase()) } else { None };
+        if self.view.is_some() {
+            match named {
+                Some(NamedKey::Escape) => self.unshow(),
+                Some(NamedKey::ArrowRight) => self.leaf_through(1),
+                Some(NamedKey::ArrowLeft) => self.leaf_through(-1),
+                _ => {}
+            }
+            return;
+        }
+        if named == Some(NamedKey::Escape) && (self.card.is_some() || self.making || !matches!(self.drag, Drag::None)) {
+            if matches!(self.drag, Drag::Pane { .. }) {
+                self.drag = Drag::None;
+                self.ghost = None;
+                self.target = None;
+                self.place_o.t = 0.0;
+            } else if self.card.is_some() {
+                self.card = None;
+            } else {
+                self.making = false;
+                self.fold();
+            }
+            return self.arrange(false);
+        }
+        if alt && !ctrl {
+            if let Some(d) = digit {
+                if d == 0 {
+                    return self.all();
+                }
+                let id = self.sessions.iter().filter(|s| !s.gone).nth(d as usize - 1).map(|s| s.id().to_string());
+                return if let Some(id) = id { self.go(&id) };
+            }
+            match (named, letter) {
+                (Some(NamedKey::ArrowRight | NamedKey::ArrowDown), _) => return self.step(1),
+                (Some(NamedKey::ArrowLeft | NamedKey::ArrowUp), _) => return self.step(-1),
+                (_, Some('n')) => return self.act(Act::New, 0.0, 0.0),
+                (_, Some('t')) => {
+                    if let Some(id) = self.focus.clone() {
+                        self.act(Act::Direct(id), 0.0, 0.0);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if ctrl && letter == Some('c') && (shift || self.select.is_some()) {
+            if let Some(t) = self.selected_text() {
+                self.select = None;
+                return self.copy(t);
+            }
+        }
+        let Some(f) = self.focused() else { return };
+        let (raw, asks, menu) = (f.raw(), f.asks(), f.screen.input_box().is_none() && f.pane.agent_status != Status::Working);
+        if ctrl && letter == Some('v') && (shift || !raw) {
+            return self.paste();
+        }
+        if raw {
+            if let Some(mut b) = keys::bytes(key, text, m) {
+                self.select = None;
+                if let Some(s) = self.focused_mut().filter(|s| s.slash == 1) {
+                    if named == Some(NamedKey::Enter) {
+                        s.slash = 2;
+                    } else if named == Some(NamedKey::Escape) {
+                        // Leaves nothing behind in the agent's box.
+                        b = vec![0x15];
+                    }
+                }
+                self.typing(&b);
+            }
+            return;
+        }
+        self.write(key, letter, digit, text, asks, menu);
+    }
+
+    /// Opens the terminal of the focused session again if it was closed.
+    fn revive(&mut self) {
+        if self.focused().is_some_and(|s| s.live.is_none() && s.role == Role::Big) {
+            self.arrange(false);
+        }
+    }
+
+    fn typing(&mut self, b: &[u8]) {
+        self.revive();
+        if let Some(l) = self.focused_mut().and_then(|s| s.live.as_mut()) {
+            l.keys(b);
+        }
+    }
+
+    /// Keys while the text field has them.
+    fn write(&mut self, key: &Key, letter: Option<char>, digit: Option<u8>, text: Option<&str>, asks: bool, menu: bool) {
+        let m = self.mods;
+        let (ctrl, shift) = (m.control_key(), m.shift_key());
+        let empty = self.edit.is_empty() && self.hold.is_empty() && !self.making;
+        let on = |s: &mut Self| {
+            if let Some(b) = keys::bytes(key, text, m) {
+                s.typing(&b);
+            }
+        };
+        let Key::Named(n) = key else {
+            if ctrl {
+                match letter {
+                    Some('a') => self.edit.all(),
+                    Some('c') if self.edit.picked().is_some() => return self.copy(self.edit.picked_text().unwrap_or("").into()),
+                    Some('x') if self.edit.picked().is_some() => {
+                        let t = self.edit.picked_text().unwrap_or("").to_string();
+                        self.edit.cut();
+                        self.copy(t);
+                    }
+                    Some('c') if !self.edit.is_empty() => self.edit.set(""),
+                    Some('w') if !empty => self.edit.backspace(true),
+                    Some('u') if !empty => self.edit.set(""),
+                    _ => return on(self),
+                }
+                return self.typed();
+            }
+            if let (Some(d), true, true, Some(id)) = (digit.filter(|d| *d > 0), empty, asks, self.focus.clone()) {
+                if self.focused().and_then(|s| s.question.as_ref()).is_some_and(|q| q.list.iter().any(|o| o.0 == d)) {
+                    return self.answer(&id, d);
+                }
+            }
+            if empty && text == Some("/") && self.focused().is_some_and(|s| s.screen.input_box().is_some() && s.live.is_some()) {
+                self.slashed = self.now;
+                if let Some(s) = self.focused_mut() {
+                    s.slash = 1;
+                    s.end = s.screen.rows;
+                }
+                self.typing(b"/");
+                return self.arrange(false);
+            }
+            if let Some(t) = text.filter(|t| !t.chars().any(char::is_control)) {
+                self.edit.insert(t);
+                self.typed();
+            }
+            return;
+        };
+        match n {
+            NamedKey::Enter if shift || ctrl => {
+                self.edit.insert("\n");
+                self.typed();
+            }
+            NamedKey::Enter if empty => {
+                if asks || menu {
+                    on(self);
+                }
+            }
+            NamedKey::Enter => self.submit(),
+            NamedKey::Space => {
+                self.edit.insert(" ");
+                self.typed();
+            }
+            NamedKey::Backspace | NamedKey::Delete => {
+                if self.edit.is_empty() {
+                    self.hold.pop();
+                    if empty && menu {
+                        on(self);
+                    }
+                } else if *n == NamedKey::Delete {
+                    self.edit.delete(ctrl);
+                } else {
+                    self.edit.backspace(ctrl);
+                }
+                self.typed();
+            }
+            NamedKey::Escape => on(self),
+            NamedKey::Tab if empty && !shift => match self.waiting() {
+                Some(id) => self.go(&id),
+                None => on(self),
+            },
+            NamedKey::Tab if shift => on(self),
+            NamedKey::Tab => {}
+            NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown if empty && (asks || menu) => on(self),
+            NamedKey::ArrowLeft => {
+                self.edit.left(ctrl, shift);
+                self.fold();
+            }
+            NamedKey::ArrowRight => {
+                self.edit.right(ctrl, shift);
+                self.fold();
+            }
+            NamedKey::ArrowUp | NamedKey::ArrowDown => self.up_down(*n == NamedKey::ArrowUp, shift),
+            NamedKey::Home | NamedKey::End => {
+                let row = self.lines.iter().rposition(|l| l.0 <= self.edit.at).unwrap_or(0);
+                let l = self.lines[row];
+                self.edit.go(if ctrl && *n == NamedKey::Home { 0 } else if ctrl { self.edit.text.len() } else if *n == NamedKey::Home { l.0 } else { l.1 }, shift);
+                self.fold();
+            }
+            _ => on(self),
+        }
+    }
+
+    fn up_down(&mut self, up: bool, pick: bool) {
+        let row = self.lines.iter().rposition(|l| l.0 <= self.edit.at).unwrap_or(0);
+        let to = if up { row.checked_sub(1) } else { Some(row + 1).filter(|r| *r < self.lines.len()) };
+        if let Some(to) = to {
+            let (want, (a, b)) = (self.caret.0.t, self.lines[to]);
+            let line = self.edit.text[a..b].to_string();
+            let mut x = 0.0;
+            let mut at = b;
+            for (i, c) in line.char_indices() {
+                let w = self.t.advance(&self.b, c, 16.0, 420);
+                if want < x + w / 2.0 {
+                    at = a + i;
+                    break;
+                }
+                x += w;
+            }
+            self.edit.go(at, pick);
+            return self.fold();
+        }
+        // Past messages of this session.
+        let Some(s) = self.focused_mut() else { return };
+        let n = if up { (s.back + 1).min(s.past.len()) } else { s.back.saturating_sub(1) };
+        if n == s.back {
+            return;
+        }
+        s.back = n;
+        let t = if n == 0 { String::new() } else { s.past[s.past.len() - n].clone() };
+        self.edit.set(&t);
+        self.fold();
+        self.arrange(false);
+    }
+
+    // ── Time ──
+
+    /// Moves everything on. Returns when the next picture is needed.
+    pub fn tick(&mut self) -> Next {
+        self.now = self.epoch.elapsed().as_secs_f64();
+        if self.now > 9000.0 {
+            // The birth times of words are short numbers, so the clock starts over now and then.
+            self.epoch = Instant::now();
+            for s in &mut self.sessions {
+                s.screen.cells.iter_mut().chain(&mut s.small.cells).for_each(|c| c.born = term::OLD);
+            }
+            let gone = std::mem::replace(&mut self.now, 0.0);
+            self.last = 0.0;
+            self.note = None;
+            (self.scrolled, self.sized, self.slashed) = (self.scrolled - gone, self.sized - gone, self.slashed - gone);
+            self.light.flare(self.light.rest, 0.0, 0.01);
+        }
+        let dt = ((self.now - self.last) as f32).clamp(0.001, if self.moving { 0.05 } else { 0.012 });
+        self.last = self.now;
+        let mut m = self.t.tick();
+        for s in &mut self.sessions {
+            let c = s.r.step(dt) | s.o.step(dt) | s.m.step(dt) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt);
+            m |= c;
+            for q in &mut s.shots {
+                q.o.t = 1.0;
+                m |= q.o.step(dt);
+            }
+        }
+        self.sessions.retain(|s| !s.gone || s.o.x > 0.01);
+        m |= self.tools.step(dt) | self.field.step(dt) | self.field_o.step(dt) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(dt) | self.place.step(dt) | self.place_o.step(dt);
+        let (l, sank) = self.light.step(self.now, dt);
+        m |= l;
+        if sank {
+            self.place_field(false);
+        }
+        let asking = self.ask_id.as_ref().and_then(|i| self.session(i)).map(|s| s.r.goal());
+        self.ask.calm(if asking.is_some() { 0.7 } else { 0.0 });
+        if let Some(r) = asking {
+            if self.ask.l.x < 0.03 { self.ask_r.snap(r) } else { self.ask_r.to(r) }
+            self.ask.gx.t = r.w / 2.0;
+            self.ask.half.t = (r.w * 0.44).max(34.0);
+        }
+        m |= self.ask_r.step(dt) | self.ask.step(self.now, dt).0;
+        for s in self.warm.values_mut() {
+            m |= s.step(dt);
+        }
+        for s in self.slide.values_mut() {
+            m |= s.0.step(dt) | s.1.step(dt);
+        }
+        if let Some(g) = &mut self.ghost {
+            m |= g.x.step(dt) | g.y.step(dt);
+        }
+        if let Some(v) = &mut self.view {
+            m |= v.r.step(dt) | v.o.step(dt);
+            if v.closing && v.o.x < 0.02 {
+                self.view = None;
+            }
+        }
+        if self.note.as_ref().is_some_and(|n| n.1 < self.now) {
+            self.note = None;
+        }
+        let fresh = self.now as f32 - 1.6;
+        let words = self.cfg.words && self.sessions.iter().any(|s| s.screen.cells.iter().chain(&s.small.cells).any(|c| c.born > fresh));
+        self.moving = m || words;
+        self.awake = false;
+        let making = self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()));
+        if self.moving {
+            Next::Now
+        } else if making || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
+            Next::In(1.0 / 30.0)
+        } else if self.note.is_some() {
+            Next::In(0.3)
+        } else if self.window_focus && self.field_o.x > 0.5 {
+            Next::In(0.53)
+        } else {
+            Next::Rest
+        }
+    }
+}

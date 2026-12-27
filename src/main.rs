@@ -1,0 +1,248 @@
+//! Synagy Code: one calm, native window for the coding agents that run in herdr.
+
+mod app;
+mod config;
+mod edit;
+mod gfx;
+mod herdr;
+mod icons;
+mod keys;
+mod lang;
+mod light;
+mod limits;
+mod pictures;
+mod session;
+mod spring;
+mod term;
+mod text;
+mod tree;
+mod view;
+
+use glutin::config::ConfigTemplateBuilder;
+use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};
+use glutin::display::GetGlDisplay;
+use glutin::prelude::*;
+use glutin::surface::{Surface, SwapInterval, WindowSurface};
+use glutin_winit::{DisplayBuilder, GlWindow};
+use raw_window_handle::HasWindowHandle;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::window::{Window, WindowId};
+
+const HELP: &str = "Synagy Code: one calm window for the coding agents that run in herdr
+
+Usage: scode [OPTIONS]        (syc is the same program)
+
+  --session <NAME>   Show a named herdr session instead of the default one
+  -V, --version      Print the version
+  -h, --help         Print this help";
+
+struct Gl {
+    window: Arc<Window>,
+    surface: Surface<WindowSurface>,
+    context: PossiblyCurrentContext,
+}
+
+struct Main {
+    proxy: EventLoopProxy<herdr::Msg>,
+    session: Option<String>,
+    gl: Option<Gl>,
+    app: Option<app::App>,
+    next: Option<Instant>,
+    asked: bool,
+    failed: Option<String>,
+    frames: Option<(Instant, u32)>,
+    last: Instant,
+}
+
+impl Main {
+    fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        let tiled = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| ["niri", "hyprland", "sway", "river"].iter().any(|t| d.to_lowercase().contains(t)));
+        let mut attr = Window::default_attributes().with_title("Synagy Code").with_inner_size(LogicalSize::new(1440.0, 900.0)).with_min_inner_size(LogicalSize::new(380.0, 320.0)).with_decorations(!tiled);
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attr = WindowAttributesExtWayland::with_name(attr, "synagy-code", "");
+            attr = WindowAttributesExtX11::with_name(attr, "synagy-code", "synagy-code");
+        }
+        let (window, config) = DisplayBuilder::new()
+            .with_window_attributes(Some(attr))
+            .build(el, ConfigTemplateBuilder::new().with_alpha_size(0), |l| l.reduce(|a, b| if b.num_samples() < a.num_samples() { b } else { a }).expect("a GL config"))
+            .map_err(|e| e.to_string())?;
+        let window = Arc::new(window.ok_or("no window")?);
+        let raw = window.window_handle().map_err(|e| e.to_string())?.as_raw();
+        let display = config.display();
+        let core = ContextAttributesBuilder::new().with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3)))).build(Some(raw));
+        let es = ContextAttributesBuilder::new().with_context_api(ContextApi::Gles(Some(Version::new(3, 0)))).build(Some(raw));
+        let context = unsafe { display.create_context(&config, &core).or_else(|_| display.create_context(&config, &es)) }.map_err(|e| e.to_string())?;
+        let attrs = window.build_surface_attributes(Default::default()).map_err(|e| e.to_string())?;
+        let surface = unsafe { display.create_window_surface(&config, &attrs) }.map_err(|e| e.to_string())?;
+        let context = context.make_current(&surface).map_err(|e| e.to_string())?;
+        let _ = surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::MIN));
+        let gl = unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) };
+        let gfx = gfx::Gfx::new(gl)?;
+        let proxy = self.proxy.clone();
+        let proxy = std::sync::Mutex::new(proxy);
+        let send: herdr::Send = Arc::new(move |m| {
+            let _ = proxy.lock().unwrap().send_event(m);
+        });
+        let mut app = app::App::new(gfx, config::Config::load(), herdr::Herdr::new(self.session.clone()), send);
+        let (size, scale) = (window.inner_size(), window.scale_factor() as f32);
+        app.resize(size.width as f32 / scale, size.height as f32 / scale, scale);
+        window.set_ime_allowed(true);
+        window.request_redraw();
+        self.app = Some(app);
+        self.gl = Some(Gl { window, surface, context });
+        Ok(())
+    }
+
+    fn draw(&mut self) {
+        let (Some(gl), Some(app)) = (&self.gl, &mut self.app) else { return };
+        self.asked = false;
+        // Where the screen does not set the pace, this does: never more than 250 pictures a second.
+        let soon = Instant::now() + Duration::from_millis(4);
+        let next = app.tick();
+        app.paint();
+        gl.window.set_cursor(app.pointer());
+        gl.window.pre_present_notify();
+        let _ = gl.surface.swap_buffers(&gl.context);
+        let now = Instant::now();
+        self.last = now;
+        self.next = match next {
+            _ if app.awake => Some(soon),
+            app::Next::Now => Some(soon),
+            app::Next::In(s) => Some(now + Duration::from_secs_f32(s)),
+            app::Next::Rest => None,
+        };
+        if let Some((from, n)) = &mut self.frames {
+            *n += 1;
+            if from.elapsed().as_secs_f32() >= 1.0 {
+                eprintln!("frames {:.1}", *n as f32 / from.elapsed().as_secs_f32());
+                (*from, *n) = (now, 0);
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<herdr::Msg> for Main {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.gl.is_none() {
+            if let Err(e) = self.start(el) {
+                self.failed = Some(e);
+                el.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, m: herdr::Msg) {
+        if let Some(a) = &mut self.app {
+            a.message(m);
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let (Some(gl), Some(app)) = (&self.gl, &self.app) else { return };
+        let due = self.next.map_or(app.awake, |n| n <= Instant::now()) || (app.awake && self.last.elapsed() > Duration::from_millis(4));
+        if due && !self.asked {
+            self.asked = true;
+            gl.window.request_redraw();
+        }
+        el.set_control_flow(match self.next {
+            Some(n) if !self.asked => ControlFlow::WaitUntil(if app.awake { n.min(self.last + Duration::from_millis(4)) } else { n }),
+            None if app.awake && !self.asked => ControlFlow::WaitUntil(self.last + Duration::from_millis(4)),
+            _ => ControlFlow::Wait,
+        });
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
+        let (Some(gl), Some(app)) = (&self.gl, &mut self.app) else { return };
+        let scale = app.scale;
+        let resize = |app: &mut app::App, s: PhysicalSize<u32>, k: f32| {
+            if let (Some(w), Some(h)) = (NonZeroU32::new(s.width), NonZeroU32::new(s.height)) {
+                gl.surface.resize(&gl.context, w, h);
+                app.resize(s.width as f32 / k, s.height as f32 / k, k);
+                app.fold();
+                app.arrange(true);
+            }
+        };
+        match e {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(s) => resize(app, s, scale),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => resize(app, gl.window.inner_size(), scale_factor as f32),
+            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::Focused(f) => {
+                app.window_focus = f;
+                app.focus_changed();
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                app.mods = m.state();
+                app.wake();
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
+                let digit = match event.physical_key {
+                    PhysicalKey::Code(c) => [KeyCode::Digit0, KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9].iter().position(|d| *d == c).map(|d| d as u8),
+                    _ => None,
+                };
+                let text = event.text.as_ref().map(|t| t.to_string());
+                app.key(&event.logical_key, &event.key_without_modifiers(), digit, text.as_deref());
+            }
+            WindowEvent::Ime(Ime::Commit(t)) => app.commit(&t),
+            WindowEvent::CursorMoved { position, .. } => app.moved(position.x as f32 / scale, position.y as f32 / scale),
+            WindowEvent::CursorLeft { .. } => {
+                if matches!(app.drag, app::Drag::None) {
+                    app.moved(-1.0, -1.0);
+                }
+            }
+            WindowEvent::MouseInput { state, button: b @ (MouseButton::Left | MouseButton::Right), .. } => {
+                if state == ElementState::Pressed { app.press(b == MouseButton::Right) } else { app.release() }
+            }
+            WindowEvent::MouseWheel { delta, .. } => match delta {
+                MouseScrollDelta::LineDelta(_, y) => app.scroll(y, true),
+                MouseScrollDelta::PixelDelta(p) => app.scroll(p.y as f32 / scale, false),
+            },
+            WindowEvent::DroppedFile(p) => app.message(herdr::Msg::Attach(p)),
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let mut session = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-h" | "--help" => return println!("{HELP}"),
+            "-V" | "--version" => return println!("Synagy Code {}", env!("CARGO_PKG_VERSION")),
+            "--session" => session = args.next(),
+            s => {
+                if let Some(n) = s.strip_prefix("--session=") {
+                    session = Some(n.into());
+                } else {
+                    eprintln!("scode: unknown option {s}\n\n{HELP}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
+    let el = match EventLoop::<herdr::Msg>::with_user_event().build() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("scode: no display found: {e}");
+            std::process::exit(1);
+        }
+    };
+    let frames = std::env::var_os("SCODE_FRAMES").map(|_| (Instant::now(), 0));
+    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now() };
+    let r = el.run_app(&mut m);
+    if let Some(e) = m.failed.or(r.err().map(|e| e.to_string())) {
+        eprintln!("scode: {e}");
+        std::process::exit(1);
+    }
+}

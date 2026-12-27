@@ -1,0 +1,327 @@
+//! Everything herdr: finding its socket, asking it things, following what changes, and live terminals.
+
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Pane {
+    pub pane_id: String,
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub cwd: Option<String>,
+    pub foreground_cwd: Option<String>,
+    pub label: Option<String>,
+    pub agent: Option<String>,
+    pub title: Option<String>,
+    pub terminal_title_stripped: Option<String>,
+    pub agent_status: Status,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(default)]
+struct Space {
+    workspace_id: String,
+    number: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(default)]
+struct Tab {
+    tab_id: String,
+    number: u32,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Snapshot {
+    panes: Vec<Pane>,
+    tabs: Vec<Tab>,
+    workspaces: Vec<Space>,
+}
+
+pub enum Msg {
+    Panes(Vec<Pane>),
+    Offline(String),
+    /// Text of a small session, with colours.
+    Text(String, String),
+    /// A frame of a live terminal: pane, generation, size, whole screen, bytes.
+    Frame(String, u64, usize, usize, bool, Vec<u8>),
+    Ended(String, u64),
+    Limits(Vec<crate::limits::Limit>),
+    Picture(PathBuf, u32, u32, Vec<u8>),
+    NoPicture(PathBuf),
+    Attach(PathBuf),
+    /// A picture that was being made: its number, and the file or what went wrong.
+    Made(u64, Result<PathBuf, String>),
+    Folder(String),
+    Created(String),
+    Note(String),
+}
+
+pub type Send = Arc<dyn Fn(Msg) + std::marker::Send + Sync>;
+
+#[derive(Clone)]
+pub struct Herdr {
+    pub bin: String,
+    pub session: Option<String>,
+    socket: PathBuf,
+}
+
+impl Herdr {
+    pub fn new(session: Option<String>) -> Self {
+        let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| crate::config::home().join(".config")).join("herdr");
+        let socket = match &session {
+            Some(s) if s != "default" => base.join("sessions").join(s).join("herdr.sock"),
+            _ => std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from).unwrap_or_else(|| base.join("herdr.sock")),
+        };
+        let bin = std::env::var("HERDR_BIN_PATH").ok().filter(|b| std::path::Path::new(b).is_file()).unwrap_or_else(|| crate::config::find("herdr").map_or("herdr".into(), |p| p.to_string_lossy().into()));
+        Self { bin, session, socket }
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.bin);
+        for k in ["HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID"] {
+            c.env_remove(k);
+        }
+        if let Some(s) = &self.session {
+            c.args(["--session", s]);
+        }
+        c
+    }
+
+    /// Starts the herdr server when none is running.
+    pub fn ensure(&self) -> Result<(), String> {
+        if UnixStream::connect(&self.socket).is_ok() {
+            return Ok(());
+        }
+        use std::os::unix::process::CommandExt;
+        self.command().arg("server").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|_| "missing".to_string())?;
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(80));
+            if UnixStream::connect(&self.socket).is_ok() {
+                return Ok(());
+            }
+        }
+        Err("silent".into())
+    }
+
+    pub fn ask(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.ask_for(method, params, 5)
+    }
+
+    fn ask_for(&self, method: &str, params: Value, secs: u64) -> Result<Value, String> {
+        let mut s = UnixStream::connect(&self.socket).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(secs))).ok();
+        writeln!(s, "{}", json!({"id": "scode", "method": method, "params": params})).map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
+        let mut v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        match v.get("error") {
+            Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
+            None => Ok(v["result"].take()),
+        }
+    }
+
+    /// Runs a request without waiting for it; a failure is reported to the window.
+    pub fn tell(&self, send: &Send, method: &'static str, params: Value) {
+        let (h, send) = (self.clone(), send.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = h.ask(method, params) {
+                send(Msg::Note(e));
+            }
+        });
+    }
+
+    pub fn panes(&self) -> Result<Vec<Pane>, String> {
+        let mut v = self.ask("session.snapshot", json!({}))?;
+        let s: Snapshot = serde_json::from_value(v["snapshot"].take()).map_err(|e| e.to_string())?;
+        let space: HashMap<&str, u32> = s.workspaces.iter().map(|w| (w.workspace_id.as_str(), w.number)).collect();
+        let tab: HashMap<&str, u32> = s.tabs.iter().map(|t| (t.tab_id.as_str(), t.number)).collect();
+        let mut p = s.panes.clone();
+        p.sort_by_key(|p| (space.get(p.workspace_id.as_str()).copied(), tab.get(p.tab_id.as_str()).copied()));
+        Ok(p)
+    }
+
+    /// Follows the list of sessions: on every event, and once in a while in case one was missed.
+    pub fn watch(&self, send: Send) {
+        let h = self.clone();
+        std::thread::spawn(move || loop {
+            if let Err(e) = h.ensure() {
+                send(Msg::Offline(e));
+                std::thread::sleep(Duration::from_secs(3));
+                continue;
+            }
+            let Ok(mut s) = UnixStream::connect(&h.socket) else { continue };
+            let kinds = ["pane.created", "pane.updated", "pane.closed", "pane.exited", "pane.moved", "pane.agent_detected", "workspace.reordered", "workspace.moved", "tab.moved"];
+            let subs: Vec<Value> = kinds.iter().map(|k| json!({"type": k})).collect();
+            let _ = writeln!(s, "{}", json!({"id": "watch", "method": "events.subscribe", "params": {"subscriptions": subs}}));
+            s.set_read_timeout(Some(Duration::from_millis(700))).ok();
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            loop {
+                match h.panes() {
+                    Ok(p) => send(Msg::Panes(p)),
+                    Err(_) => break,
+                }
+                line.clear();
+                match r.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => std::thread::sleep(Duration::from_millis(30)),
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(_) => break,
+                }
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        });
+    }
+
+    /// Reads the text of small sessions again and again: busy ones often, quiet ones rarely.
+    pub fn read_small(&self, list: Arc<Mutex<Vec<(String, bool)>>>, send: Send) {
+        let h = self.clone();
+        std::thread::spawn(move || {
+            let mut last: HashMap<String, (Instant, String)> = HashMap::new();
+            loop {
+                let now = list.lock().unwrap().clone();
+                last.retain(|k, _| now.iter().any(|n| n.0 == *k));
+                for (id, busy) in now {
+                    let wait = if busy { 300 } else { 2000 };
+                    if last.get(&id).is_some_and(|l| l.0.elapsed() < Duration::from_millis(wait)) {
+                        continue;
+                    }
+                    let got = h.ask("pane.read", json!({"pane_id": id, "source": "recent_unwrapped", "lines": 90, "format": "ansi", "strip_ansi": false}));
+                    let text = got.ok().and_then(|v| v["read"]["text"].as_str().map(String::from)).unwrap_or_default();
+                    if last.get(&id).is_none_or(|l| l.1 != text) {
+                        send(Msg::Text(id.clone(), text.clone()));
+                    }
+                    last.insert(id, (Instant::now(), text));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
+
+    /// Opens a new session: beside others in the same folder if there are any, otherwise in a workspace of its own.
+    pub fn create(&self, send: &Send, cwd: String, workspace: Option<String>, kind: Option<&'static str>) {
+        let (h, send) = (self.clone(), send.clone());
+        std::thread::spawn(move || {
+            let made = match workspace {
+                Some(w) => h.ask("tab.create", json!({"workspace_id": w, "cwd": cwd, "focus": false})),
+                None => h.ask("workspace.create", json!({"cwd": cwd, "focus": false})),
+            };
+            let id = match made.as_ref().map(|v| v["root_pane"]["pane_id"].as_str()) {
+                Ok(Some(id)) => id.to_string(),
+                Ok(None) => return,
+                Err(e) => return send(Msg::Note(e.clone())),
+            };
+            send(Msg::Created(id.clone()));
+            if let Some(k) = kind {
+                let stamp = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() % 100_000);
+                std::thread::sleep(Duration::from_millis(350));
+                if let Err(e) = h.ask_for("agent.start", json!({"name": format!("{k}-{stamp}"), "kind": k, "pane_id": id}), 40) {
+                    send(Msg::Note(e));
+                }
+            }
+        });
+    }
+}
+
+/// A live terminal: a small herdr process that streams frames and takes keys.
+pub struct Live {
+    child: Option<Child>,
+    input: Option<ChildStdin>,
+    pub size: (usize, usize),
+}
+
+impl Live {
+    pub fn open(h: &Herdr, id: &str, gen: u64, size: (usize, usize), send: Send) -> std::io::Result<Self> {
+        let mut child = h
+            .command()
+            .args(["terminal", "session", "control", id, "--takeover", "--cols", &size.0.to_string(), "--rows", &size.1.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let out = child.stdout.take().expect("piped");
+        let input = child.stdin.take();
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            #[derive(Deserialize)]
+            struct Line {
+                #[serde(default)]
+                bytes: String,
+                #[serde(default)]
+                width: usize,
+                #[serde(default)]
+                height: usize,
+                #[serde(default)]
+                full: bool,
+            }
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                let Ok(f) = serde_json::from_str::<Line>(&l) else { continue };
+                if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(&f.bytes) {
+                    if f.width > 0 {
+                        send(Msg::Frame(id.clone(), gen, f.width, f.height, f.full, b));
+                    }
+                }
+            }
+            send(Msg::Ended(id, gen));
+        });
+        Ok(Self { child: Some(child), input, size })
+    }
+    fn send(&mut self, v: Value) {
+        if let Some(i) = &mut self.input {
+            let _ = writeln!(i, "{v}");
+        }
+    }
+    pub fn keys(&mut self, bytes: &[u8]) {
+        self.send(json!({"type": "terminal.input", "bytes": base64::engine::general_purpose::STANDARD.encode(bytes)}));
+    }
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        if self.size != (cols, rows) {
+            self.size = (cols, rows);
+            self.send(json!({"type": "terminal.resize", "cols": cols, "rows": rows}));
+        }
+    }
+    pub fn scroll(&mut self, up: bool, lines: u16, col: u16, row: u16) {
+        self.send(json!({"type": "terminal.scroll", "direction": if up { "up" } else { "down" }, "lines": lines, "column": col, "row": row}));
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // Closing its input lets herdr detach cleanly; the process is collected in the background.
+        self.input.take();
+        let Some(mut c) = self.child.take() else { return };
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                if matches!(c.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        });
+    }
+}

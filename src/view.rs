@@ -1,0 +1,1045 @@
+//! Drawing. Everything is painted anew for each frame, and every painted button notes where it can be hit.
+
+use crate::app::*;
+use crate::gfx::{fade, mix, rgb, Rgba};
+use crate::herdr::Status;
+use crate::icons;
+use crate::lang::T;
+use crate::pictures;
+use crate::session::{Role, Session};
+use crate::spring::{Rect, Spring};
+use crate::term::{self, Screen};
+use std::hash::{Hash, Hasher};
+
+const T1: Rgba = rgb(0xffffff, 1.0);
+const TX: Rgba = rgb(0xe2e2e6, 1.0);
+const T2: Rgba = rgb(0xb4b4bb, 1.0);
+const T3: Rgba = rgb(0x7f7f88, 1.0);
+const BLUE: Rgba = rgb(0x1a6dff, 1.0);
+const SKY: Rgba = rgb(0x7db4ff, 1.0);
+const CLEAR: Rgba = [0.0; 4];
+const fn white(a: f32) -> Rgba {
+    [1.0, 1.0, 1.0, a]
+}
+
+enum Row {
+    Title(String),
+    Note(String),
+    Item { icon: Option<&'static str>, logo: Option<&'static str>, text: String, sub: String, right: String, tick: bool, act: Act },
+    Switch { logo: Option<&'static str>, text: String, on: bool, act: Act },
+    Choice { text: String, options: Vec<(String, Act, bool)> },
+    Service(crate::limits::Limit),
+}
+
+fn item(icon: &'static str, text: &str, act: Act) -> Row {
+    Row::Item { icon: Some(icon), logo: None, text: text.into(), sub: String::new(), right: String::new(), tick: false, act }
+}
+
+impl App {
+    fn txt(&mut self, x: f32, cy: f32, s: &str, size: f32, weight: u16, c: Rgba) -> f32 {
+        self.t.draw(&self.g, &mut self.b, x, cy, s, size, weight, c)
+    }
+    fn mid(&mut self, cx: f32, cy: f32, s: &str, size: f32, weight: u16, c: Rgba) {
+        let w = self.t.width(&self.b, s, size, weight);
+        self.txt(cx - w / 2.0, cy, s, size, weight, c);
+    }
+    fn icon(&mut self, cx: f32, cy: f32, path: &'static str, size: f32, line: f32, c: Rgba) {
+        self.t.icon(&self.g, &mut self.b, cx, cy, path, size, line, c);
+    }
+    fn hot(&mut self, r: Rect, act: Act) {
+        let r = r.cut(&self.b.clip);
+        if r.w > 0.0 && r.h > 0.0 {
+            self.hits.push((r, act));
+        }
+    }
+    /// How far a button is lit by the mouse, 0 to 1, moving softly.
+    fn warm(&mut self, act: &Act) -> f32 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{act:?}").hash(&mut h);
+        let on = self.hover.as_ref() == Some(act);
+        let s = self.warm.entry(h.finish()).or_insert(Spring::unit(0.0, 520.0, 1.0));
+        if s.t != on as u8 as f32 {
+            s.t = on as u8 as f32;
+            self.awake = true;
+        }
+        s.x
+    }
+    fn round(&mut self, cx: f32, cy: f32, d: f32, icon: &'static str, size: f32, act: Act) {
+        let k = self.warm(&act);
+        let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
+        self.b.boxed(r, d / 2.0, white(0.09 * k));
+        self.icon(cx, cy, icon, size, 1.9, mix(T3, T1, k));
+        self.hot(r, act);
+    }
+
+    pub fn paint(&mut self) {
+        self.b.start(self.w, self.h, self.scale);
+        self.hits.clear();
+        self.numbers = self.sessions.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
+        let mut ss = std::mem::take(&mut self.sessions);
+        for s in ss.iter_mut().filter(|s| s.m.x < 0.5) {
+            self.pane(s);
+        }
+        self.dividers_();
+        for s in ss.iter_mut().filter(|s| s.m.x >= 0.5) {
+            self.pane(s);
+        }
+        self.b.free(self.w, self.h);
+        if self.place_o.x > 0.01 {
+            let r = self.place.now();
+            self.b.alpha = self.place_o.x;
+            self.b.halo(r, 22.0, 20.0, rgb(0x1e68ff, 0.5), -1.0, 0.0);
+            self.b.lit(r, 22.0, r.w / 2.0, r.w * 0.7, r.h * 0.6, 0.0, rgb(0x1e68ff, 0.34), rgb(0x1446ff, 0.1), 0.6, 0.9);
+            self.b.framed(r, 22.0, CLEAR, rgb(0x5b9dff, 1.0), 1.5);
+            self.b.alpha = 1.0;
+        }
+        self.paint_field(&ss);
+        self.sessions = ss;
+        if self.narrow() {
+            self.marks_row();
+        }
+        self.toolbar();
+        if self.sessions.is_empty() {
+            self.nothing();
+        }
+        self.paint_card();
+        self.paint_view();
+        self.paint_ghost();
+        if let Some((n, _)) = self.note.clone() {
+            let n = self.t.fit(&self.b, &n, self.w - 80.0, 15.0, 600);
+            let w = self.t.width(&self.b, &n, 15.0, 600) + 36.0;
+            let r = Rect::new((self.stage.w - w).max(24.0) / 2.0, 16.0, w, 40.0);
+            self.b.framed(r, 20.0, rgb(0x16181f, 0.97), white(0.12), 1.0);
+            self.txt(r.x + 18.0, r.cy(), &n, 15.0, 600, T1);
+        }
+        let (x, y) = self.mouse;
+        let h = if matches!(self.drag, Drag::None | Drag::Press { .. }) { self.hit(x, y) } else { None };
+        if h != self.hover {
+            self.hover = h;
+            self.awake = true;
+        }
+        self.g.draw(&self.b, (self.w * self.scale).round() as u32, (self.h * self.scale).round() as u32);
+    }
+
+    fn nothing(&mut self) {
+        let (cx, cy) = (self.w / 2.0, self.h / 2.0 - 20.0);
+        let (a, b) = match self.offline.as_deref() {
+            Some("missing") => (T::no_herdr, T::no_herdr_2),
+            Some(_) => (T::offline, T::empty_2),
+            None if self.known => (T::empty, T::empty_2),
+            None => return,
+        };
+        self.mid(cx, cy, self.lang.t(a), 22.0, 650, T1);
+        if self.offline.is_none() || b == T::no_herdr_2 {
+            self.mid(cx, cy + 32.0, self.lang.t(b), 15.0, 420, T2);
+        }
+    }
+
+    fn dividers_(&mut self) {
+        if self.narrow() || matches!(self.drag, Drag::Pane { .. }) {
+            return;
+        }
+        self.b.free(self.w, self.h);
+        for i in 0..self.dividers.len() {
+            let (d, act) = (self.dividers[i].clone(), Act::Divider(i));
+            let held = matches!(&self.drag, Drag::Divider { d: k, .. } if k.path == d.path && k.i == d.i);
+            let k = if held { 1.0 } else { self.warm(&act) };
+            let line = mix(rgb(0x1f1f24, 1.0), rgb(0x4d97ff, 1.0), k);
+            let r = if d.across { Rect::new(d.at.x - 0.5, d.at.y, 1.0 + k, d.at.h) } else { Rect::new(d.at.x, d.at.y - 0.5, d.at.w, 1.0 + k) };
+            self.b.boxed(r, 0.0, line);
+            let hit = if d.across { Rect::new(d.at.x - 6.0, d.at.y, 13.0, d.at.h) } else { Rect::new(d.at.x, d.at.y - 6.0, d.at.w, 13.0) };
+            self.hot(hit, act);
+        }
+    }
+
+    // ── Sessions ──
+
+    fn mark(&mut self, cx: f32, cy: f32, s: &Session, number: Option<usize>) {
+        let d = 28.0 * (0.4 + 0.6 * s.pop.x);
+        let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
+        if let Some(n) = number {
+            self.b.boxed(r, d / 2.0, white(0.16));
+            return self.mid(cx, cy, &n.to_string(), 15.0, 750, T1);
+        }
+        let logo = s.pane.agent.as_deref().and_then(icons::logo);
+        let ink = match s.status() {
+            Status::Blocked => {
+                self.b.halo(r, d / 2.0, 7.0, rgb(0x1e68ff, 0.95), -1.0, 0.0);
+                self.b.framed(r, d / 2.0, BLUE, rgb(0x9cc6ff, 1.0), 1.0);
+                return self.mid(cx, cy, "?", 16.0, 750, T1);
+            }
+            Status::Done => {
+                self.b.boxed(r, d / 2.0, T1);
+                return self.mid(cx, cy, "1", 15.0, 750, rgb(0, 1.0));
+            }
+            Status::Working => {
+                self.b.spinner(r, 2.0, (self.now / 1.5).fract() as f32);
+                T1
+            }
+            _ => {
+                self.b.framed(r, d / 2.0, CLEAR, white(0.13), 2.0);
+                T3
+            }
+        };
+        match logo {
+            Some(l) => self.icon(cx, cy, l, 13.0, 0.0, ink),
+            None if s.pane.agent.is_none() => self.icon(cx, cy, icons::TERMINAL, 14.0, 2.4, ink),
+            None => {
+                let c = s.pane.agent.as_deref().unwrap_or("?").chars().next().unwrap_or('?').to_uppercase().to_string();
+                self.mid(cx, cy, &c, 13.0, 700, ink)
+            }
+        }
+    }
+
+    fn pane(&mut self, s: &mut Session) {
+        let o = s.o.x.clamp(0.0, 1.0);
+        if o < 0.01 {
+            return;
+        }
+        let r = s.r.now();
+        let id = s.id().to_string();
+        let m = s.m.x.clamp(0.0, 1.0);
+        let mine = self.focus.as_deref() == Some(&id);
+        self.b.free(self.w, self.h);
+        let body = if s.role == Role::Small { Act::Small(id.clone()) } else { Act::Body(id.clone()) };
+        let head = if s.role == Role::Small { Act::Small(id.clone()) } else { Act::Head(id.clone()) };
+        let over = self.warm(&body).max(self.warm(&head));
+        let asking = self.ask_id.as_deref() == Some(&id);
+        if m > 0.01 {
+            self.b.alpha = o * m;
+            if asking {
+                self.ask.behind(&mut self.b, r, 24.0, self.cfg.glow);
+                self.b.boxed(r, 24.0, rgb(0x050507, 1.0));
+            }
+            self.b.framed(r, 24.0, white(0.042 + 0.03 * over), white(0.075), 1.0);
+            if asking {
+                self.ask.inside(&mut self.b, r, 24.0, self.cfg.glow);
+            }
+        }
+        self.b.alpha = o;
+        self.hot(r, body);
+        let head_h = HEAD - 4.0 * m;
+        self.hot(Rect::new(r.x, r.y, r.w, head_h), head);
+
+        // The text: the live terminal, or the folded text of the small card.
+        self.b.clip = r.cut(&Rect::new(0.0, 0.0, self.w, self.h));
+        let mut foot = 18.0;
+        if m > 0.5 || (s.role == Role::Big && !mine) {
+            foot = self.answers(s, r, if m > 0.5 { 14.0 } else { self.pad(&r) }, o);
+        }
+        if m > 0.02 {
+            self.small_text(s, r, foot, o * m);
+        }
+        if m < 0.98 {
+            self.large_text(s, r, foot, o * (1.0 - m), mine);
+        }
+        self.b.soft = [0.0; 4];
+        self.b.alpha = o;
+        self.shots(s, r, foot, mine);
+
+        // Head
+        let left = r.x + 14.0 + 14.0 + (self.pad(&r) - 14.0).max(0.0) * (1.0 - m);
+        let cy = r.y + head_h / 2.0;
+        let n = self.sessions_number(&id);
+        self.mark(left, cy, s, n);
+        let k = if s.role == Role::Small { 0.0 } else { 1.0 };
+        let buttons = 36.0 + 36.0 * k;
+        let hover = over.max(self.warm(&Act::Away(id.clone()))).max(self.warm(&Act::AskClose(id.clone())));
+        let room = r.right() - left - 26.0 - 14.0 - if hover > 0.05 { buttons } else { 0.0 };
+        let name = self.t.fit(&self.b, &s.name, room * 0.62, 15.0, 650);
+        let c = if m > 0.5 { TX } else if mine { T1 } else { T3 };
+        let w = self.txt(left + 24.0, cy, &name, 15.0, 650, c);
+        let st = s.state(self.lang);
+        let st = self.t.fit(&self.b, &st, (room - w - 10.0).max(0.0), 14.0, 420);
+        if st.chars().count() > 1 {
+            self.txt(left + 24.0 + w + 10.0, cy + 0.5, &st, 14.0, 420, if s.asks() { SKY } else { T3 });
+        }
+        if hover > 0.02 && matches!(self.drag, Drag::None | Drag::Press { .. }) {
+            self.b.alpha = o * hover;
+            let x = r.right() - 10.0 - 18.0;
+            self.round(x, cy, 36.0, icons::X, 16.0, Act::AskClose(id.clone()));
+            if k > 0.0 && self.sessions_known() > 1 {
+                self.round(x - 36.0, cy, 36.0, icons::AWAY, 16.0, Act::Away(id.clone()));
+            }
+        }
+        self.b.free(self.w, self.h);
+        if asking && m > 0.01 {
+            self.b.alpha = o * m;
+            self.ask.rim(&mut self.b, r, 24.0, self.cfg.glow);
+        }
+        self.b.alpha = 1.0;
+    }
+    // While sessions are being painted they are out of `self`, so these two use the order instead.
+    fn sessions_number(&self, id: &str) -> Option<usize> {
+        self.mods.alt_key().then(|| self.numbers.iter().position(|n| n == id)).flatten().map(|i| i + 1)
+    }
+    fn sessions_known(&self) -> usize {
+        self.numbers.len()
+    }
+
+    /// Answer buttons at the foot of a session. Returns the height they take.
+    fn answers(&mut self, s: &Session, r: Rect, pad: f32, o: f32) -> f32 {
+        let Some(list) = s.question.as_ref().map(|q| &q.list) else { return 18.0 };
+        let max = ((r.h - 90.0) / 46.0).max(1.0) as usize;
+        let flow = self.flow(list, r.w - 2.0 * pad);
+        let rows = flow.last().map_or(0, |f| f.1 as usize + 1).min(max);
+        let h = rows as f32 * 46.0 - 8.0;
+        let top = r.bottom() - h - 14.0;
+        self.b.alpha = o;
+        for (i, (x, row, w, text)) in flow.into_iter().enumerate() {
+            if (row as usize) < rows {
+                self.answer_button(Rect::new(r.x + pad + x, top + row * 46.0, w, 38.0), &text, i == 0, Act::Answer(s.id().into(), list[i].0));
+            }
+        }
+        h + 26.0
+    }
+    fn answer_button(&mut self, r: Rect, text: &str, first: bool, act: Act) {
+        let k = self.warm(&act);
+        let (fill, ink) = if first { (mix(T1, rgb(0xdbe8ff, 1.0), k), rgb(0, 1.0)) } else { (white(0.1 + 0.09 * k), T1) };
+        self.b.boxed(r, 19.0, fill);
+        self.mid(r.cx(), r.cy(), text, 15.0, 600, ink);
+        self.hot(r, act);
+    }
+
+    fn small_text(&mut self, s: &mut Session, r: Rect, foot: f32, o: f32) {
+        let (size, cw, ch, base) = self.cell(true);
+        let goal = s.r.goal();
+        let shots = if s.shots.is_empty() || goal.w < 260.0 { 0.0 } else { 106.0 };
+        let cols = if s.role == Role::Small { ((goal.w - 40.0 - shots) * self.scale / cw) as usize } else { s.small_cols };
+        if cols != s.small_cols || s.small.cols == 0 {
+            s.small_cols = cols.max(8);
+            s.small = term::small(&s.source, s.small_cols, s.question.is_none());
+        }
+        self.b.alpha = o;
+        self.b.soft = [r.y + 46.0, r.y + 70.0, r.bottom() - foot + 2.0, r.bottom() - foot + 16.0];
+        let top = (r.bottom() - foot + s.small_off.x) * self.scale - s.small.rows as f32 * ch;
+        self.grid(&s.small, (r.x + 20.0) * self.scale, top, (size, cw, ch, base), s.small.rows, None, false);
+    }
+
+    fn large_text(&mut self, s: &mut Session, r: Rect, foot: f32, o: f32, mine: bool) {
+        let cell = self.cell(false);
+        let (_, cw, ch, _) = cell;
+        self.b.alpha = o * if mine || s.role != Role::Big { 1.0 } else { 0.8 };
+        let top = self.text_top(s, ch / self.scale);
+        self.b.soft = [r.y + 40.0, r.y + if s.raw() { 52.0 } else { 72.0 }, 0.0, 0.0];
+        if !s.raw() {
+            let f = if mine { self.field.now().y } else { r.bottom() - foot + 14.0 };
+            self.b.soft[2] = f - 10.0;
+            self.b.soft[3] = f + 18.0;
+        }
+        let x = (r.x + self.pad(&r)) * self.scale;
+        let y = (top * self.scale).round();
+        let sel = self.select.as_ref().filter(|q| q.id == s.id()).map(|q| if q.a <= q.b { (q.a, q.b) } else { (q.b, q.a) });
+        self.grid(&s.screen, x, y, cell, s.end.max(1), sel, s.pane.agent.is_none());
+        if s.raw() && s.screen.cursor_on && mine {
+            let (cx, cy) = s.screen.cursor;
+            let px = [x + cx as f32 * cw, y + cy as f32 * ch, cw, ch];
+            if self.window_focus {
+                self.b.cell_corner(px, 3.0 * self.scale, rgb(0x5b9dff, 1.0), 1.5 * self.scale);
+                self.b.cell(px, rgb(0x2f80ff, 0.45));
+            } else {
+                self.b.cell_corner(px, 3.0 * self.scale, T3, self.scale);
+            }
+        }
+    }
+
+    /// Paints terminal cells in real pixels.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn grid(&mut self, s: &Screen, x0: f32, y0: f32, (size, cw, ch, base): (f32, f32, f32, f32), rows: usize, sel: Option<((i32, i32), (i32, i32))>, plain: bool) {
+        let clip = self.b.clip;
+        let (top, low) = (clip.y * self.scale, clip.bottom() * self.scale);
+        let now = self.now as f32;
+        let glow = self.cfg.glow;
+        for r in 0..rows.min(s.rows) {
+            let y = y0 + r as f32 * ch;
+            if y + ch < top || y > low {
+                continue;
+            }
+            let row = s.row(r);
+            // Backgrounds first, joined into runs.
+            let mut c = 0;
+            while c < s.cols {
+                let bg = |c: usize| if row[c].at & term::INVERSE != 0 { if row[c].fg == term::DEFAULT { 0xe2e2e6 } else { row[c].fg } } else { row[c].bg };
+                let (b, a) = (bg(c), c);
+                while c < s.cols && bg(c) == b {
+                    c += 1;
+                }
+                if b != term::DEFAULT && b != 0 {
+                    self.b.cell([x0 + a as f32 * cw, y, (c - a) as f32 * cw, ch], rgb(b, 1.0));
+                }
+            }
+            if let Some((a, b)) = sel.filter(|(a, b)| (a.0..=b.0).contains(&(r as i32))) {
+                let from = if r as i32 == a.0 { a.1.max(0) as f32 } else { 0.0 };
+                let to = if r as i32 == b.0 { (b.1.max(0) as f32).min(s.cols as f32) } else { s.cols as f32 };
+                if to > from {
+                    self.b.cell([x0 + from * cw, y, (to - from) * cw, ch], rgb(0x1a6dff, 0.45));
+                }
+            }
+            for (c, q) in row.iter().enumerate() {
+                if q.at & term::TAIL != 0 || (q.c == ' ' && q.at & (term::UNDER | term::STRIKE) == 0) {
+                    continue;
+                }
+                let mut col = if q.at & term::INVERSE != 0 { rgb(if q.bg == term::DEFAULT { 0 } else { q.bg }, 1.0) } else if q.fg == term::DEFAULT { TX } else { rgb(q.fg, 1.0) };
+                if q.at & term::DIM != 0 {
+                    col[3] *= 0.6;
+                }
+                let x = x0 + c as f32 * cw;
+                let wide = if q.at & term::WIDE != 0 { 2.0 * cw } else { cw };
+                let age = now - q.born;
+                if age < 0.0 {
+                    continue;
+                }
+                if age < 0.85 && !plain {
+                    let k = age / 0.85;
+                    let a = (k / 0.22).min(1.0);
+                    let shine = if k < 0.22 { a } else { let z = (k - 0.22) / 0.78; (1.0 - z) * (1.0 - z) };
+                    if glow > 0.0 {
+                        self.t.mono(&self.g, &mut self.b, x, y + base, q.c, false, size, wide, rgb(0x1f74ff, 0.95 * shine * glow), (4.0 * self.scale) as u8);
+                        self.t.mono(&self.g, &mut self.b, x, y + base, q.c, false, size, wide, rgb(0x8cc0ff, 0.8 * shine * glow), (1.6 * self.scale).max(1.0) as u8);
+                    }
+                    col = fade(mix(col, T1, shine), a);
+                }
+                if q.c != ' ' && !self.line_art(q.c, x, y, wide, ch, col) {
+                    self.t.mono(&self.g, &mut self.b, x, y + base, q.c, q.at & term::BOLD != 0, size, wide, col, 0);
+                }
+                let line = (self.scale * 1.2).round().max(1.0);
+                if q.at & term::UNDER != 0 || q.link > 0 {
+                    self.b.cell([x, y + base + line * 1.6, wide, line], fade(col, if q.at & term::UNDER != 0 { 0.8 } else { 0.35 }));
+                }
+                if q.at & term::STRIKE != 0 {
+                    self.b.cell([x, y + base - size * 0.3, wide, line], col);
+                }
+            }
+        }
+    }
+
+    /// Frames and blocks are drawn as shapes so that they join without gaps.
+    fn line_art(&mut self, c: char, x: f32, y: f32, w: f32, h: f32, col: Rgba) -> bool {
+        let t = self.scale.round().max(1.0) * if matches!(c, '━' | '┃' | '┏' | '┓' | '┗' | '┛' | '╹') { 2.0 } else { 1.0 };
+        let (mx, my) = ((x + w / 2.0 - t / 2.0).round(), (y + h / 2.0 - t / 2.0).round());
+        // up, right, down, left
+        let arms = match c {
+            '─' | '━' => (0, 1, 0, 1),
+            '│' | '┃' => (1, 0, 1, 0),
+            '┌' | '╭' | '┏' => (0, 1, 1, 0),
+            '┐' | '╮' | '┓' => (0, 0, 1, 1),
+            '└' | '╰' | '┗' => (1, 1, 0, 0),
+            '┘' | '╯' | '┛' => (1, 0, 0, 1),
+            '├' => (1, 1, 1, 0),
+            '┤' => (1, 0, 1, 1),
+            '┬' => (0, 1, 1, 1),
+            '┴' => (1, 1, 0, 1),
+            '┼' => (1, 1, 1, 1),
+            '╹' => (1, 0, 0, 0),
+            '\u{2580}'..='\u{259f}' => {
+                let (hw, hh) = ((w / 2.0).round(), (h / 2.0).round());
+                let n = c as u32 - 0x2580;
+                let mut part = |x0: f32, y0: f32, w0: f32, h0: f32, a: f32| self.b.cell([x + x0, y + y0, w0, h0], fade(col, a));
+                match n {
+                    0 => part(0.0, 0.0, w, hh, 1.0),
+                    1..=8 => {
+                        let k = (h * n as f32 / 8.0).round().max(1.0);
+                        part(0.0, h - k, w, k, 1.0)
+                    }
+                    9..=15 => part(0.0, 0.0, (w * (16 - n) as f32 / 8.0).round().max(1.0), h, 1.0),
+                    16 => part(hw, 0.0, w - hw, h, 1.0),
+                    17..=19 => part(0.0, 0.0, w, h, (n - 16) as f32 / 4.0),
+                    20 => part(0.0, 0.0, w, (h / 8.0).round().max(1.0), 1.0),
+                    21 => part(w - (w / 8.0).round().max(1.0), 0.0, (w / 8.0).round().max(1.0), h, 1.0),
+                    _ => {
+                        // Quarters: upper left, upper right, lower left, lower right.
+                        let q = [0b0010, 0b0001, 0b1000, 0b1011, 0b1001, 0b1110, 0b1101, 0b0100, 0b0110, 0b0111][n as usize - 22];
+                        if q & 8 != 0 {
+                            part(0.0, 0.0, hw, hh, 1.0);
+                        }
+                        if q & 4 != 0 {
+                            part(hw, 0.0, w - hw, hh, 1.0);
+                        }
+                        if q & 2 != 0 {
+                            part(0.0, hh, hw, h - hh, 1.0);
+                        }
+                        if q & 1 != 0 {
+                            part(hw, hh, w - hw, h - hh, 1.0);
+                        }
+                    }
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        if arms.0 == 1 {
+            self.b.cell([mx, y, t, my - y + t], col);
+        }
+        if arms.2 == 1 {
+            self.b.cell([mx, my, t, y + h - my], col);
+        }
+        if arms.1 == 1 {
+            self.b.cell([mx, my, x + w - mx, t], col);
+        }
+        if arms.3 == 1 {
+            self.b.cell([x, my, mx - x + t, t], col);
+        }
+        true
+    }
+
+    fn shots(&mut self, s: &mut Session, r: Rect, foot: f32, mine: bool) {
+        if s.shots.is_empty() {
+            return;
+        }
+        let small = s.role == Role::Small;
+        let (_, _, ch, _) = self.cell(false);
+        let ch = ch / self.scale;
+        let pad = if small { 14.0 } else { self.pad(&r) };
+        let bw = if small { 92.0 } else { self.shot_width(r.w) };
+        let low = if small { r.bottom() - foot } else if mine { self.field.now().y - 18.0 } else { r.bottom() - foot };
+        let top = self.text_top(s, ch);
+        let mut under = low;
+        for q in s.shots.iter_mut().rev() {
+            let pic = self.pics.get(&q.path).and_then(|p| p.as_ref()).map(|p| (p.tex, p.w / p.h));
+            let k = pic.map_or(q.shape, |p| p.1);
+            let max = if small { 92.0 } else { 300.0 };
+            let (mut w, mut h) = (bw, bw / k);
+            if h > max {
+                (w, h) = (max * k, max);
+            }
+            let line = if small { low } else { q.row.map_or(low, |r| top + (r as f32 + 1.0) * ch) };
+            let y = (line - if bw > 200.0 { 24.0 } else { h }).min(under - h);
+            if y < r.y + 50.0 {
+                q.at = None;
+                continue;
+            }
+            under = y - 12.0;
+            let at = Rect::new(r.right() - pad - w, y, w, h);
+            q.at = Some(at);
+            if self.view.as_ref().is_some_and(|v| v.path == q.path && q.making.is_none()) {
+                continue;
+            }
+            let round = if small { 8.0 } else { 12.0 };
+            let act = Act::Shot(q.path.clone());
+            self.b.boxed(at, round, rgb(0x121214, 1.0));
+            match pic {
+                Some((tex, _)) => {
+                    let lit = self.warm(&act);
+                    self.b.picture(at, round, tex, 0.9 + 0.1 * lit, [0.0, 0.0, 1.0, 1.0]);
+                    self.hot(at, act);
+                }
+                None => {
+                    let x = ((self.now / 1.6).fract() as f32 * 1.8 - 0.4) * w;
+                    self.b.lit(at, round, x, w * 0.5, h * 1.4, 0.0, rgb(0x3c82ff, 0.5), rgb(0x1e50ff, 0.12), 0.6, 0.9);
+                }
+            }
+            self.b.framed(at, round, CLEAR, white(0.1), 1.0);
+        }
+    }
+
+    // ── Text field ──
+
+    fn paint_field(&mut self, ss: &[Session]) {
+        let o = self.field_o.x.clamp(0.0, 1.0);
+        if o < 0.01 || self.focus.is_none() {
+            return;
+        }
+        let f = self.field.now();
+        let glow = self.cfg.glow;
+        self.b.alpha = o;
+        self.light.behind(&mut self.b, f, 28.0, glow);
+        self.b.boxed(f, 28.0, rgb(0x08090d, 0.94));
+        self.light.inside(&mut self.b, f, 28.0, glow);
+        self.b.framed(f, 28.0, CLEAR, white(0.09), 1.0);
+        self.hot(f, Act::Field);
+        self.b.clip = f;
+        let (x, w) = (f.x, f.w);
+        let mut y = f.bottom() - self.field_h;
+        let focus = self.focus.clone().unwrap_or_default();
+        if let Some(q) = ss.iter().find(|s| s.id() == focus).and_then(|s| s.question.clone()) {
+            let flow = self.flow(&q.list, w - 24.0);
+            let rows = flow.last().map_or(0.0, |l| l.1 + 1.0);
+            for (i, (bx, row, bw, text)) in flow.into_iter().enumerate() {
+                self.answer_button(Rect::new(x + 12.0 + bx, y + 12.0 + row * 46.0, bw, 38.0), &text, i == 0, Act::Answer(focus.clone(), q.list[i].0));
+            }
+            y += rows * 46.0 + 12.0;
+        }
+        if !self.hold.is_empty() {
+            let mut bx = x + 12.0;
+            for i in 0..self.hold.len() {
+                let pic = self.pics.get(&self.hold[i]).and_then(|p| p.as_ref()).map(|p| (p.tex, p.w / p.h));
+                let r = Rect::new(bx, y + 12.0, 64.0 * pic.map_or(1.0, |p| p.1.clamp(0.4, 2.4)), 64.0);
+                self.b.boxed(r, 12.0, rgb(0x1a1a1f, 1.0));
+                if let Some((tex, _)) = pic {
+                    self.b.picture(r, 12.0, tex, 1.0, [0.0, 0.0, 1.0, 1.0]);
+                }
+                let act = Act::Drop(i);
+                let k = self.warm(&act);
+                let c = Rect::new(r.right() - 28.0, r.y + 4.0, 24.0, 24.0);
+                self.b.boxed(c, 12.0, mix(rgb(0, 0.66), rgb(0x303038, 1.0), k));
+                self.icon(c.cx(), c.cy(), icons::X, 13.0, 2.4, T1);
+                self.hot(c, act);
+                bx = r.right() + 8.0;
+            }
+            y += 78.0;
+        }
+        if self.making {
+            let cy = y + 27.0;
+            let name = pictures::SOURCES.iter().find(|s| s.0 == self.cfg.pictures).map_or("", |s| s.1);
+            let k = self.warm(&Act::Sources);
+            self.icon(x + 27.0, cy, icons::PICTURE, 18.0, 1.9, mix(T2, T1, k));
+            let nw = self.txt(x + 44.0, cy, name, 14.0, 420, mix(T2, T1, k));
+            self.hot(Rect::new(x + 12.0, cy - 17.0, nw + 44.0, 34.0), Act::Sources);
+            if self.hold.is_empty() {
+                let l = SHAPES.iter().enumerate().map(|(i, s)| (self.lang.t(s.0).to_string(), Act::Shape(i), i == self.shape)).collect();
+                self.choice(l, x + w - 14.0, cy, 34.0, 14.0, "shape");
+            }
+        }
+        // Buttons and the text itself
+        let by = f.bottom() - 28.0;
+        let turn = self.making || self.card == Some(Card::Plus);
+        self.round(x + 28.0, by, 44.0, if turn { icons::X } else { icons::PLUS }, 19.0, Act::Plus);
+        let full = self.full();
+        let k = self.warm(&Act::Send);
+        let r = Rect::new(x + w - 50.0, by - 22.0, 44.0, 44.0);
+        if full {
+            self.b.halo(r, 22.0, 9.0, rgb(0x1e68ff, 0.6 * glow), -1.0, 0.0);
+            self.b.framed(r, 22.0, mix(BLUE, rgb(0x3d86ff, 1.0), k), rgb(0x8fc0ff, 1.0), 1.0);
+        }
+        self.icon(r.cx(), r.cy(), icons::SEND, 19.0, 2.2, if full { T1 } else { mix(T3, T1, k) });
+        self.hot(r, Act::Send);
+
+        let show = self.lines.len().min(8);
+        let left = x + 56.0;
+        let top = f.bottom() - 16.0 - 24.0 * show as f32;
+        self.b.clip = Rect::new(left - 4.0, top - 4.0, w - 108.0, 24.0 * show as f32 + 8.0).cut(&f);
+        if self.edit.is_empty() {
+            let p = if !self.making { T::message } else if self.hold.is_empty() { T::describe } else { T::change_it };
+            self.txt(left, top + 12.0, self.lang.t(p), 16.0, 420, T3);
+        }
+        let picked = self.edit.picked();
+        for i in self.first_line..(self.first_line + show).min(self.lines.len()) {
+            let (a, b) = self.lines[i];
+            let cy = top + 12.0 + 24.0 * (i - self.first_line) as f32;
+            if let Some((p, q)) = picked.filter(|(p, q)| *p <= b && *q > a) {
+                let from = self.t.width(&self.b, &self.edit.text[a..p.clamp(a, b)], 16.0, 420);
+                let to = self.t.width(&self.b, &self.edit.text[a..q.clamp(a, b)], 16.0, 420) + if q > b { 5.0 } else { 0.0 };
+                self.b.boxed(Rect::new(left + from, cy - 12.0, to - from, 24.0), 4.0, rgb(0x1a6dff, 0.5));
+            }
+            self.t.draw(&self.g, &mut self.b, left, cy, &self.edit.text[a..b], 16.0, 420, T1);
+        }
+        if self.window_focus && self.view.is_none() {
+            let on = self.light.l.x > 0.4 || (self.now / 0.53) as i64 % 2 == 0;
+            if on {
+                let cy = top + 12.0 + self.caret.1.x - 24.0 * self.first_line as f32;
+                self.b.boxed(Rect::new(left + self.caret.0.x, cy - 10.0, 2.0, 20.0), 1.0, rgb(0xa9d0ff, 1.0));
+            }
+        }
+        self.b.free(self.w, self.h);
+        self.light.rim(&mut self.b, f, 28.0, glow);
+        self.b.alpha = 1.0;
+    }
+
+    /// Segmented choice with a sliding pill, right edge at `right`.
+    fn choice(&mut self, l: Vec<(String, Act, bool)>, right: f32, cy: f32, h: f32, size: f32, key: &str) {
+        let ws: Vec<f32> = l.iter().map(|o| self.t.width(&self.b, &o.0, size, 420) + 26.0).collect();
+        let mut x = right - ws.iter().sum::<f32>();
+        let start = x;
+        let at: Option<(f32, f32)> = l.iter().position(|o| o.2).map(|i| (ws[..i].iter().sum::<f32>(), ws[i]));
+        if let Some((px, pw)) = at {
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut hs);
+            let s = self.slide.entry(hs.finish()).or_insert((Spring::px(px, 340.0, 0.8), Spring::px(pw, 340.0, 0.9)));
+            if s.0.t != px || s.1.t != pw {
+                (s.0.t, s.1.t) = (px, pw);
+                self.awake = true;
+            }
+            let r = Rect::new(start + s.0.x, cy - h / 2.0, s.1.x, h);
+            self.b.boxed(r, h / 2.0, white(0.12));
+            self.b.lit(r, h / 2.0, r.w / 2.0, r.w * 0.8, 11.0, 0.0, rgb(0x468cff, 0.75 * self.cfg.glow), rgb(0x468cff, 0.3 * self.cfg.glow), 0.5, 0.8);
+        }
+        for (i, (text, act, on)) in l.into_iter().enumerate() {
+            let k = self.warm(&act);
+            self.mid(x + ws[i] / 2.0, cy, &text, size, 420, if on { T1 } else { mix(T3, T1, k) });
+            self.hot(Rect::new(x, cy - h / 2.0, ws[i], h), act);
+            x += ws[i];
+        }
+    }
+
+    // ── Tools ──
+
+    fn marks_row(&mut self) {
+        let ss = std::mem::take(&mut self.sessions);
+        let step = 46f32.min((self.w - 140.0) / ss.len().max(1) as f32);
+        for (i, s) in ss.iter().enumerate() {
+            let (x, act) = (G + 22.0 + i as f32 * step, Act::Mark(s.id().into()));
+            let on = self.focus.as_deref() == Some(s.id());
+            let k = self.warm(&act);
+            let r = Rect::new(x - 22.0, G + 5.0, 44.0, 44.0);
+            self.b.boxed(r, 22.0, white(if on { 0.12 } else { 0.08 * k }));
+            self.mark(x, G + 27.0, s, None);
+            self.hot(r, act);
+        }
+        self.sessions = ss;
+    }
+
+    fn toolbar(&mut self) {
+        let r = self.tools.now();
+        if r.w < 20.0 {
+            return;
+        }
+        let round = r.h / 2.0;
+        self.b.boxed(r, round, white(0.042));
+        self.round(r.right() - 28.0, r.cy(), 44.0, icons::TUNE, 19.0, Act::Settings);
+        self.round(r.right() - 72.0, r.cy(), 44.0, icons::PLUS, 19.0, Act::New);
+        if self.narrow() {
+            return;
+        }
+        let l: Vec<_> = self.limits.iter().filter(|l| !self.cfg.hidden_limits.contains(&l.name)).cloned().collect();
+        if l.is_empty() {
+            return;
+        }
+        let tight = r.w < 480.0;
+        let k = self.warm(&Act::Limits);
+        let mut x = r.x + 16.0;
+        let start = r.x + 6.0;
+        // Lay out first, so that the hover body fits its content.
+        let ws: Vec<f32> = l.iter().map(|q| if q.money.is_some() { 23.0 + self.t.width(&self.b, q.money.as_deref().unwrap_or(""), 14.0, 600) } else if tight { 26.0 } else { 34.0 + self.t.width(&self.b, &format!("{} %", q.tightest()), 14.0, 600) }).collect();
+        let whole = ws.iter().sum::<f32>() + 18.0 * (l.len() - 1) as f32 + 22.0;
+        let whole = whole.min(r.w - 104.0);
+        self.b.boxed(Rect::new(start, r.cy() - 22.0, whole, 44.0), 22.0, white(0.06 * k));
+        self.b.clip = Rect::new(start, r.y, whole, r.h);
+        for (q, w) in l.iter().zip(&ws) {
+            let full = q.tightest() >= 80;
+            let ink = mix(T2, T1, k);
+            if let Some(m) = &q.money {
+                if let Some(p) = q.logo() {
+                    self.icon(x + 7.5, r.cy(), p, 15.0, 0.0, ink);
+                }
+                self.txt(x + 23.0, r.cy(), m, 14.0, 600, ink);
+            } else {
+                self.b.ring(Rect::new(x, r.cy() - 13.0, 26.0, 26.0), 2.5, q.tightest().min(100) as f32 / 100.0, if full { rgb(0xff5148, 1.0) } else { rgb(0x3d8bff, 1.0) }, white(0.13));
+                match q.logo() {
+                    Some(p) => self.icon(x + 13.0, r.cy(), p, 12.0, 0.0, ink),
+                    None => self.mid(x + 13.0, r.cy(), &q.name.chars().take(1).collect::<String>(), 12.0, 700, ink),
+                }
+                if !tight {
+                    self.txt(x + 34.0, r.cy(), &format!("{} %", q.tightest()), 14.0, 600, if full { rgb(0xff8a83, 1.0) } else { ink });
+                }
+            }
+            x += w + 18.0;
+        }
+        self.hot(Rect::new(start, r.cy() - 22.0, whole, 44.0), Act::Limits);
+        self.b.free(self.w, self.h);
+    }
+
+    fn card_rows(&mut self, c: &Card) -> Vec<Row> {
+        let l = self.lang;
+        match c {
+            Card::Plus => vec![item(icons::CLIP, l.t(T::attach), Act::Attach), item(icons::PICTURE, l.t(T::make), Act::Make)],
+            Card::Sources => pictures::SOURCES
+                .iter()
+                .map(|(id, name, logo)| Row::Item {
+                    icon: None,
+                    logo: icons::logo(logo),
+                    text: name.to_string(),
+                    sub: l.t(if *id == "openrouter" { T::per_picture } else { T::included }).into(),
+                    right: if pictures::ready(id) { String::new() } else { l.t(T::not_there).into() },
+                    tick: self.cfg.pictures == *id && pictures::ready(id),
+                    act: Act::Source(id),
+                })
+                .collect(),
+            Card::Limits => {
+                let mut v = vec![Row::Title(l.t(T::limits).into())];
+                v.extend(self.limits.iter().filter(|q| !self.cfg.hidden_limits.contains(&q.name)).cloned().map(Row::Service));
+                v
+            }
+            Card::New { cwd, .. } => {
+                let mut v = vec![Row::Title(l.t(T::new_in).into())];
+                let home = crate::config::home().to_string_lossy().to_string();
+                let mut dirs = vec![cwd.clone()];
+                for s in self.sessions.iter().map(|s| s.cwd().to_string()).chain([home.clone()]) {
+                    if !dirs.contains(&s) && (dirs.len() < 5 || s == home) {
+                        dirs.push(s);
+                    }
+                }
+                for d in dirs {
+                    let name = d.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("/").to_string();
+                    let mut sub = match d.strip_prefix(&home) {
+                        Some(r) => format!("~{r}"),
+                        None => d.clone(),
+                    };
+                    // Of a long path the end says more than the start.
+                    while self.t.width(&self.b, &sub, 13.0, 420) > 290.0 {
+                        let Some((_, rest)) = sub.trim_start_matches("…/").split_once('/').filter(|r| r.1.contains('/')) else { break };
+                        sub = format!("…/{}", rest.trim_start_matches('/'));
+                    }
+                    v.push(Row::Item { icon: None, logo: None, sub: if d == home { String::new() } else { sub }, text: if d == home { l.t(T::home).into() } else { name }, right: String::new(), tick: d == *cwd, act: Act::In(d) });
+                }
+                v.push(Row::Item { icon: None, logo: None, text: l.t(T::other_folder).into(), sub: String::new(), right: String::new(), tick: false, act: Act::OtherFolder });
+                v.push(Row::Title(String::new()));
+                for &i in &self.agents {
+                    let a = AGENTS[i];
+                    v.push(Row::Item { icon: None, logo: icons::logo(a.0).or(Some("")), text: a.2.into(), sub: String::new(), right: String::new(), tick: false, act: Act::Start(Some(i)) });
+                }
+                v.push(item(icons::TERMINAL, l.t(T::shell), Act::Start(None)));
+                v
+            }
+            Card::Settings => {
+                let mut v = vec![Row::Title(l.t(T::show_limits).into())];
+                if self.limits.is_empty() {
+                    v.push(Row::Note(l.t(T::no_limits).into()));
+                }
+                for q in &self.limits {
+                    v.push(Row::Switch { logo: q.logo(), text: q.name.clone(), on: !self.cfg.hidden_limits.contains(&q.name), act: Act::ShowLimit(q.name.clone()) });
+                }
+                v.push(Row::Title(l.t(T::looks).into()));
+                let g = self.cfg.glow;
+                v.push(Row::Choice { text: l.t(T::glow).into(), options: vec![(l.t(T::off).into(), Act::Glow(0), g < 0.1), (l.t(T::calm).into(), Act::Glow(1), (0.1..0.8).contains(&g)), (l.t(T::strong).into(), Act::Glow(2), g >= 0.8)] });
+                v.push(Row::Switch { logo: None, text: l.t(T::glow_words).into(), on: self.cfg.words, act: Act::Words });
+                let s = self.cfg.text;
+                v.push(Row::Choice { text: l.t(T::size).into(), options: vec![(l.t(T::small).into(), Act::Size(0), s < 13.5), (l.t(T::normal).into(), Act::Size(1), (13.5..15.0).contains(&s)), (l.t(T::large).into(), Act::Size(2), s >= 15.0)] });
+                v
+            }
+            Card::Menu { id, .. } => {
+                let Some(s) = self.session(id) else { return vec![] };
+                let (agent, direct) = (s.pane.agent.is_some(), s.direct);
+                let big = self.big();
+                let mut v = vec![item(icons::SPLIT_RIGHT, l.t(T::beside), Act::NewAt(id.clone(), 0)), item(icons::SPLIT_BELOW, l.t(T::below), Act::NewAt(id.clone(), 1))];
+                if !(big.len() == 1 && big[0] == *id) {
+                    v.push(item(icons::SINGLE, l.t(T::only), Act::Only(id.clone())));
+                }
+                if big.len() < self.order.len() {
+                    v.push(item(icons::GRID, l.t(T::all), Act::All));
+                }
+                if big.contains(id) && self.order.len() > 1 {
+                    v.push(item(icons::AWAY, l.t(T::away), Act::Away(id.clone())));
+                }
+                if agent {
+                    v.push(item(icons::TERMINAL, l.t(if direct { T::field } else { T::direct }), Act::Direct(id.clone())));
+                }
+                v.push(item(icons::X, l.t(T::close), Act::AskClose(id.clone())));
+                v
+            }
+            Card::Sure { id, .. } => vec![Row::Title(l.t(T::close_sure).into()), item(icons::X, l.t(T::close), Act::Close(id.clone()))],
+        }
+    }
+
+    fn paint_card(&mut self) {
+        let Some(card) = self.card.clone() else { return };
+        let rows = self.card_rows(&card);
+        if rows.is_empty() {
+            self.card = None;
+            return;
+        }
+        let w = if matches!(card, Card::Settings | Card::Limits | Card::New { .. }) { 380f32 } else { 316.0 }.min(self.w - 24.0);
+        let inner = w - 44.0;
+        let mut hs = vec![];
+        for r in &rows {
+            hs.push(match r {
+                Row::Title(t) if t.is_empty() => 10.0,
+                Row::Title(_) => 38.0,
+                Row::Note(t) => 12.0 + 19.0 * self.t.wrap(&self.b, t, inner, 13.0, 420).len() as f32,
+                Row::Item { sub, .. } if !sub.is_empty() => 52.0,
+                Row::Item { .. } | Row::Switch { .. } | Row::Choice { .. } => 46.0,
+                Row::Service(l) => 44.0 + 24.0 * l.bars.len() as f32,
+            });
+        }
+        let h = (hs.iter().sum::<f32>() + 16.0).min(self.h - 24.0);
+        let tools = self.tools.goal();
+        let (x, y, up) = match &card {
+            Card::Plus | Card::Sources => (self.field.now().x, self.field.now().y - 10.0 - h, true),
+            Card::New { at: Some((id, _)), .. } => {
+                let r = self.session(id).map_or(self.stage, |s| s.r.now());
+                (r.cx() - w / 2.0, r.cy() - h / 2.0, true)
+            }
+            Card::Limits | Card::Settings | Card::New { .. } if self.narrow() => (tools.right() - w, tools.bottom() + 10.0, false),
+            Card::Limits | Card::Settings | Card::New { .. } => (tools.right() - w, tools.y - 10.0 - h, true),
+            Card::Menu { x, y, .. } | Card::Sure { x, y, .. } => (*x, *y, false),
+        };
+        let r = Rect::new(x.clamp(12.0, (self.w - w - 12.0).max(12.0)), y.clamp(12.0, (self.h - h - 12.0).max(12.0)), w, h);
+        self.card_r = r;
+        let o = self.card_o.x;
+        let r = Rect { y: r.y + (1.0 - o) * if up { 14.0 } else { -12.0 }, ..r };
+        self.b.free(self.w, self.h);
+        self.b.alpha = o.clamp(0.0, 1.0);
+        self.b.halo(r, 22.0, 34.0, rgb(0, 0.8), -1.0, 0.0);
+        self.b.framed(r, 22.0, rgb(0x0f1016, 1.0), white(0.11), 1.0);
+        self.b.lit(r, 22.0, r.w / 2.0, r.w * 0.5, 8.0, 1.0, rgb(0x78b0ff, 0.6 * self.cfg.glow), rgb(0x78b0ff, 0.3 * self.cfg.glow), 0.5, 0.8);
+        self.hot(r, Act::Nothing);
+        self.b.clip = r.inset(1.0);
+        let mut y = r.y + 8.0;
+        for (row, h) in rows.into_iter().zip(hs) {
+            self.card_row(row, Rect::new(r.x + 8.0, y, r.w - 16.0, h));
+            y += h;
+        }
+        self.b.free(self.w, self.h);
+        self.b.alpha = 1.0;
+    }
+
+    fn card_row(&mut self, row: Row, r: Rect) {
+        let left = r.x + 14.0;
+        match row {
+            Row::Title(t) if t.is_empty() => self.b.boxed(Rect::new(left, r.cy(), r.w - 28.0, 1.0), 0.0, white(0.08)),
+            Row::Title(t) => {
+                self.txt(left, r.y + 22.0, &t, 14.0, 600, T3);
+            }
+            Row::Note(t) => {
+                for (i, l) in self.t.wrap(&self.b, &t, r.w - 28.0, 13.0, 420).iter().enumerate() {
+                    self.txt(left, r.y + 10.0 + 19.0 * i as f32, l, 13.0, 420, T2);
+                }
+            }
+            Row::Item { icon, logo, text, sub, right, tick, act } => {
+                let k = self.warm(&act);
+                self.b.boxed(r, 16.0, white(0.08 * k));
+                let ink = mix(T2, T1, k);
+                let mut x = left;
+                if let Some(i) = icon {
+                    self.icon(x + 9.0, r.cy(), i, 17.0, 1.9, ink);
+                    x += 30.0;
+                } else if let Some(l) = logo {
+                    if l.is_empty() {
+                        self.mid(x + 9.0, r.cy(), &text.chars().take(1).collect::<String>(), 14.0, 700, ink);
+                    } else {
+                        self.icon(x + 9.0, r.cy(), l, 15.0, 0.0, ink);
+                    }
+                    x += 30.0;
+                }
+                let room = r.right() - x - 44.0;
+                if sub.is_empty() {
+                    let t = self.t.fit(&self.b, &text, room, 15.0, 420);
+                    self.txt(x, r.cy(), &t, 15.0, 420, if tick { T1 } else { ink });
+                } else {
+                    let t = self.t.fit(&self.b, &text, room, 15.0, 600);
+                    self.txt(x, r.cy() - 9.0, &t, 15.0, 600, mix(TX, T1, k));
+                    let t = self.t.fit(&self.b, &sub, room, 13.0, 420);
+                    self.txt(x, r.cy() + 10.0, &t, 13.0, 420, T3);
+                }
+                if tick {
+                    self.icon(r.right() - 20.0, r.cy(), icons::CHECK, 17.0, 2.4, rgb(0x2f80ff, 1.0));
+                } else if !right.is_empty() {
+                    let w = self.t.width(&self.b, &right, 13.0, 420);
+                    self.txt(r.right() - 14.0 - w, r.cy(), &right, 13.0, 420, T3);
+                }
+                self.hot(r, act);
+            }
+            Row::Switch { logo, text, on, act } => {
+                let mut x = left;
+                if let Some(l) = logo {
+                    self.icon(x + 8.0, r.cy(), l, 15.0, 0.0, T2);
+                    x += 28.0;
+                }
+                self.txt(x, r.cy(), &text, 15.0, 420, TX);
+                let mut hs = std::collections::hash_map::DefaultHasher::new();
+                format!("switch{act:?}").hash(&mut hs);
+                let s = self.slide.entry(hs.finish()).or_insert((Spring::unit(on as u8 as f32, 380.0, 0.75), Spring::unit(0.0, 1.0, 1.0)));
+                if s.0.t != on as u8 as f32 {
+                    s.0.t = on as u8 as f32;
+                    self.awake = true;
+                }
+                let k = s.0.x;
+                let b = Rect::new(r.right() - 60.0, r.cy() - 14.0, 46.0, 28.0);
+                self.b.halo(b, 14.0, 8.0, rgb(0x1e68ff, 0.6 * k.clamp(0.0, 1.0) * self.cfg.glow), -1.0, 0.0);
+                self.b.framed(b, 14.0, mix(white(0.14), BLUE, k), rgb(0x7db4ff, k.clamp(0.0, 1.0)), 1.0);
+                self.b.boxed(Rect::new(b.x + 3.0 + 18.0 * k, b.y + 3.0, 22.0, 22.0), 11.0, T1);
+                self.hot(r, act);
+            }
+            Row::Choice { text, options } => {
+                self.txt(left, r.cy(), &text, 15.0, 420, TX);
+                let key = text.clone();
+                self.choice(options, r.right() - 8.0, r.cy(), 34.0, 14.0, &key);
+            }
+            Row::Service(l) => {
+                let y = r.y + 20.0;
+                let mut x = left;
+                if let Some(p) = l.logo() {
+                    self.icon(x + 8.0, y, p, 15.0, 0.0, T2);
+                    x += 26.0;
+                }
+                self.txt(x, y, &l.name, 15.0, 650, T1);
+                if let Some(m) = &l.money {
+                    let t = format!("{m} {}", self.lang.t(T::left));
+                    let w = self.t.width(&self.b, &t, 15.0, 650);
+                    self.txt(r.right() - 14.0 - w, y, &t, 15.0, 650, T1);
+                }
+                for (i, (name, p, when)) in l.bars.iter().enumerate() {
+                    let y = r.y + 48.0 + 24.0 * i as f32;
+                    let full = *p >= 80;
+                    self.txt(left, y, name, 14.0, 420, T3);
+                    let (a, b) = (left + 66.0, r.right() - 14.0 - 146.0);
+                    let c = Rect::new(a, y - 2.5, b - a, 5.0);
+                    self.b.boxed(c, 2.5, white(0.12));
+                    self.b.boxed(Rect { w: c.w * (*p).min(100) as f32 / 100.0, ..c }, 2.5, if full { rgb(0xff5148, 1.0) } else { rgb(0x3d8bff, 1.0) });
+                    let t = format!("{p} %");
+                    let w = self.t.width(&self.b, &t, 14.0, 600);
+                    self.txt(b + 54.0 - w, y, &t, 14.0, 600, if full { rgb(0xff8a83, 1.0) } else { T1 });
+                    let when = self.t.fit(&self.b, when, 86.0, 14.0, 420);
+                    let w = self.t.width(&self.b, &when, 14.0, 420);
+                    self.txt(r.right() - 14.0 - w, y, &when, 14.0, 420, T3);
+                }
+            }
+        }
+    }
+
+    // ── On top ──
+
+    fn paint_view(&mut self) {
+        let Some(v) = &self.view else { return };
+        let (r, o, path) = (v.r.now(), v.o.x.clamp(0.0, 1.0), v.path.clone());
+        let Some(tex) = self.pics.get(&path).and_then(|p| p.as_ref()).map(|p| p.tex) else { return };
+        let all = Rect::new(0.0, 0.0, self.w, self.h);
+        self.b.boxed(all, 0.0, rgb(0, 0.97 * o));
+        self.hot(all, Act::ViewClose);
+        self.b.picture(r, 12.0 + 4.0 * o, tex, 1.0, [0.0, 0.0, 1.0, 1.0]);
+        self.b.alpha = o;
+        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into());
+        let name = self.t.fit(&self.b, &name, self.w * 0.34, 15.0, 420);
+        let (a, b) = (self.lang.t(T::insert), self.lang.t(T::change));
+        let (nw, aw, bw) = (self.t.width(&self.b, &name, 15.0, 420), self.t.width(&self.b, a, 15.0, 600) + 28.0, self.t.width(&self.b, b, 15.0, 600) + 28.0);
+        let w = 20.0 + nw + 14.0 + aw + bw + 44.0;
+        let bar = Rect::new((self.w - w) / 2.0, self.h - 72.0, w, 48.0);
+        self.b.framed(bar, 24.0, rgb(0x18181c, 0.94), white(0.09), 1.0);
+        self.hot(bar, Act::Nothing);
+        self.txt(bar.x + 20.0, bar.cy(), &name, 15.0, 420, T2);
+        let mut x = bar.x + 34.0 + nw;
+        for (t, w, act) in [(a, aw, Act::ViewInsert), (b, bw, Act::ViewChange)] {
+            let k = self.warm(&act);
+            let r = Rect::new(x, bar.cy() - 18.0, w, 36.0);
+            self.b.boxed(r, 18.0, white(0.12 * k));
+            self.mid(r.cx(), r.cy(), t, 15.0, 600, T1);
+            self.hot(r, act);
+            x += w;
+        }
+        self.round(x + 19.0, bar.cy(), 36.0, icons::X, 16.0, Act::ViewClose);
+        self.b.alpha = 1.0;
+    }
+
+    fn paint_ghost(&mut self) {
+        let Some(g) = &self.ghost else { return };
+        let (x, y) = (g.x.x, g.y.x);
+        if let Some(p) = g.path.clone() {
+            if let Some((tex, k)) = self.pics.get(&p).and_then(|p| p.as_ref()).map(|p| (p.tex, p.w / p.h)) {
+                self.b.picture(Rect::new(x - 75.0, y - 75.0 / k, 150.0, 150.0 / k), 12.0, tex, 0.95, [0.0, 0.0, 1.0, 1.0]);
+            }
+        } else if let Some(s) = g.id.clone().and_then(|i| self.at(&i)) {
+            let (name, logo) = (self.sessions[s].name.clone(), self.sessions[s].pane.agent.as_deref().and_then(icons::logo));
+            let name = self.t.fit(&self.b, &name, 260.0, 15.0, 650);
+            let w = self.t.width(&self.b, &name, 15.0, 650) + if logo.is_some() { 61.0 } else { 36.0 };
+            let r = Rect::new(x - w / 2.0, y - 22.0, w, 44.0);
+            self.b.halo(r, 22.0, 20.0, rgb(0, 0.7), -1.0, 0.0);
+            self.b.framed(r, 22.0, rgb(0x24242a, 0.96), white(0.12), 1.0);
+            let mut tx = r.x + 18.0;
+            if let Some(l) = logo {
+                self.icon(tx + 7.5, r.cy(), l, 15.0, 0.0, T1);
+                tx += 25.0;
+            }
+            self.txt(tx, r.cy(), &name, 15.0, 650, T1);
+        }
+    }
+
+    pub fn pointer(&self) -> winit::window::CursorIcon {
+        use winit::window::CursorIcon as C;
+        match (&self.drag, &self.hover) {
+            (Drag::Pane { .. } | Drag::Shot { .. }, _) => C::Grabbing,
+            (Drag::Divider { d, .. }, _) => if d.across { C::ColResize } else { C::RowResize },
+            (_, Some(Act::Divider(i))) => if self.dividers.get(*i).is_some_and(|d| d.across) { C::ColResize } else { C::RowResize },
+            (_, Some(Act::Field | Act::Body(_))) => C::Text,
+            _ => C::Default,
+        }
+    }
+}
