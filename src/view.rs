@@ -89,7 +89,7 @@ impl App {
             let r = self.place.now();
             self.b.alpha = self.place_o.x;
             self.b.halo(r, 22.0, 20.0, rgb(0x1e68ff, 0.5), -1.0, 0.0);
-            self.b.lit(r, 22.0, r.w / 2.0, r.w * 0.7, r.h * 0.6, 0.0, rgb(0x1e68ff, 0.34), rgb(0x1446ff, 0.1), 0.6, 0.9);
+            self.b.lit(r, 22.0, r.w / 2.0, r.w * 0.7, r.h * 0.6, 0.0, rgb(0x1e68ff, 0.34), rgb(0x1446ff, 0.14), 0.5, 0.75);
             self.b.framed(r, 22.0, CLEAR, rgb(0x5b9dff, 1.0), 1.5);
             self.b.alpha = 1.0;
         }
@@ -525,7 +525,7 @@ impl App {
                 }
                 None => {
                     let x = ((self.now / 1.6).fract() as f32 * 1.8 - 0.4) * w;
-                    self.b.lit(at, round, x, w * 0.5, h * 1.4, 0.0, rgb(0x3c82ff, 0.5), rgb(0x1e50ff, 0.12), 0.6, 0.9);
+                    self.b.lit(at, round, x, w * 0.5, h * 1.4, 0.0, rgb(0x3c82ff, 0.5), rgb(0x1e50ff, 0.2), 0.45, 0.7);
                 }
             }
             self.b.framed(at, round, CLEAR, white(0.1), 1.0);

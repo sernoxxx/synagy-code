@@ -285,7 +285,8 @@ impl Screen {
             let text = self.line(r);
             let numbered = text.trim_start_matches(['›', ' ']).starts_with(|c: char| c.is_ascii_digit());
             if !numbered && empty(r, &['›']) {
-                return Some((r, last + 1));
+                let ruled = r > 0 && rule(self.row(r - 1));
+                return Some((r - ruled as usize, last + 1));
             }
         }
         // A bar on the left that ends in a corner.
