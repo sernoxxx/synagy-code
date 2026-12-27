@@ -570,4 +570,15 @@ mod tests {
         }
         let _ = std::fs::remove_file(file);
     }
+
+    /// Loads half a gigabyte: SCODE_TEST_WAV=speech.wav cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn the_engine_on_this_computer_hears() {
+        let Some(wav) = std::env::var_os("SCODE_TEST_WAV") else { return };
+        if !installed() {
+            fetch(&data().join("voice").join("new"), &AtomicBool::new(false), &|_| {}).unwrap();
+        }
+        assert!(matches!(local(Path::new(&wav)), Ok(t) if t.split_whitespace().count() > 3));
+    }
 }
