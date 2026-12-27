@@ -296,9 +296,9 @@ npm run dev' && pwd -P >| /tmp/claude-1-cwd"#;
     }
 
     #[test]
-    #[cfg(unix)]
     fn sees_running_children() {
-        let mut c = std::process::Command::new("bash").args(["-c", "sleep 20; echo ä"]).spawn().unwrap();
+        let (shell, how, what) = if cfg!(windows) { ("cmd", "/c", "ping -n 20 127.0.0.1") } else { ("bash", "-c", "sleep 20; echo ä") };
+        let mut c = std::process::Command::new(shell).args([how, what]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let (me, all) = (std::process::id() as i32, table());
         // As if both had begun long ago.
         let up = uptime() + 10.0;
@@ -307,7 +307,8 @@ npm run dev' && pwd -P >| /tmp/claude-1-cwd"#;
         let runs = under(me, "claude", &all, up, 0.0);
         let _ = c.kill();
         let _ = c.wait();
-        assert!(runs.iter().any(|r| r.text == "sleep 20; echo ä" && r.pid == c.id() as i32));
+        assert!(runs.iter().any(|r| r.text == what && r.pid == c.id() as i32));
+        #[cfg(unix)]
         assert!(list::stat("7 (a) b) Z 1 2").is_none());
     }
 }

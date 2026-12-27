@@ -93,6 +93,18 @@ impl Main {
             attr = WindowAttributesExtX11::with_name(attr, "synagy-code", "synagy-code");
         }
         #[cfg(windows)]
+        {
+            attr = attr.with_theme(Some(winit::window::Theme::Dark));
+            // Windows does not make it smaller by itself where the screen has no room for it.
+            if let Some(m) = el.primary_monitor() {
+                let (room, scale) = (m.size(), m.scale_factor());
+                let fit = |want: f64, room: u32, bars: f64| (want * scale).min(room as f64 - bars * scale).max(320.0 * scale) as u32;
+                let size = PhysicalSize::new(fit(1440.0, room.width, 40.0), fit(900.0, room.height, 120.0));
+                let (x, y) = (room.width.saturating_sub(size.width) / 2, room.height.saturating_sub(size.height) / 4);
+                attr = attr.with_inner_size(size).with_position(PhysicalPosition::new(m.position().x + x as i32, m.position().y + y as i32));
+            }
+        }
+        #[cfg(windows)]
         if let Some(i) = image::load_from_memory(os::ICON).ok().and_then(|i| winit::window::Icon::from_rgba(i.to_rgba8().into_raw(), i.width(), i.height()).ok()) {
             attr = attr.with_window_icon(Some(i));
         }

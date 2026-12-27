@@ -1,0 +1,13 @@
+{
+	"name": "synagy-code-site",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "node build.mjs",
+		"dev": "node build.mjs --serve"
+	},
+	"devDependencies": {
+		"esbuild": "^0.27.0",
+		"three": "0.188.0"
+	}
+}
