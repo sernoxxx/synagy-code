@@ -25,6 +25,7 @@ use crate::theme::Tint;
 use crate::tree::{self, Divider, Node, Side};
 use crate::update::{self, News};
 use crate::voice::{self, Fail, Rec, Voice};
+use crate::web::{self, Mouse, Web};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -150,6 +151,14 @@ pub enum Act {
     Only(String),
     All,
     Direct(String),
+    /// Opens the break, or one of its sites.
+    Pause,
+    Site(usize),
+    /// Its page, where the mouse belongs to the site.
+    Web,
+    WebBack,
+    Hush,
+    SignIn,
     Voice,
     VoiceUse(&'static str),
     KeyPage(&'static str),
@@ -183,6 +192,7 @@ pub enum Drag {
     Side { x: f32, side: f32 },
     Shade(bool),
     Select,
+    Web,
     Field,
     Slide(Slide),
     Lever,
@@ -211,6 +221,22 @@ pub struct Pic {
     pub tex: u64,
     pub w: f32,
     pub h: f32,
+}
+
+/// The break: the browser, the site, and the picture that it shows.
+pub struct Pause {
+    web: Web,
+    pub site: usize,
+    pub tex: u64,
+    /// Its height for its width.
+    pub shape: f32,
+    /// The user signs in in a window of the browser.
+    pub signing: bool,
+}
+impl Pause {
+    pub fn quiet(&self) -> bool {
+        self.web.quiet
+    }
 }
 
 /// Selected terminal text: session, and two ends as (row, column).
@@ -358,6 +384,7 @@ pub struct App {
     pub awake: bool,
     pub window_focus: bool,
     pub voice: Voice,
+    pub pause: Option<Pause>,
     pub level: Spring,
     /// The download of the local speech model: percent, and how to stop it.
     pub loading: Option<(u8, Arc<AtomicBool>)>,
@@ -491,6 +518,7 @@ impl App {
             awake: true,
             window_focus: true,
             voice: Voice::Off,
+            pause: None,
             level: Spring::unit(0.0, 420.0, 1.0),
             loading: None,
             news: None,
@@ -645,8 +673,89 @@ impl App {
         self.known && self.sessions.iter().all(|s| s.role != Role::Big || (!s.fresh && s.screen.rows > 0))
     }
 
-    fn panes(&mut self, list: Vec<Pane>) {
+    /// The page of the break inside of its session.
+    pub fn page(&self, r: &Rect) -> Rect {
+        Rect::new(r.x + 10.0, r.y + HEAD - 4.0, r.w - 20.0, r.h - HEAD - 6.0)
+    }
+    /// How many of its own points the page has for one of the window. A narrow one shows it smaller instead of cut off.
+    fn page_scale(&self, r: &Rect) -> f32 {
+        (500.0 / r.w.max(1.0)).max(1.0)
+    }
+    fn page_size(&self, r: &Rect) -> web::Size {
+        let k = self.page_scale(r);
+        ((r.w * k) as u32, (r.h * k) as u32, self.scale / k)
+    }
+    /// Where the mouse is on the page.
+    fn on_page(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let r = self.page(&self.session(web::ID)?.r.now());
+        let k = self.page_scale(&r);
+        Some(((x - r.x) * k, (y - r.y) * k))
+    }
+    fn open_pause(&mut self) {
+        let at = match self.card.take() {
+            Some(Card::New { at, .. }) => at,
+            _ => None,
+        };
+        if self.pause.is_some() {
+            return self.go(web::ID);
+        }
+        if !web::there() {
+            return self.say(T::pause_needs, 5.0);
+        }
+        self.gen += 1;
+        let size = self.page_size(&self.page(&self.stage));
+        match Web::open(web::SITES[0].url, size, self.scale, false, self.gen, self.send.clone()) {
+            Ok(web) => self.pause = Some(Pause { web, site: 0, tex: 0, shape: 1.0, signing: false }),
+            Err(e) => return self.message(Msg::Note(e)),
+        }
+        self.want = Some((web::ID.into(), at));
+        self.again();
+    }
+    fn end_pause(&mut self) {
+        if let Some(p) = self.pause.take() {
+            self.g.forget(p.tex);
+        }
+        self.again();
+    }
+    /// Takes the break into the list of sessions, or out of it.
+    fn again(&mut self) {
+        let l = self.sessions.iter().filter(|s| !s.gone && s.id() != web::ID).map(|s| s.pane.clone()).collect();
+        self.panes(l);
+    }
+    fn on_break(&mut self, gen: u64, n: web::News) {
+        let (send, next) = (self.send.clone(), self.gen + 1);
+        let Some(p) = self.pause.as_mut().filter(|p| p.web.gen == gen) else { return };
+        match n {
+            web::News::Picture => {
+                if let Some(i) = p.web.picture() {
+                    p.tex = self.g.film(p.tex, i.w, i.h, &i.rgba);
+                    p.shape = i.h as f32 / i.w.max(1) as f32;
+                }
+            }
+            web::News::At(url) => p.web.url = url,
+            web::News::SignedIn => {
+                self.gen = next;
+                match Web::open(&p.web.url.clone(), p.web.size(), self.scale, p.web.quiet, next, send) {
+                    Ok(w) => (p.web, p.signing) = (w, false),
+                    Err(e) => {
+                        self.end_pause();
+                        self.message(Msg::Note(e));
+                    }
+                }
+            }
+            web::News::Over if p.signing => {}
+            web::News::Over => {
+                self.end_pause();
+                self.say(T::pause_over, 5.0);
+            }
+        }
+    }
+
+    fn panes(&mut self, mut list: Vec<Pane>) {
         self.offline = None;
+        if let Some(p) = &self.pause {
+            list.push(Pane { id: web::ID.into(), title: web::SITES[p.site].name.into(), ..Default::default() });
+        }
         let ids: Vec<String> = list.iter().map(|p| p.id.clone()).collect();
         let mut old: Vec<Session> = std::mem::take(&mut self.sessions);
         let before: Vec<String> = old.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
@@ -1023,6 +1132,13 @@ impl App {
             s.role = role;
             s.m.t = (role == Role::Small) as u8 as f32;
             s.o.t = if dragged.as_deref() == Some(id.as_str()) { 0.35 } else { 1.0 };
+            if id == web::ID {
+                let size = self.page_size(&self.page(&r));
+                if let Some(p) = &mut self.pause {
+                    p.web.resize(size);
+                }
+                continue;
+            }
             if role == Role::Small {
                 s.live = None;
                 continue;
@@ -1054,7 +1170,7 @@ impl App {
             }
         }
         self.sessions = ss;
-        *self.small_list.lock().unwrap() = self.sessions.iter().filter(|s| s.role != Role::Big && !s.gone).map(|s| (s.id().to_string(), s.busy())).collect();
+        *self.small_list.lock().unwrap() = self.sessions.iter().filter(|s| s.role != Role::Big && !s.gone && s.id() != web::ID).map(|s| (s.id().to_string(), s.busy())).collect();
         self.place_field(snap);
         self.ask_id = self.sessions.iter().find(|s| s.asks() && s.role == Role::Small && !s.gone).map(|s| s.id().to_string());
         self.wake();
@@ -1756,6 +1872,7 @@ impl App {
                 self.fold();
                 self.arrange(false);
             }
+            Msg::Break(gen, n) => self.on_break(gen, n),
             Msg::Attach(p) => self.attach(p),
             Msg::Made(n, r) => {
                 let ok = r.as_ref().ok().cloned();
@@ -1980,7 +2097,37 @@ impl App {
                 self.card = None;
                 self.away(&id)
             }
+            // Nothing in there gets lost.
+            Act::AskClose(id) | Act::Close(id) if id == web::ID => {
+                self.card = None;
+                self.end_pause();
+            }
             Act::AskClose(id) => self.open(Card::Sure { id, x, y }),
+            Act::Pause => self.open_pause(),
+            Act::Site(i) if web::SITES[i].outside => browse(web::SITES[i].url),
+            Act::Site(i) => {
+                if let Some(p) = &mut self.pause {
+                    p.site = i;
+                    p.web.go(web::SITES[i].url);
+                }
+                self.again();
+            }
+            Act::WebBack => {
+                if let Some(p) = &self.pause {
+                    p.web.back();
+                }
+            }
+            Act::Hush => {
+                if let Some(p) = &mut self.pause {
+                    p.web.hush(!p.web.quiet);
+                }
+            }
+            Act::SignIn => {
+                if let Some(p) = self.pause.as_mut().filter(|p| !p.signing) {
+                    p.signing = true;
+                    p.web.sign_in(self.send.clone());
+                }
+            }
             Act::Runs(id) => self.toggle(Card::Runs { id, x, y }),
             Act::Models(id) => {
                 self.find.clear();
@@ -2076,6 +2223,7 @@ impl App {
                 self.save();
             }
             Act::All => self.all(),
+            Act::Direct(id) if id == web::ID => self.card = None,
             Act::Direct(id) => {
                 self.card = None;
                 if let Some(i) = self.at(&id) {
@@ -2192,6 +2340,10 @@ impl App {
     pub fn moved(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
         self.wake();
+        let web = matches!(self.drag, Drag::Web) || matches!(self.drag, Drag::None) && self.card.is_none() && self.hit(x, y) == Some(Act::Web);
+        if let (true, Some((x, y)), Some(p)) = (web, self.on_page(x, y), &mut self.pause) {
+            p.web.mouse(Mouse::Move, x, y);
+        }
         match &self.drag {
             Drag::Press { act, x: x0, y: y0, right } if (x - x0).hypot(y - y0) > 5.0 => {
                 let (act, right, x0, y0) = (act.clone(), *right, *x0, *y0);
@@ -2413,6 +2565,16 @@ impl App {
                     }
                     return;
                 }
+                Act::Web => {
+                    self.focus_on_and_place(web::ID);
+                    let n = self.clicked.3;
+                    if let (Some((x, y)), Some(p)) = (self.on_page(x, y), &mut self.pause) {
+                        p.web.mouse(Mouse::Down(n), x, y);
+                        self.drag = Drag::Web;
+                    }
+                    return;
+                }
+                Act::Body(id) if id == web::ID => return self.focus_on_and_place(web::ID),
                 Act::Body(id) => {
                     let id = id.clone();
                     self.focus_on_and_place(&id);
@@ -2497,6 +2659,12 @@ impl App {
                 self.arrange(false);
                 self.save();
             }
+            Drag::Web => {
+                let n = self.clicked.3;
+                if let (Some((x, y)), Some(p)) = (self.on_page(x, y), &mut self.pause) {
+                    p.web.mouse(Mouse::Up(n), x, y);
+                }
+            }
             Drag::Select => {
                 if let Some(s) = &mut self.select {
                     s.done = true;
@@ -2575,6 +2743,12 @@ impl App {
             // A wheel glides from notch to notch, a touchpad is followed at once.
             if lines { s.t -= dy * 64.0 } else { s.snap(s.t - dy) }
             return self.wake();
+        }
+        if self.hit(x, y) == Some(Act::Web) {
+            if let (Some((x, y)), Some(p)) = (self.on_page(x, y), &self.pause) {
+                p.web.scroll(x, y, 0.0, -dy * if lines { 120.0 } else { 1.0 });
+            }
+            return;
         }
         let (_, _, ch, _) = self.cell(false);
         self.wheel += if lines { dy * 3.0 } else { dy / (ch / self.scale) };
@@ -2726,6 +2900,13 @@ impl App {
         if ctrl && letter == Some('v') && (shift || !raw) {
             return self.paste();
         }
+        if f.id() == web::ID {
+            if let (Some((name, code, own)), Some(p)) = (web::named(key), &self.pause) {
+                let held = alt as u8 | (ctrl as u8) << 1 | (shift as u8) << 3;
+                p.web.key(&name, code, if ctrl || alt { None } else { text.filter(|t| !t.chars().any(char::is_control)).map(String::from).or(own) }.as_deref(), held);
+            }
+            return;
+        }
         if raw {
             if let Some(mut b) = keys::bytes(key, text, m) {
                 self.select = None;
@@ -2746,12 +2927,15 @@ impl App {
 
     /// Opens the terminal of the focused session again if it was closed.
     fn revive(&mut self) {
-        if self.focused().is_some_and(|s| s.live.is_none() && s.role == Role::Big) {
+        if self.focused().is_some_and(|s| s.id() != web::ID && s.live.is_none() && s.role == Role::Big) {
             self.arrange(false);
         }
     }
 
     fn typing(&mut self, b: &[u8]) {
+        if let Some(p) = self.pause.as_ref().filter(|_| self.focus.as_deref() == Some(web::ID)) {
+            return p.web.text(&String::from_utf8_lossy(b));
+        }
         self.revive();
         let now = self.now;
         if let Some(s) = self.focused_mut().filter(|_| b == [0x1b] || b == [3]) {

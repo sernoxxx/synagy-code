@@ -202,7 +202,7 @@ impl Session {
             let dull = ["claude", "claude code", "codex", "gemini", "antigravity", "opencode", "bash", "zsh", "fish"];
             l.len() > 2 && !dull.contains(&l.as_str()) && !l.contains('~') && !l.contains(os::SEPARATORS) && l != folder.to_lowercase()
         };
-        self.name = if p.agent.is_some() && own(&p.title) { p.title.trim().to_string() } else { folder.clone() };
+        self.name = if p.id == crate::web::ID { p.title.clone() } else if p.agent.is_some() && own(&p.title) { p.title.trim().to_string() } else { folder.clone() };
         let changed = p.status != self.pane.status || p.agent != self.pane.agent;
         if p.status != self.pane.status {
             if self.pane.status == Status::Blocked {
@@ -332,6 +332,9 @@ impl Session {
         }
     }
     pub fn state(&self, l: Lang) -> String {
+        if self.id() == crate::web::ID {
+            return String::new();
+        }
         match self.status() {
             Status::Blocked => l.t(T::asks).into(),
             Status::Done => l.t(T::done).into(),

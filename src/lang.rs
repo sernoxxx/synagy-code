@@ -30,6 +30,11 @@ words! {
     working: "Working", "Arbeitet";
     asks: "Asks you something", "Fragt dich etwas";
     shell: "Terminal", "Terminal";
+    pause: "Dopamine break", "Dopaminpause";
+    pause_needs: "The break needs Chrome, Edge, Brave or Chromium", "Die Pause braucht Chrome, Edge, Brave oder Chromium";
+    pause_sign: "Sign in", "Anmelden";
+    pause_signing: "Sign in in the browser window, then close it", "Melde dich im Browserfenster an und schließ es dann";
+    pause_over: "The browser of the break has ended", "Der Browser der Pause wurde beendet";
     edits: "Editing", "Ändert";
     reads: "Reading", "Liest";
     searches: "Searching", "Sucht";

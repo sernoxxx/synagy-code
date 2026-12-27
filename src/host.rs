@@ -88,6 +88,8 @@ pub enum Msg {
     /// The new version is installed and starts, or what went wrong.
     Built(Result<(), String>),
     Note(String),
+    /// Something from the browser of the break, by its number.
+    Break(u64, crate::web::News),
     /// A notification was clicked: its session, and what lets this window come to the front.
     Open(String, String),
 }

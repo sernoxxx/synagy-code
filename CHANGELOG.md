@@ -5,6 +5,7 @@
 - Synagy Code runs on macOS, on Apple silicon and Intel.
 - It stands on its own: the sessions run in a server that is part of the program, and herdr is no longer needed. Sessions that are open in herdr stay there.
 - After a restart of the computer the sessions open again. Claude Code and Codex go on with the same conversation.
+- The dopamine break: YouTube Shorts, YouTube, TikTok and Instagram in a session of their own, with sound, mute and scrolling. It uses the browser that is installed, without a window and with a profile of its own.
 - `scode --stop` ends all sessions and the server.
 - The limits speak the language of the window, also when a command of your own prints them in another one.
 
