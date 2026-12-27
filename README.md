@@ -1,6 +1,6 @@
 # Synagy Code
 
-One window for all your coding agents, on macOS, Linux and Windows. See it move on [code.synagy.org](https://code.synagy.org).
+One native window for all your coding agents: Claude Code, Codex, OpenCode, Antigravity, Hermes, and any other that runs in a terminal. Free and open source, for macOS, Linux and Windows. See it move on [code.synagy.org](https://code.synagy.org).
 
 https://github.com/user-attachments/assets/37e3ce82-38de-4678-b0e9-845b607f1752
 
