@@ -21,6 +21,10 @@ Your agents keep running in real terminals inside [herdr](https://herdr.dev). Sy
 - **Updates in place.** When there is a new version, a button shows up. One click, and the window changes into it while your agents keep running.
 - **Light.** One small program in Rust with one OpenGL shader. No browser inside, no background service.
 
+![Answer a question, swap two sessions, pull the gap, and have a message rewritten](docs/demo.webp)
+
+![The colour picker in the settings](docs/colours.png)
+
 ## Install
 
 You need Linux (Wayland or X11), [herdr](https://herdr.dev) 0.9.2 or newer and [Rust](https://rustup.rs).
