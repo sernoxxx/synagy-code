@@ -71,9 +71,14 @@ struct Fit {
     size: Size,
     window: Option<i64>,
     bars: i64,
-    /// How large the page was in the last picture, and whether somebody looks after it already.
+    /// How large the page was in the last picture.
     have: (i64, i64),
-    busy: bool,
+    /// When pictures were asked for, and whether none has come since. Pages that change their process lose them.
+    asked: Instant,
+    waits: bool,
+    /// The wrong height that was seen before. Only the same one twice in a row counts.
+    sure: Option<i64>,
+    over: bool,
 }
 
 pub struct Web {
@@ -184,14 +189,15 @@ impl Web {
         // As an app it has no bars of its own: the window is the page.
         c.arg("--app=data:text/html,").arg(format!("--window-size={},{}", size.0, size.1)).arg(format!("--force-device-scale-factor={scale}"));
         let child = Arc::new(Mutex::new(spawn(c, theirs, to).map_err(says)?));
-        let w = Self { gen, child, line: Arc::new(Mutex::new(ours)), page: Arc::default(), last: Arc::default(), n: Arc::new(AtomicU64::new(1)), url: url.into(), quiet, fit: Arc::new(Mutex::new(Fit { size, window: None, bars: 0, have: (0, 0), busy: false })), down: false };
+        let w = Self { gen, child, line: Arc::new(Mutex::new(ours)), page: Arc::default(), last: Arc::default(), n: Arc::new(AtomicU64::new(1)), url: url.into(), quiet, fit: Arc::new(Mutex::new(Fit { size, window: None, bars: 0, have: (0, 0), asked: Instant::now(), waits: false, sure: None, over: false })), down: false };
+        Self::keep(w.line.clone(), w.n.clone(), w.page.clone(), w.fit.clone());
         let (line, n, page, last, fit) = (w.line.clone(), w.n.clone(), w.page.clone(), w.last.clone(), w.fit.clone());
         let (url, script) = (w.url.clone(), SCRIPT.replace("QUIET", if quiet { "true" } else { "false" }));
         std::thread::spawn(move || {
             order(&line, &n, None, "Target.setDiscoverTargets", json!({"discover": true}));
             let mut from = BufReader::with_capacity(1 << 20, from);
             let mut b = vec![];
-            let mut target = String::new();
+            let (mut target, mut asked) = (String::new(), 0);
             loop {
                 b.clear();
                 if !matches!(from.read_until(0, &mut b), Ok(1..)) {
@@ -202,7 +208,12 @@ impl Web {
                 if let (Some(id), Some(page)) = (v["result"]["windowId"].as_i64(), &*page.lock().unwrap()) {
                     let mut f = fit.lock().unwrap();
                     f.window = Some(id);
-                    Self::shape(&line, &n, page, &f);
+                    Self::shape(&line, &n, page, &mut f);
+                }
+                if v["id"] == asked && !v["error"].is_null() {
+                    // The page can be there before its window is.
+                    std::thread::sleep(Duration::from_millis(100));
+                    asked = order(&line, &n, None, "Browser.getWindowForTarget", json!({"targetId": target}));
                 }
                 let p = v["params"].take();
                 match v["method"].as_str() {
@@ -221,7 +232,13 @@ impl Web {
                         tell("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": "dark"}]}));
                         tell("Page.navigate", json!({"url": url}));
                         *page.lock().unwrap() = Some(id);
-                        order(&line, &n, None, "Browser.getWindowForTarget", json!({"targetId": target}));
+                        asked = order(&line, &n, None, "Browser.getWindowForTarget", json!({"targetId": target}));
+                    }
+                    // A page in a process of its own shows nothing until something moves in it, unless it is asked.
+                    Some("Page.loadEventFired") => {
+                        if let Some(id) = &*page.lock().unwrap() {
+                            Self::shape(&line, &n, id, &mut fit.lock().unwrap());
+                        }
                     }
                     // The page itself, not a frame inside of it.
                     Some("Page.frameNavigated") if p["frame"]["parentId"].is_null() => send(Msg::Break(gen, News::At(p["frame"]["url"].as_str().unwrap_or("").into()))),
@@ -230,7 +247,8 @@ impl Web {
                         if let Some(id) = &*page.lock().unwrap() {
                             order(&line, &n, Some(id), "Page.screencastFrameAck", json!({"sessionId": p["sessionId"]}));
                             let m = |k: &str| p["metadata"][k].as_f64().unwrap_or(0.0).round() as i64;
-                            Self::check(&line, &n, id, &fit, (m("deviceWidth"), m("deviceHeight")));
+                            let mut f = fit.lock().unwrap();
+                            (f.have, f.waits) = ((m("deviceWidth"), m("deviceHeight")), false);
                         }
                         let Some(i) = p["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()).and_then(|d| image::load_from_memory(&d).ok()) else { continue };
                         let i = i.into_rgba8();
@@ -243,41 +261,50 @@ impl Web {
                     _ => {}
                 }
             }
+            fit.lock().unwrap().over = true;
             send(Msg::Break(gen, News::Over));
         });
         Ok(w)
     }
 
     /// Gives the page its size and asks for pictures of it.
-    fn shape(line: &Line, n: &AtomicU64, page: &str, fit: &Fit) {
+    fn shape(line: &Line, n: &AtomicU64, page: &str, fit: &mut Fit) {
         let ((w, h, scale), Some(window)) = (fit.size, fit.window) else { return };
         let px = |v: u32| (v as f32 * scale).round() as u32;
         order(line, n, None, "Browser.setWindowBounds", json!({"windowId": window, "bounds": {"width": w, "height": h as i64 + fit.bars}}));
+        // Starting again also brings a new picture where nothing moves.
+        order(line, n, Some(page), "Page.stopScreencast", json!({}));
         order(line, n, Some(page), "Page.startScreencast", json!({"format": "jpeg", "quality": 85, "maxWidth": px(w), "maxHeight": px(h), "everyNthFrame": 1}));
+        (fit.asked, fit.waits) = (Instant::now(), true);
     }
-    /// Looks whether the page stays smaller than it should be. Right after a change it still may be.
-    fn check(line: &Line, n: &Arc<AtomicU64>, page: &str, fit: &Arc<Mutex<Fit>>, have: (i64, i64)) {
-        let mut f = fit.lock().unwrap();
-        f.have = have;
-        if f.busy || have.1 == f.size.1 as i64 {
-            return;
-        }
-        f.busy = true;
-        let (line, n, page, fit, mut was) = (line.clone(), n.clone(), page.to_string(), fit.clone(), f.size);
+    /// Looks after the pictures: asks again where none comes, and makes room for the bars of the browser.
+    fn keep(line: Line, n: Arc<AtomicU64>, page: Arc<Mutex<Option<String>>>, fit: Arc<Mutex<Fit>>) {
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(100));
+            let page = page.lock().unwrap().clone();
             let mut f = fit.lock().unwrap();
-            if f.size != was {
-                was = f.size;
-                continue;
+            if f.over {
+                return;
             }
-            f.busy = false;
-            let less = f.size.1 as i64 - f.have.1;
-            if less != 0 && (0..=400).contains(&(f.bars + less)) {
-                f.bars += less;
-                Self::shape(&line, &n, &page, &f);
+            let (Some(page), false) = (page, f.window.is_none()) else { continue };
+            let (since, less) = (f.asked.elapsed().as_millis(), f.size.1 as i64 - f.have.1);
+            if f.waits {
+                if since > 700 {
+                    Self::shape(&line, &n, &page, &mut f);
+                }
+            } else if less == 0 {
+                f.sure = None;
+            } else if since > 250 {
+                if f.sure != Some(f.have.1) {
+                    f.sure = Some(f.have.1);
+                } else if (0..=400).contains(&(f.bars + less)) {
+                    f.bars += less;
+                    f.sure = None;
+                } else {
+                    continue;
+                }
+                Self::shape(&line, &n, &page, &mut f);
             }
-            return;
         });
     }
     fn tell(&self, method: &str, params: Value) {
@@ -290,14 +317,16 @@ impl Web {
         self.last.lock().unwrap().take()
     }
     pub fn resize(&mut self, size: Size) {
+        // In the same order as everywhere, so that nobody waits for each other.
+        let page = self.page.lock().unwrap();
         let mut f = self.fit.lock().unwrap();
         if f.size == size || size.0 < 50 || size.1 < 50 {
             return;
         }
         f.size = size;
-        if let Some(p) = &*self.page.lock().unwrap() {
-            order(&self.line, &self.n, Some(p), "Page.stopScreencast", json!({}));
-            Self::shape(&self.line, &self.n, p, &f);
+        f.sure = None;
+        if let Some(p) = &*page {
+            Self::shape(&self.line, &self.n, p, &mut f);
         }
     }
     pub fn size(&self) -> Size {
