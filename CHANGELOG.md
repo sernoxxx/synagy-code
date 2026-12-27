@@ -1,0 +1,30 @@
+# Changelog
+
+## 0.3.0
+
+- Prompt Boost: a model decides which messages need it, and a second one rewrites them, through a plan or an API key, with any model, effort and style.
+- Sounds for what matters: an agent is done, asks something, or runs into an error or a limit. Each one can be switched.
+- A colour picker, and own colours for each light, quiet text and all sixteen terminal colours.
+- The light of the text field stays with the text until it is sent or deleted.
+- The light behind the glass follows the mouse, as far and as fast as you like.
+- Pull the gap beside the small sessions to change their width.
+- Any model ID for each speech service.
+- A calmer look as the standard.
+
+## 0.2.0
+
+- Updates from inside the window, while the agents keep running. The herdr server starts in a scope of its own, so it no longer ends together with the terminal or the window.
+- The effort of an agent is a lever: pull it, click a level or turn the wheel.
+- Every surface is liquid glass that bends and blurs what lies behind it. A settings page turns it off or changes it.
+
+## 0.1.0
+
+The first version.
+
+- One session large on the stage, all others small and live beside it, one text field for all of them.
+- Speech input with a model on this computer, or with a key for OpenRouter, OpenAI, Groq or Deepgram.
+- Pick the model and the effort of an agent from the text field.
+- The commands an agent has running, and since when.
+- A settings window: colours, motion, own agents by name and command, and the limits of Claude, Codex, Gemini, OpenRouter, z.ai and Kimi.
+- Text selected in a terminal is copied right away.
+- Fixed: a crash when the session changed while a message was being written.

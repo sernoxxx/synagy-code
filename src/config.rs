@@ -186,7 +186,7 @@ pub struct Config {
     pub text: f32,
     /// Text that is selected with the mouse is copied right away.
     pub copy_on_select: bool,
-    /// A shell command that prints one limit per line, see the README.
+    /// A shell command that prints one limit per line, see docs/limits.md.
     pub limits_command: String,
     pub hidden_limits: Vec<String>,
     /// Plans to show the limits of: "claude", "codex", "gemini", "openrouter", "zai", "kimi".
