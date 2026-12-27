@@ -1,0 +1,31 @@
+<!-- {"title": "See Claude Code and Codex usage limits and context", "short": "Limits and context", "description": "Check the 5-hour and weekly limits of Claude Code and Codex, see how full the context is, and keep both in view with a status line or a window."} -->
+<p class="lead">Two things end a long task early: the limit of your plan and a full context. Both can be seen beforehand.</p>
+
+<h2>Ask in the session</h2>
+<p>In Claude Code, two commands answer it:</p>
+<ul>
+<li><code>/usage</code> shows how much of the 5-hour and the weekly limit is used, and when they start again. <code>/cost</code> is another name for the same command.</li>
+<li><code>/context</code> shows what fills the context: instructions, tools, files and the conversation.</li>
+</ul>
+<p>In Codex, <code>/status</code> shows the limits and the tokens of the session.</p>
+
+<h2>Keep it in view with a status line</h2>
+<p>Claude Code can show a line of your own below the input. It hands your command a JSON with the current numbers. This goes into <code>~/.claude/settings.json</code> and needs <code>jq</code>:</p>
+<pre><code>{
+  "statusLine": {
+    "type": "command",
+    "command": "jq -r '\"context \\(.context_window.used_percentage // 0)% · 5h \\(.rate_limits.five_hour.used_percentage // 0)% · week \\(.rate_limits.seven_day.used_percentage // 0)%\"'"
+  }
+}</code></pre>
+<p>The limits are only in there with a Claude plan, and only after the first answer of a session.</p>
+
+<h2>When the context gets full</h2>
+<ul>
+<li>Start a new session for a new task. That helps more than anything else.</li>
+<li><code>/compact</code> sums up the conversation so far. You can add what matters: <code>/compact keep the list of open bugs</code>.</li>
+<li>Large outputs fill it fastest. Let the agent search in a log instead of reading all of it.</li>
+</ul>
+
+<h2>Several plans at once</h2>
+<p>With Claude, Codex and a key for OpenRouter you would look in three places. Synagy Code shows them in one: the limits of Claude, Codex, Gemini, OpenRouter, z.ai and Kimi, with the time at which they start again. It asks the programs you are signed in to, so your sign-in stays there, and asking uses nothing of your plan.</p>
+<p>Every Claude Code and Codex session has a ring that shows how full its context is. It turns red at 80 %. The number comes from the files that these agents write on your computer anyway.</p>

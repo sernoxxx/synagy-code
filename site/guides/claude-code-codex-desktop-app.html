@@ -1,0 +1,25 @@
+<!-- {"title": "A desktop app for Claude Code and Codex: the options", "short": "Desktop apps compared", "description": "Official apps, browser-based wrappers, terminal multiplexers or a native window: what each way of running Claude Code and Codex is good at, on {{systems}}."} -->
+<p class="lead">Claude Code and Codex live in the terminal. That is fast, but there is no good view of five sessions, no pictures and no buttons. There are four ways to get a window around them, and each fits someone else.</p>
+
+<h2>The apps of the makers</h2>
+<p>Anthropic has Claude Code in its desktop app, and OpenAI has an app for Codex. They fit best if you use one of the two and nothing else. Neither of them runs the agents of the other.</p>
+
+<h2>Wrappers with a browser inside</h2>
+<p>Many open source tools show the agents in a web page, in a tab or packed with Electron or Tauri. They often have the most panels: file trees, diffs, access from your phone. In return a browser engine runs along, or a local web server.</p>
+
+<h2>Terminal multiplexers</h2>
+<p>tmux and the tools built on it stay in the terminal and also work over SSH. They need the least memory. You control them with the keyboard, and on Windows you usually need WSL.</p>
+
+<h2>Native windows</h2>
+<p>A program that draws the terminals itself, on the graphics card. It starts fast and needs little memory, but it does less than a whole IDE. Synagy Code is one of these.</p>
+
+<h2>What to check before you pick one</h2>
+<ul>
+<li><strong>Does it run the real program?</strong> Then your plan, your settings and new features of the agent work from the first day.</li>
+<li><strong>What happens when you close it?</strong> The agents should go on.</li>
+<li><strong>Which agents does it know?</strong> Today it is Claude Code, next month perhaps another one.</li>
+<li><strong>Where does your code go?</strong> A local tool needs no account and no server of its own.</li>
+</ul>
+
+<h2>Where Synagy Code stands</h2>
+<p>It is written in Rust, 10 MB large, and needs about 130 MB of memory. Claude Code, Codex, OpenCode, Antigravity, Hermes and any other agent with a command run in it, on {{systems}}. It is free, under the MIT licence, without an account and without tracking. It has no file tree, no editor and no diff view: for that you keep the editor you have.</p>
