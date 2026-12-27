@@ -14,9 +14,11 @@ use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
 use crate::text::Text;
 use crate::tree::{self, Divider, Node, Side};
+use crate::voice::{self, Fail, Rec, Voice};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -73,6 +75,11 @@ pub enum Act {
     Only(String),
     All,
     Direct(String),
+    Voice,
+    VoiceCard,
+    VoiceUse(&'static str),
+    KeyPage(&'static str),
+    KeyPaste,
     ViewClose,
     ViewInsert,
     ViewChange,
@@ -85,6 +92,8 @@ pub enum Card {
     Limits,
     New { cwd: String, at: Option<(String, Side)> },
     Settings,
+    Voice,
+    Key(&'static str),
     Menu { id: String, x: f32, y: f32 },
     Sure { id: String, x: f32, y: f32 },
 }
@@ -206,6 +215,12 @@ pub struct App {
     pub now: f64,
     pub awake: bool,
     pub window_focus: bool,
+    pub voice: Voice,
+    pub level: Spring,
+    /// The download of the local speech model: percent, and how to stop it.
+    pub loading: Option<(u8, Arc<AtomicBool>)>,
+    heard: u64,
+    said: Option<Arc<Vec<u8>>>,
     epoch: Instant,
     last: f64,
     moving: bool,
@@ -218,6 +233,10 @@ pub struct App {
     sized: f64,
     clicked: (f64, f32, f32, u8),
     slashed: f64,
+}
+
+fn browse(url: &str) {
+    let _ = std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 impl App {
@@ -288,6 +307,11 @@ impl App {
             now: 0.0,
             awake: true,
             window_focus: true,
+            voice: Voice::Off,
+            level: Spring::unit(0.0, 420.0, 1.0),
+            loading: None,
+            heard: 0,
+            said: None,
             epoch: Instant::now(),
             last: 0.0,
             moving: false,
@@ -701,7 +725,7 @@ impl App {
     // ── Text field ──
 
     pub fn field_text_width(&self) -> f32 {
-        (self.field.goal().w - 112.0).max(60.0)
+        (self.field.goal().w - 156.0).max(60.0)
     }
     /// Folds the message into lines and finds the caret.
     pub fn fold(&mut self) {
@@ -876,17 +900,98 @@ impl App {
         let raw = self.focused().is_some_and(Session::raw);
         let Some(c) = self.clipboard() else { return };
         if let Ok(t) = c.get_text() {
-            let t = t.replace("\r\n", "\n");
-            if !raw {
-                self.edit.insert(&t);
-                return self.typed();
-            }
-            if let Some(l) = self.focused_mut().and_then(|s| s.live.as_mut()) {
-                l.keys(format!("\x1b[200~{t}\x1b[201~").as_bytes());
-            }
+            self.put(&t.replace("\r\n", "\n"), raw);
         } else if let Ok(i) = c.get_image() {
             pictures::save_clip(i.width, i.height, i.bytes.into_owned(), self.send.clone());
         }
+    }
+
+    /// Text from somewhere else goes into the text field, or into the terminal if that has the keys.
+    fn put(&mut self, t: &str, raw: bool) {
+        if !raw {
+            self.edit.insert(t);
+            return self.typed();
+        }
+        if let Some(l) = self.focused_mut().and_then(|s| s.live.as_mut()) {
+            l.keys(format!("\x1b[200~{t}\x1b[201~").as_bytes());
+        }
+    }
+
+    // ── Voice ──
+
+    fn say(&mut self, t: T, secs: f64) {
+        self.note = Some((self.lang.t(t).into(), self.now + secs));
+    }
+
+    /// The microphone button: listen, and stop listening.
+    fn talk(&mut self) {
+        match std::mem::replace(&mut self.voice, Voice::Off) {
+            Voice::Listening(r) => self.heard_all(r),
+            Voice::Writing(n) => self.voice = Voice::Writing(n),
+            v if !voice::ready(&self.cfg.voice) => {
+                self.voice = v;
+                self.toggle(Card::Voice);
+            }
+            Voice::Failed(s) => self.write_down(s),
+            Voice::Off => {
+                self.card = None;
+                self.note = None;
+                match Rec::start() {
+                    Some(r) => self.voice = Voice::Listening(r),
+                    None => self.say(T::no_mic, 6.0),
+                }
+            }
+        }
+    }
+    fn heard_all(&mut self, r: Rec) {
+        let sound = r.stop();
+        if voice::silent(&sound) { self.say(T::heard_nothing, 4.0) } else { self.write_down(Arc::new(sound)) }
+    }
+    fn write_down(&mut self, sound: Arc<Vec<u8>>) {
+        self.heard += 1;
+        self.said = Some(sound.clone());
+        self.voice = Voice::Writing(self.heard);
+        voice::write_down(self.heard, &self.cfg, sound, self.send.clone());
+    }
+    fn heard(&mut self, r: Result<String, Fail>) {
+        let said = self.said.take();
+        self.voice = Voice::Off;
+        let e = match r {
+            Ok(t) if t.is_empty() => return self.say(T::heard_nothing, 4.0),
+            Ok(t) => {
+                let raw = self.focused().is_some_and(Session::raw);
+                let gap = !raw && self.edit.before_caret().is_some_and(|c| !c.is_whitespace());
+                return self.put(&if gap { format!(" {t}") } else { t }, raw);
+            }
+            Err(e) => e,
+        };
+        self.voice = said.map_or(Voice::Off, Voice::Failed);
+        match e {
+            Fail::Key => {
+                self.say(T::key_wrong, 6.0);
+                if let Some(a) = voice::api(&self.cfg.voice) {
+                    self.open(Card::Key(a.id));
+                }
+            }
+            Fail::Says(e) => self.note = Some((format!("{}. {e}", self.lang.t(T::not_heard)), self.now + 8.0)),
+        }
+    }
+    fn paste_key(&mut self) {
+        let Some(Card::Key(id)) = self.card else { return };
+        let text = self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default();
+        let Some(k) = config::as_key(&text) else { return self.say(T::key_none, 4.0) };
+        match config::save_key(id, k) {
+            Ok(()) => {
+                self.use_voice(id);
+                self.say(T::key_saved, 5.0);
+            }
+            Err(e) => self.note = Some((e.to_string(), self.now + 6.0)),
+        }
+    }
+    fn use_voice(&mut self, id: &str) {
+        self.cfg.voice = id.into();
+        self.cfg.save();
+        self.card = None;
     }
 
     // ── What the threads report ──
@@ -975,6 +1080,29 @@ impl App {
                     self.note = Some((format!("{}. {e}", self.lang.t(T::no_picture)), self.now + 6.0));
                 }
                 self.arrange(false);
+            }
+            Msg::Heard(n, r) => {
+                // Not if it was thrown away in the meantime.
+                if matches!(self.voice, Voice::Writing(m) if m == n) {
+                    self.heard(r);
+                }
+            }
+            Msg::Loading(p) => {
+                if let Some(l) = &mut self.loading {
+                    l.0 = p;
+                }
+            }
+            Msg::Installed(r) => {
+                self.loading = None;
+                match r {
+                    Some(Ok(())) => {
+                        self.cfg.voice = voice::LOCAL.into();
+                        self.cfg.save();
+                        self.say(T::voice_ready, 6.0);
+                    }
+                    Some(Err(e)) => self.note = Some((format!("{}. {e}", self.lang.t(T::voice_failed)), self.now + 8.0)),
+                    None => {}
+                }
             }
             Msg::Folder(f) => {
                 if let Some(Card::New { cwd, .. }) = &mut self.card {
@@ -1223,6 +1351,25 @@ impl App {
                 }
                 self.arrange(false);
             }
+            Act::Voice => self.talk(),
+            Act::VoiceCard => self.toggle(Card::Voice),
+            Act::VoiceUse(id) => {
+                if id == voice::LOCAL && !voice::installed() {
+                    if let Some((_, stop)) = &self.loading {
+                        stop.store(true, Relaxed);
+                    } else {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        self.loading = Some((0, stop.clone()));
+                        voice::install(stop, self.send.clone());
+                    }
+                } else if id != voice::LOCAL && (self.cfg.voice == id || !voice::ready(id)) {
+                    self.open(Card::Key(id));
+                } else {
+                    self.use_voice(id);
+                }
+            }
+            Act::KeyPage(u) => browse(u),
+            Act::KeyPaste => self.paste_key(),
             Act::ViewClose => self.unshow(),
             Act::ViewInsert | Act::ViewChange => {
                 if let Some(v) = &self.view {
@@ -1426,7 +1573,7 @@ impl App {
         self.wake();
         let inside = self.card.is_some() && self.card_r.has(x, y);
         if self.card.is_some() && !inside {
-            let keep = matches!(act, Some(Act::Plus | Act::Sources | Act::Limits | Act::New | Act::Settings));
+            let keep = matches!(act, Some(Act::Plus | Act::Sources | Act::Voice | Act::Limits | Act::New | Act::Settings));
             if !keep {
                 self.card = None;
             }
@@ -1495,6 +1642,7 @@ impl App {
                 if right {
                     let id = match act {
                         Act::Small(id) | Act::Head(id) | Act::Body(id) | Act::Mark(id) => id,
+                        Act::Voice => return self.open(Card::Voice),
                         _ => return,
                     };
                     self.open(Card::Menu { id, x, y });
@@ -1567,7 +1715,7 @@ impl App {
             (a < b).then(|| row[a..b].iter().map(|c| c.c).collect::<String>().trim_end_matches(['.', ',', ':']).to_string())
         };
         if let Some(u) = named.or_else(plain).filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
-            let _ = std::process::Command::new("xdg-open").arg(u).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+            browse(&u);
         }
     }
 
@@ -1638,6 +1786,25 @@ impl App {
                 self.fold();
             }
             return self.arrange(false);
+        }
+        if ctrl && letter == Some('v') && matches!(self.card, Some(Card::Key(_))) {
+            return self.paste_key();
+        }
+        let raw = self.focused().is_some_and(Session::raw);
+        if !raw && self.card.is_none() && !matches!(self.voice, Voice::Off) {
+            if named == Some(NamedKey::Escape) {
+                self.voice = Voice::Off;
+                self.said = None;
+                self.note = None;
+                return;
+            }
+            if named == Some(NamedKey::Enter) && !shift && matches!(self.voice, Voice::Listening(_)) {
+                return self.talk();
+            }
+        }
+        // A terminal gets Alt V itself, unless it ends the listening.
+        if alt && !ctrl && letter == Some('v') && (!raw || matches!(self.voice, Voice::Listening(_))) {
+            return self.talk();
         }
         if alt && !ctrl {
             if let Some(d) = digit {
@@ -1898,6 +2065,12 @@ impl App {
         if self.note.as_ref().is_some_and(|n| n.1 < self.now) {
             self.note = None;
         }
+        if matches!(&self.voice, Voice::Listening(r) if r.over()) {
+            self.talk();
+        }
+        self.level.t = if let Voice::Listening(r) = &self.voice { r.level() } else { 0.0 };
+        m |= self.level.step(dt);
+        let talking = matches!(self.voice, Voice::Listening(_) | Voice::Writing(_));
         let fresh = self.now as f32 - 1.6;
         let words = self.cfg.words && self.sessions.iter().any(|s| s.screen.cells.iter().chain(&s.small.cells).any(|c| c.born > fresh));
         self.moving = m || words;
@@ -1905,7 +2078,7 @@ impl App {
         let making = self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()));
         if self.moving {
             Next::Now
-        } else if making || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
+        } else if making || talking || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
             Next::In(1.0 / 30.0)
         } else if self.note.is_some() {
             Next::In(0.3)

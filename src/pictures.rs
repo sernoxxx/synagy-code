@@ -115,8 +115,7 @@ pub fn ready(source: &str) -> bool {
 }
 
 fn key() -> Option<String> {
-    let file = std::fs::read_to_string(crate::config::dir().join("openrouter.key")).ok();
-    std::env::var("OPENROUTER_API_KEY").ok().or(file).map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+    crate::config::key("openrouter", "OPENROUTER_API_KEY")
 }
 
 fn folder() -> PathBuf {

@@ -2,7 +2,6 @@
 Type=Application
 Name=Synagy Code
 Comment=One calm window for all your coding agents
-Comment[de]=Ein ruhiges Fenster für alle deine Coding-Agenten
 Exec=scode
 Icon=synagy-code
 Terminal=false

@@ -16,6 +16,9 @@ impl Edit {
         self.at = t.len();
         self.mark = None;
     }
+    pub fn before_caret(&self) -> Option<char> {
+        self.text[..self.picked().map_or(self.at, |p| p.0)].chars().next_back()
+    }
     pub fn picked(&self) -> Option<(usize, usize)> {
         self.mark.filter(|m| *m != self.at).map(|m| (m.min(self.at), m.max(self.at)))
     }

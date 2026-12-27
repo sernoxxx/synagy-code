@@ -74,6 +74,12 @@ pub enum Msg {
     Attach(PathBuf),
     /// A picture that was being made: its number, and the file or what went wrong.
     Made(u64, Result<PathBuf, String>),
+    /// What was said: its number, and the text or what went wrong.
+    Heard(u64, Result<String, crate::voice::Fail>),
+    /// Percent of the local speech model that is here.
+    Loading(u8),
+    /// The end of that download. None when the user stopped it.
+    Installed(Option<Result<(), String>>),
     Folder(String),
     Created(String),
     Note(String),

@@ -9,6 +9,7 @@ use crate::pictures;
 use crate::session::{Role, Session};
 use crate::spring::{Rect, Spring};
 use crate::term::{self, Screen};
+use crate::voice::{self, Voice};
 use std::hash::{Hash, Hasher};
 
 const T1: Rgba = rgb(0xffffff, 1.0);
@@ -604,13 +605,24 @@ impl App {
         self.icon(r.cx(), r.cy(), icons::SEND, 19.0, 2.2, if full { T1 } else { mix(T3, T1, k) });
         self.hot(r, Act::Send);
 
+        self.microphone(x + w - 72.0, by);
+
         let show = self.lines.len().min(8);
         let left = x + 56.0;
         let top = f.bottom() - 16.0 - 24.0 * show as f32;
-        self.b.clip = Rect::new(left - 4.0, top - 4.0, w - 108.0, 24.0 * show as f32 + 8.0).cut(&f);
+        self.b.clip = Rect::new(left - 4.0, top - 4.0, w - 152.0, 24.0 * show as f32 + 8.0).cut(&f);
         if self.edit.is_empty() {
             let p = if !self.making { T::message } else if self.hold.is_empty() { T::describe } else { T::change_it };
-            self.txt(left, top + 12.0, self.lang.t(p), 16.0, 420, T3);
+            let p = self.lang.t(p);
+            let p = match &self.voice {
+                Voice::Listening(r) => {
+                    let s = r.since.elapsed().as_secs();
+                    format!("{}  {}:{:02}", self.lang.t(T::listening), s / 60, s % 60)
+                }
+                Voice::Writing(_) => self.lang.t(T::writes).into(),
+                _ => p.to_string(),
+            };
+            self.txt(left, top + 12.0, &p, 16.0, 420, T3);
         }
         let picked = self.edit.picked();
         for i in self.first_line..(self.first_line + show).min(self.lines.len()) {
@@ -633,6 +645,30 @@ impl App {
         self.b.free(self.w, self.h);
         self.light.rim(&mut self.b, f, 28.0, glow);
         self.b.alpha = 1.0;
+    }
+
+    /// The button for speaking. It swells with the voice while it listens.
+    fn microphone(&mut self, cx: f32, cy: f32) {
+        const RED: Rgba = rgb(0xff5148, 1.0);
+        let r = Rect::new(cx - 18.0, cy - 18.0, 36.0, 36.0);
+        match &self.voice {
+            Voice::Off => return self.round(cx, cy, 44.0, icons::MIC, 19.0, Act::Voice),
+            Voice::Listening(_) => {
+                let l = self.level.x.clamp(0.0, 1.0);
+                self.b.halo(r, 18.0, 4.0 + 14.0 * l, rgb(0x1e68ff, 0.4 + 0.55 * l), -1.0, 0.0);
+                self.b.framed(r, 18.0, BLUE, rgb(0x8fc0ff, 1.0), 1.0);
+                self.icon(cx, cy, icons::MIC, 18.0, 1.9, T1);
+            }
+            Voice::Writing(_) => {
+                self.b.spinner(r, 2.0, (self.now / 1.5).fract() as f32);
+                self.icon(cx, cy, icons::MIC, 17.0, 1.9, T1);
+            }
+            Voice::Failed(_) => {
+                self.b.framed(r, 18.0, CLEAR, RED, 2.0);
+                self.icon(cx, cy, icons::MIC, 17.0, 1.9, RED);
+            }
+        }
+        self.hot(Rect::new(cx - 22.0, cy - 22.0, 44.0, 44.0), Act::Voice);
     }
 
     /// Segmented choice with a sliding pill, right edge at `right`.
@@ -744,6 +780,27 @@ impl App {
                     act: Act::Source(id),
                 })
                 .collect(),
+            Card::Voice => {
+                let here = voice::installed();
+                let mut v = vec![Row::Title(l.t(T::voice_how).into())];
+                let (sub, right) = match &self.loading {
+                    Some((p, _)) if *p >= 98 => (T::voice_unpacking, "98 %".into()),
+                    Some((p, _)) => (T::voice_loading, format!("{p} %")),
+                    None => (if here { T::voice_local } else { T::voice_get }, String::new()),
+                };
+                v.push(Row::Item { icon: Some(icons::COMPUTER), logo: None, text: l.t(T::this_computer).into(), sub: l.t(sub).into(), right, tick: here && self.cfg.voice == voice::LOCAL, act: Act::VoiceUse(voice::LOCAL) });
+                v.push(Row::Title(l.t(T::by_key).into()));
+                for a in &voice::APIS {
+                    let ready = voice::ready(a.id);
+                    let tick = ready && self.cfg.voice == a.id;
+                    v.push(Row::Item { icon: None, logo: icons::logo(a.logo).or(Some("")), text: a.name.into(), sub: l.t(if tick { T::other_key } else { T::per_minute }).into(), right: if ready { String::new() } else { l.t(T::needs_key).into() }, tick, act: Act::VoiceUse(a.id) });
+                }
+                v
+            }
+            Card::Key(id) => {
+                let Some(a) = voice::api(id) else { return vec![] };
+                vec![Row::Title(format!("{} {}", l.t(T::key_for), a.name)), item(icons::LINK, l.t(T::key_get), Act::KeyPage(a.page)), item(icons::CLIP, l.t(T::key_paste), Act::KeyPaste), Row::Note(l.t(T::key_stays).into())]
+            }
             Card::Limits => {
                 let mut v = vec![Row::Title(l.t(T::limits).into())];
                 v.extend(self.limits.iter().filter(|q| !self.cfg.hidden_limits.contains(&q.name)).cloned().map(Row::Service));
@@ -794,6 +851,8 @@ impl App {
                 v.push(Row::Switch { logo: None, text: l.t(T::glow_words).into(), on: self.cfg.words, act: Act::Words });
                 let s = self.cfg.text;
                 v.push(Row::Choice { text: l.t(T::size).into(), options: vec![(l.t(T::small).into(), Act::Size(0), s < 13.5), (l.t(T::normal).into(), Act::Size(1), (13.5..15.0).contains(&s)), (l.t(T::large).into(), Act::Size(2), s >= 15.0)] });
+                v.push(Row::Title(String::new()));
+                v.push(item(icons::MIC, l.t(T::voice), Act::VoiceCard));
                 v
             }
             Card::Menu { id, .. } => {
@@ -827,7 +886,7 @@ impl App {
             self.card = None;
             return;
         }
-        let w = if matches!(card, Card::Settings | Card::Limits | Card::New { .. }) { 380f32 } else { 316.0 }.min(self.w - 24.0);
+        let w = if matches!(card, Card::Settings | Card::Limits | Card::Voice | Card::Key(_) | Card::New { .. }) { 380f32 } else { 316.0 }.min(self.w - 24.0);
         let inner = w - 44.0;
         let mut hs = vec![];
         for r in &rows {
@@ -844,6 +903,7 @@ impl App {
         let tools = self.tools.goal();
         let (x, y, up) = match &card {
             Card::Plus | Card::Sources => (self.field.now().x, self.field.now().y - 10.0 - h, true),
+            Card::Voice | Card::Key(_) => (self.field.now().right() - w, self.field.now().y - 10.0 - h, true),
             Card::New { at: Some((id, _)), .. } => {
                 let r = self.session(id).map_or(self.stage, |s| s.r.now());
                 (r.cx() - w / 2.0, r.cy() - h / 2.0, true)

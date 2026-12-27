@@ -17,6 +17,7 @@ mod term;
 mod text;
 mod tree;
 mod view;
+mod voice;
 
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};

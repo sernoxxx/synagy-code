@@ -1,4 +1,4 @@
-//! Every word the window shows, in English and German.
+//! Every word the window shows, in English, and in German for those who set it.
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Lang {
@@ -6,10 +6,9 @@ pub enum Lang {
     De,
 }
 
+/// English, unless the settings say otherwise.
 pub fn pick(set: &str) -> Lang {
-    let from = |v: &str| std::env::var(v).ok().filter(|s| !s.is_empty());
-    let l = if set.is_empty() { from("LC_ALL").or_else(|| from("LC_MESSAGES")).or_else(|| from("LANG")).unwrap_or_default() } else { set.into() };
-    if l.starts_with("de") { Lang::De } else { Lang::En }
+    if set.starts_with("de") { Lang::De } else { Lang::En }
 }
 
 macro_rules! words {
@@ -81,4 +80,29 @@ words! {
     offline: "herdr does not answer. Trying again", "herdr antwortet nicht. Neuer Versuch läuft";
     no_dialog: "No file dialog found (zenity or kdialog)", "Kein Dateidialog gefunden (zenity oder kdialog)";
     no_picture: "The picture could not be made", "Das Bild konnte nicht erzeugt werden";
+    voice: "Voice input", "Spracheingabe";
+    voice_how: "Turn speech into text with", "Sprache in Text umwandeln mit";
+    this_computer: "A model on this computer", "Modell auf diesem Computer";
+    voice_local: "Free, private, works offline", "Kostenlos, privat, auch ohne Internet";
+    voice_get: "Free and private. Click to load 530 MB", "Kostenlos, privat. Klick lädt 530 MB";
+    voice_loading: "Loading. Click to stop", "Wird geladen. Klick bricht ab";
+    voice_unpacking: "Almost there, unpacking", "Gleich fertig, wird entpackt";
+    by_key: "Or with your API key", "Oder mit deinem API-Key";
+    per_minute: "Paid per minute", "Kostet pro Minute";
+    needs_key: "Key missing", "Key fehlt";
+    other_key: "Click again to change the key", "Nochmal klicken ändert den Key";
+    key_for: "API key for", "API-Key für";
+    key_get: "Get a key", "Key holen";
+    key_paste: "Paste the copied key", "Kopierten Key einfügen";
+    key_stays: "Copy the key, then click here. It stays on this computer.", "Kopier den Key und klick dann hier. Er bleibt auf diesem Computer.";
+    key_saved: "Key saved. Click the microphone and speak", "Key gespeichert. Klick aufs Mikrofon und sprich";
+    key_none: "There is no key in the clipboard", "In der Zwischenablage ist kein Key";
+    key_wrong: "This key was not accepted", "Der Key wurde nicht angenommen";
+    voice_ready: "Voice input is ready. Click the microphone and speak", "Spracheingabe ist bereit. Klick aufs Mikrofon und sprich";
+    voice_failed: "The local model could not be installed", "Das lokale Modell konnte nicht installiert werden";
+    listening: "Listening", "Hört zu";
+    writes: "Writing it down", "Schreibt mit";
+    heard_nothing: "Nothing heard. Is the microphone on?", "Nichts gehört. Ist das Mikrofon an?";
+    not_heard: "Not written down. The microphone tries again", "Nicht mitgeschrieben. Das Mikrofon versucht es nochmal";
+    no_mic: "No recorder found (parec, pw-record or arecord)", "Kein Aufnahmeprogramm gefunden (parec, pw-record oder arecord)";
 }

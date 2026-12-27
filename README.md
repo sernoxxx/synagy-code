@@ -10,6 +10,7 @@ Your agents keep running in real terminals inside [herdr](https://herdr.dev). Sy
 - **You see who needs you.** A spinning ring works, a blue **?** asks, a white **1** is finished. Questions come with buttons, so you can answer without switching.
 - **One text field** for every agent. It writes into the real agent, `/` opens the agent's own commands.
 - **Pictures** show up beside the line that mentions them. Click for large, drag into the text field, or make new ones with your ChatGPT or Gemini plan or OpenRouter.
+- **Speak** instead of typing, with a free model on your own computer or with your API key.
 - **Limits** of your plans at a glance.
 - **Light.** One small program in Rust with one OpenGL shader. No browser inside, no background service.
 
@@ -39,6 +40,7 @@ It shows your running herdr sessions, and starts the herdr server if there is no
 | `Alt` arrows | Next or previous session |
 | `Alt` `0` | All sessions, or only one again |
 | `Alt` `N` | New session |
+| `Alt` `V` | Speak, and press it again when you are done |
 | `Alt` `T` | Type straight into the terminal, and back |
 | `Tab` | Go to the next session that waits for you |
 | `1` to `9` | Answer the question of the agent |
@@ -53,14 +55,31 @@ Drag with the left button by the name of a session, or anywhere with the right b
 The slider button holds the everyday ones. All of them are in `~/.config/synagy-code/config.toml`:
 
 ```toml
-language = ""          # "en", "de", or empty for the language of your system
+language = "en"        # or "de" for German
 glow = 1.0             # 0 off, 0.55 calm, 1 strong
 words = true           # new text lights up for a moment
 text = 14.0            # size of the terminal text
 limits_command = ""    # see below
 pictures = "chatgpt"   # "chatgpt", "gemini" or "openrouter"
 openrouter_model = "google/gemini-nano-banana-3"
+voice = ""             # "local", "openrouter", "openai", "groq" or "deepgram", see below
+openrouter_voice_model = "openai/gpt-transcribe"
 ```
+
+### Speaking
+
+Click the microphone, speak, and click it again (or press `Enter`). Your words land in the text field, so you can still change them before you send. `Esc` throws the recording away. One recording can be up to 10 minutes long.
+
+The first click asks how to turn speech into text. To change it later, right-click the microphone or use the slider button.
+
+| With | Needs |
+| --- | --- |
+| A model on this computer | One click: it loads 530 MB and needs 1.3 GB of free space while it installs, 700 MB afterwards. Free, and your voice never leaves the computer |
+| OpenRouter, OpenAI, Groq, Deepgram | An API key. Copy it and click "Paste the copied key". Paid per minute, your recording is sent to the provider |
+
+The local model is NVIDIA's [Parakeet v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3). It knows 25 European languages, English and German among them, and runs on the processor through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). To remove it, delete `~/.local/share/synagy-code/voice`.
+
+Keys are kept in `~/.config/synagy-code/`, in files only you can read. `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY` and `DEEPGRAM_API_KEY` work as well. Recording needs `parec`, `pw-record` or `arecord`, and one of them is on almost every Linux desktop.
 
 ### Limits
 
@@ -80,7 +99,7 @@ Every percentage becomes a bar, the text in brackets says when it starts again.
 | --- | --- |
 | ChatGPT | the `codex` command, signed in |
 | Gemini | the `agy` command (Antigravity), signed in |
-| OpenRouter | `OPENROUTER_API_KEY`, or the key in `~/.config/synagy-code/openrouter.key`. Paid per picture |
+| OpenRouter | The key in `~/.config/synagy-code/openrouter.key`, or `OPENROUTER_API_KEY`. Paid per picture |
 
 Finished pictures are saved in `Synagy Code` inside your pictures folder.
 
@@ -98,10 +117,11 @@ Finished pictures are saved in `Synagy Code` inside your pictures folder.
 | `src/term.rs` | reads the frames, finds new words, questions and input boxes |
 | `src/app.rs` | sessions, places, mouse and keys |
 | `src/view.rs`, `src/light.rs` | drawing and light |
+| `src/voice.rs` | the microphone, the local speech model and the providers |
 | `src/gfx.rs`, `src/text.rs` | the shader, glyphs and labels |
 
 `cargo test` runs the tests.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The fonts Archivo and JetBrains Mono are under the SIL Open Font License, see `assets/fonts`. The logos belong to their owners. Synagy Code is an independent project and not affiliated with herdr, Anthropic, OpenAI or Google.
+MIT, see [LICENSE](LICENSE). The fonts Archivo and JetBrains Mono are under the SIL Open Font License, see `assets/fonts`. The local speech model is downloaded on request and has its own licenses: Parakeet v3 by NVIDIA (CC BY 4.0), sherpa-onnx (Apache 2.0), Silero VAD (MIT). The logos belong to their owners. Synagy Code is an independent project and not affiliated with herdr, Anthropic, OpenAI or Google.
