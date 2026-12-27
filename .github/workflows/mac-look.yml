@@ -12,7 +12,6 @@ jobs:
       matrix:
         include:
           - { target: aarch64-apple-darwin, name: synagy-code-macos-aarch64, os: macos-15 }
-          - { target: x86_64-apple-darwin, name: synagy-code-macos-x86_64, os: macos-15-intel }
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -43,7 +42,7 @@ jobs:
           P=$(pgrep -f 'MacOS/scode$')
           sample $P 3 -file look/sample.txt >/dev/null || true
           ps -o pid,%cpu,time,command -p $P
-          sleep 10
+          sleep 1
           screencapture -x look/3-after16.png
           osascript -e 'tell application "Synagy Code" to activate' || true
           sleep 4
