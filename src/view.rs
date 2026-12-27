@@ -1,60 +1,122 @@
 //! Drawing. Everything is painted anew for each frame, and every painted button notes where it can be hit.
 
 use crate::app::*;
-use crate::gfx::{fade, mix, rgb, Rgba};
+use crate::gfx::{fade, mix, rgb, Rgba, Shine};
 use crate::herdr::Status;
 use crate::icons;
-use crate::lang::T;
+use crate::lang::{Lang, T};
 use crate::pictures;
 use crate::session::{Role, Session};
+use crate::settings::{Field, Hue, Page, Slide};
 use crate::spring::{Rect, Spring};
 use crate::term::{self, Screen};
+use crate::theme::{self, ground, ink, on_accent, veil, Tint};
 use crate::voice::{self, Voice};
 use std::hash::{Hash, Hasher};
 
-const T1: Rgba = rgb(0xffffff, 1.0);
-const TX: Rgba = rgb(0xe2e2e6, 1.0);
-const T2: Rgba = rgb(0xb4b4bb, 1.0);
-const T3: Rgba = rgb(0x7f7f88, 1.0);
-const BLUE: Rgba = rgb(0x1a6dff, 1.0);
-const SKY: Rgba = rgb(0x7db4ff, 1.0);
-const CLEAR: Rgba = [0.0; 4];
-const fn white(a: f32) -> Rgba {
-    [1.0, 1.0, 1.0, a]
+/// Writing in four strengths, and two tones of the accent.
+pub fn t1() -> Rgba {
+    ink(0xffffff, 1.0)
 }
+pub fn tx() -> Rgba {
+    ink(0xe2e2e6, 1.0)
+}
+pub fn t2() -> Rgba {
+    theme::quiet(0xb4b4bb)
+}
+pub fn t3() -> Rgba {
+    theme::quiet(0x7f7f88)
+}
+pub fn blue() -> Rgba {
+    theme::glow(theme::ACCENT, 1.0)
+}
+/// A light tone of the accent, for lines and writing. On a light background the accent itself is easier to see.
+fn sky(c: u32) -> Rgba {
+    if theme::light() { blue() } else { theme::glow(c, 1.0) }
+}
+pub const CLEAR: Rgba = [0.0; 4];
+pub const RED: Rgba = rgb(0xff5148, 1.0);
+/// Writing that warns.
+fn warning() -> Rgba {
+    rgb(if theme::light() { 0xc4261d } else { 0xff8a83 }, 1.0)
+}
+/// Stands for the colour of plain writing behind inverted text.
+const WRITING: u32 = 0x0200_0000;
 
-enum Row {
+pub enum Row {
     Title(String),
     Note(String),
     Item { icon: Option<&'static str>, logo: Option<&'static str>, text: String, sub: String, right: String, tick: bool, act: Act },
     Switch { logo: Option<&'static str>, text: String, on: bool, act: Act },
     Choice { text: String, options: Vec<(String, Act, bool)> },
     Service(crate::limits::Limit),
+    /// A command that runs, and since when.
+    Run(String, i64),
+    /// The effort of a session: all levels, and the one in use.
+    Lever { id: String, levels: Vec<String>, at: Option<usize> },
+    Slider { text: String, s: Slide },
+    Paint { text: String, h: Hue },
+    /// A colour with a page of its own.
+    Color { text: String, h: Hue },
+    /// All shades of a colour, and all hues.
+    Picker(Hue),
+    /// The colours of the terminal, one by one.
+    Sixteen,
+    /// Leads to a page, and says what is set there.
+    Go { text: String, logo: Option<&'static str>, value: String, page: Page },
+    Input { text: String, f: Field, hint: String },
+    /// A set of terminal colours.
+    Dots { text: String, dots: [u32; 16], tick: bool, act: Act },
+    Agent { logo: Option<&'static str>, text: String, sub: String, color: Option<u32>, act: Act },
 }
 
-fn item(icon: &'static str, text: &str, act: Act) -> Row {
+pub fn item(icon: &'static str, text: &str, act: Act) -> Row {
     Row::Item { icon: Some(icon), logo: None, text: text.into(), sub: String::new(), right: String::new(), tick: false, act }
 }
 
 impl App {
-    fn txt(&mut self, x: f32, cy: f32, s: &str, size: f32, weight: u16, c: Rgba) -> f32 {
+    pub fn txt(&mut self, x: f32, cy: f32, s: &str, size: f32, weight: u16, c: Rgba) -> f32 {
         self.t.draw(&self.g, &mut self.b, x, cy, s, size, weight, c)
     }
-    fn mid(&mut self, cx: f32, cy: f32, s: &str, size: f32, weight: u16, c: Rgba) {
+    pub fn mid(&mut self, cx: f32, cy: f32, s: &str, size: f32, weight: u16, c: Rgba) {
         let w = self.t.width(&self.b, s, size, weight);
         self.txt(cx - w / 2.0, cy, s, size, weight, c);
     }
-    fn icon(&mut self, cx: f32, cy: f32, path: &'static str, size: f32, line: f32, c: Rgba) {
+    pub fn icon(&mut self, cx: f32, cy: f32, path: &'static str, size: f32, line: f32, c: Rgba) {
         self.t.icon(&self.g, &mut self.b, cx, cy, path, size, line, c);
     }
-    fn hot(&mut self, r: Rect, act: Act) {
+    /// How far the glass is there: 1 on, 0 off, and in between while it is switched.
+    pub fn glassy(&self) -> f32 {
+        self.glass_o.x.clamp(0.0, 1.0)
+    }
+    /// A plate of glass, darker for what has to be read well. `over` is how far the mouse lights it up.
+    pub fn plate(&mut self, r: Rect, radius: f32, dark: f32, over: f32) {
+        let (g, k, alpha) = (&self.cfg.glass, self.glassy(), self.b.alpha);
+        if k == 0.0 {
+            return;
+        }
+        self.b.alpha = alpha * k;
+        let tint = theme::smoke((dark + 0.7 * g.tint).min(0.97) * (1.0 - 0.1 * over));
+        let shine = mix(rgb(0xffffff, 1.0), theme::glow(0xbfd8ff, 1.0), 0.5);
+        self.b.halo(r, radius, 18.0, theme::shade(0.5), -1.0, 0.0);
+        self.b.glass(r, radius, tint, shine, 60.0 * g.bend, 1.0 + 0.6 * over);
+        self.b.alpha = alpha;
+    }
+    /// The body of something: glass, or a plain surface with a line around it.
+    pub fn body(&mut self, r: Rect, radius: f32, dark: f32, plain: Rgba, line: f32) {
+        if self.glassy() < 1.0 {
+            self.b.framed(r, radius, plain, veil(line), 1.0);
+        }
+        self.plate(r, radius, dark, 0.0);
+    }
+    pub fn hot(&mut self, r: Rect, act: Act) {
         let r = r.cut(&self.b.clip);
         if r.w > 0.0 && r.h > 0.0 {
             self.hits.push((r, act));
         }
     }
     /// How far a button is lit by the mouse, 0 to 1, moving softly.
-    fn warm(&mut self, act: &Act) -> f32 {
+    pub fn warm(&mut self, act: &Act) -> f32 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         format!("{act:?}").hash(&mut h);
         let on = self.hover.as_ref() == Some(act);
@@ -65,18 +127,24 @@ impl App {
         }
         s.x
     }
-    fn round(&mut self, cx: f32, cy: f32, d: f32, icon: &'static str, size: f32, act: Act) {
+    pub fn round(&mut self, cx: f32, cy: f32, d: f32, icon: &'static str, size: f32, act: Act) {
         let k = self.warm(&act);
         let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
-        self.b.boxed(r, d / 2.0, white(0.09 * k));
-        self.icon(cx, cy, icon, size, 1.9, mix(T3, T1, k));
+        self.b.boxed(r, d / 2.0, veil(0.09 * k));
+        self.icon(cx, cy, icon, size, 1.9, mix(t3(), t1(), k));
         self.hot(r, act);
     }
 
     pub fn paint(&mut self) {
         self.b.start(self.w, self.h, self.scale);
         self.hits.clear();
+        let (glass, there) = (self.cfg.glass.clone(), self.glassy());
+        if there > 0.0 {
+            self.b.backdrop(Rect::new(0.0, 0.0, self.w, self.h), theme::back(), theme::tint(Tint::Behind, 0x1e62ff, glass.backdrop * there), theme::tint(Tint::Behind, 0x7fb0ff, 1.0), self.flow, self.shift());
+            self.b.cut(glass.blur);
+        }
         self.numbers = self.sessions.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
+        self.place_model();
         let mut ss = std::mem::take(&mut self.sessions);
         for s in ss.iter_mut().filter(|s| s.m.x < 0.5) {
             self.pane(s);
@@ -89,9 +157,9 @@ impl App {
         if self.place_o.x > 0.01 {
             let r = self.place.now();
             self.b.alpha = self.place_o.x;
-            self.b.halo(r, 22.0, 20.0, rgb(0x1e68ff, 0.5), -1.0, 0.0);
-            self.b.lit(r, 22.0, r.w / 2.0, r.w * 0.7, r.h * 0.6, 0.0, rgb(0x1e68ff, 0.34), rgb(0x1446ff, 0.14), 0.5, 0.75);
-            self.b.framed(r, 22.0, CLEAR, rgb(0x5b9dff, 1.0), 1.5);
+            self.b.halo(r, 22.0, 20.0, theme::glow(0x1e68ff, 0.5), -1.0, 0.0);
+            self.b.lit(r, 22.0, r.w / 2.0, r.w * 0.7, r.h * 0.6, 0.0, theme::glow(0x1e68ff, 0.34), theme::glow(0x1446ff, 0.14), 0.5, 0.75);
+            self.b.framed(r, 22.0, CLEAR, theme::glow(0x5b9dff, 1.0), 1.5);
             self.b.alpha = 1.0;
         }
         self.paint_field(&ss);
@@ -100,8 +168,13 @@ impl App {
             self.marks_row();
         }
         self.toolbar();
+        self.gap();
         if self.sessions.is_empty() {
             self.nothing();
+        }
+        if there > 0.0 && (self.card.is_some() || self.view.is_some() || self.ghost.is_some() || self.note.is_some()) {
+            // Text lies behind what comes now, so it is blurred at least enough to read on top of it.
+            self.b.cut(glass.blur.max(0.5));
         }
         self.paint_card();
         self.paint_view();
@@ -110,8 +183,8 @@ impl App {
             let n = self.t.fit(&self.b, &n, self.w - 80.0, 15.0, 600);
             let w = self.t.width(&self.b, &n, 15.0, 600) + 36.0;
             let r = Rect::new((self.stage.w - w).max(24.0) / 2.0, 16.0, w, 40.0);
-            self.b.framed(r, 20.0, rgb(0x16181f, 0.97), white(0.12), 1.0);
-            self.txt(r.x + 18.0, r.cy(), &n, 15.0, 600, T1);
+            self.body(r, 20.0, 0.4, ground(0x16181f, 0.97), 0.12);
+            self.txt(r.x + 18.0, r.cy(), &n, 15.0, 600, t1());
         }
         let (x, y) = self.mouse;
         let h = if matches!(self.drag, Drag::None | Drag::Press { .. }) { self.hit(x, y) } else { None };
@@ -119,7 +192,8 @@ impl App {
             self.hover = h;
             self.awake = true;
         }
-        self.g.draw(&self.b, (self.w * self.scale).round() as u32, (self.h * self.scale).round() as u32);
+        let shine = Shine { lamp: (self.lamp.0.x, self.lamp.1.x), light: glass.shine };
+        self.g.draw(&self.b, (self.w * self.scale).round() as u32, (self.h * self.scale).round() as u32, theme::back(), shine);
     }
 
     fn nothing(&mut self) {
@@ -130,10 +204,22 @@ impl App {
             None if self.known => (T::empty, T::empty_2),
             None => return,
         };
-        self.mid(cx, cy, self.lang.t(a), 22.0, 650, T1);
+        self.mid(cx, cy, self.lang.t(a), 22.0, 650, t1());
         if self.offline.is_none() || b == T::no_herdr_2 {
-            self.mid(cx, cy + 32.0, self.lang.t(b), 15.0, 420, T2);
+            self.mid(cx, cy + 32.0, self.lang.t(b), 15.0, 420, t2());
         }
+    }
+
+    /// The gap beside the small sessions, with a grip to pull it.
+    fn gap(&mut self) {
+        if self.narrow() || self.small().is_empty() || matches!(self.drag, Drag::Pane { .. }) {
+            return;
+        }
+        let k = if matches!(self.drag, Drag::Side { .. }) { 1.0 } else { self.warm(&Act::Side) };
+        let r = Rect::new(self.w - self.side - 2.0 * G, 0.0, G, self.h);
+        let (w, h) = (3.0 + k, 36.0 + 28.0 * k);
+        self.b.boxed(Rect::new(r.cx() - w / 2.0, r.cy() - h / 2.0, w, h), w / 2.0, mix(veil(0.2), sky(0x4d97ff), k));
+        self.hot(r.inset(-2.0), Act::Side);
     }
 
     fn dividers_(&mut self) {
@@ -145,9 +231,10 @@ impl App {
             let (d, act) = (self.dividers[i].clone(), Act::Divider(i));
             let held = matches!(&self.drag, Drag::Divider { d: k, .. } if k.path == d.path && k.i == d.i);
             let k = if held { 1.0 } else { self.warm(&act) };
-            let line = mix(rgb(0x1f1f24, 1.0), rgb(0x4d97ff, 1.0), k);
+            let line = mix(ground(0x1f1f24, 1.0), theme::glow(0x4d97ff, 1.0), k);
             let r = if d.across { Rect::new(d.at.x - 0.5, d.at.y, 1.0 + k, d.at.h) } else { Rect::new(d.at.x, d.at.y - 0.5, d.at.w, 1.0 + k) };
-            self.b.boxed(r, 0.0, line);
+            // Between plates of glass the gap is enough until the mouse is there.
+            self.b.boxed(r, 0.0, fade(line, 1.0 - self.glassy() * (1.0 - k)));
             let hit = if d.across { Rect::new(d.at.x - 6.0, d.at.y, 13.0, d.at.h) } else { Rect::new(d.at.x, d.at.y - 6.0, d.at.w, 13.0) };
             self.hot(hit, act);
         }
@@ -159,34 +246,38 @@ impl App {
         let d = 28.0 * (0.4 + 0.6 * s.pop.x);
         let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
         if let Some(n) = number {
-            self.b.boxed(r, d / 2.0, white(0.16));
-            return self.mid(cx, cy, &n.to_string(), 15.0, 750, T1);
+            self.b.boxed(r, d / 2.0, veil(0.16));
+            return self.mid(cx, cy, &n.to_string(), 15.0, 750, t1());
         }
-        let logo = s.pane.agent.as_deref().and_then(icons::logo);
+        let name = s.agent();
+        let logo = name.and_then(icons::logo).or(s.pane.agent.as_deref().and_then(icons::logo));
+        let own = name.and_then(|n| self.color_of(n)).map(|c| rgb(c, 1.0));
         let ink = match s.status() {
             Status::Blocked => {
-                self.b.halo(r, d / 2.0, 7.0, rgb(0x1e68ff, 0.95), -1.0, 0.0);
-                self.b.framed(r, d / 2.0, BLUE, rgb(0x9cc6ff, 1.0), 1.0);
-                return self.mid(cx, cy, "?", 16.0, 750, T1);
+                let glow = |c, a| theme::tint(Tint::Asks, c, a);
+                self.b.halo(r, d / 2.0, 7.0, glow(0x1e68ff, 0.95), -1.0, 0.0);
+                self.b.framed(r, d / 2.0, glow(theme::ACCENT, 1.0), glow(0x9cc6ff, 1.0), 1.0);
+                return self.mid(cx, cy, "?", 16.0, 750, theme::on_tint(Tint::Asks));
             }
             Status::Done => {
-                self.b.boxed(r, d / 2.0, T1);
-                return self.mid(cx, cy, "1", 15.0, 750, rgb(0, 1.0));
+                self.b.boxed(r, d / 2.0, t1());
+                return self.mid(cx, cy, "1", 15.0, 750, theme::back());
             }
             Status::Working => {
-                self.b.spinner(r, 2.0, (self.now / 1.5).fract() as f32);
-                T1
+                let (c, c2) = self.ring_of(name);
+                self.b.spinner(r, 2.0, (self.now / 1.5).fract() as f32, c, c2);
+                own.unwrap_or(t1())
             }
             _ => {
-                self.b.framed(r, d / 2.0, CLEAR, white(0.13), 2.0);
-                T3
+                self.b.framed(r, d / 2.0, CLEAR, veil(0.13), 2.0);
+                own.map_or(t3(), |c| fade(c, 0.75))
             }
         };
         match logo {
             Some(l) => self.icon(cx, cy, l, 13.0, 0.0, ink),
-            None if s.pane.agent.is_none() => self.icon(cx, cy, icons::TERMINAL, 14.0, 2.4, ink),
+            None if name.is_none() => self.icon(cx, cy, icons::TERMINAL, 14.0, 2.4, ink),
             None => {
-                let c = s.pane.agent.as_deref().unwrap_or("?").chars().next().unwrap_or('?').to_uppercase().to_string();
+                let c = name.unwrap_or("?").chars().next().unwrap_or('?').to_uppercase().to_string();
                 self.mid(cx, cy, &c, 13.0, 700, ink)
             }
         }
@@ -206,13 +297,25 @@ impl App {
         let head = if s.role == Role::Small { Act::Small(id.clone()) } else { Act::Head(id.clone()) };
         let over = self.warm(&body).max(self.warm(&head));
         let asking = self.ask_id.as_deref() == Some(&id);
-        if m > 0.01 {
-            self.b.alpha = o * m;
+        let glassy = self.glassy();
+        if glassy > 0.0 {
+            // The large sessions are plates as well, only darker.
+            self.b.alpha = o;
+            if asking {
+                self.ask.behind(&mut self.b, r, 24.0, self.cfg.glow * m * glassy);
+            }
+            self.plate(r, 24.0, 0.22 + 0.22 * (1.0 - m), over * m);
+            if asking {
+                self.ask.inside(&mut self.b, r, 24.0, self.cfg.glow * m * glassy);
+            }
+        }
+        if glassy < 1.0 && m > 0.01 {
+            self.b.alpha = o * m * (1.0 - glassy);
             if asking {
                 self.ask.behind(&mut self.b, r, 24.0, self.cfg.glow);
-                self.b.boxed(r, 24.0, rgb(0x050507, 1.0));
+                self.b.boxed(r, 24.0, ground(0x050507, 1.0));
             }
-            self.b.framed(r, 24.0, white(0.042 + 0.03 * over), white(0.075), 1.0);
+            self.b.framed(r, 24.0, theme::card(over), veil(0.075), 1.0);
             if asking {
                 self.ask.inside(&mut self.b, r, 24.0, self.cfg.glow);
             }
@@ -227,6 +330,13 @@ impl App {
         let mut foot = 18.0;
         if m > 0.5 || (s.role == Role::Big && !mine) {
             foot = self.answers(s, r, if m > 0.5 { 14.0 } else { self.pad(&r) }, o);
+        }
+        let shown = s.runs_o.x.clamp(0.0, 1.0);
+        let line = m > 0.5 && r.h >= 110.0;
+        if line && shown > 0.01 {
+            self.b.alpha = o * m * shown;
+            self.runs(s, r.x + 20.0, r.right() - 20.0, r.bottom() - foot - 4.0, true);
+            foot += 28.0 * shown;
         }
         if m > 0.02 {
             self.small_text(s, r, foot, o * m);
@@ -248,12 +358,21 @@ impl App {
         let hover = over.max(self.warm(&Act::Away(id.clone()))).max(self.warm(&Act::AskClose(id.clone())));
         let room = r.right() - left - 26.0 - 14.0 - if hover > 0.05 { buttons } else { 0.0 };
         let name = self.t.fit(&self.b, &s.name, room * 0.62, 15.0, 650);
-        let c = if m > 0.5 { TX } else if mine { T1 } else { T3 };
+        let c = if m > 0.5 { tx() } else if mine { t1() } else { t3() };
         let w = self.txt(left + 24.0, cy, &name, 15.0, 650, c);
         let st = s.state(self.lang);
+        // What runs stands at the right, and always leaves room for the buttons there, so that nothing jumps.
+        let mut room = room;
+        if !line && !s.runs.is_empty() {
+            let from = left + 24.0 + w + 10.0 + self.t.width(&self.b, &st, 14.0, 420).min(130.0) + 26.0;
+            self.b.alpha = o * shown;
+            let x = self.runs(s, from, r.right() - 20.0 - buttons, cy, false);
+            self.b.alpha = o;
+            room = room.min(x - 14.0 - left - 24.0);
+        }
         let st = self.t.fit(&self.b, &st, (room - w - 10.0).max(0.0), 14.0, 420);
         if st.chars().count() > 1 {
-            self.txt(left + 24.0 + w + 10.0, cy + 0.5, &st, 14.0, 420, if s.asks() { SKY } else { T3 });
+            self.txt(left + 24.0 + w + 10.0, cy + 0.5, &st, 14.0, 420, if s.asks() { sky(0x7db4ff) } else { t3() });
         }
         if hover > 0.02 && matches!(self.drag, Drag::None | Drag::Press { .. }) {
             self.b.alpha = o * hover;
@@ -278,6 +397,57 @@ impl App {
         self.numbers.len()
     }
 
+    /// The commands that an agent has running, each with its time, between `from` and `to`. Those that find no room
+    /// are counted. With `whole` they take the whole width, otherwise they stand at the right. Returns their left edge.
+    fn runs(&mut self, s: &Session, from: f32, to: f32, cy: f32, whole: bool) -> f32 {
+        const TIME: f32 = 54.0;
+        const REST: f32 = 21.0 + 8.0 + TIME;
+        let now = crate::limits::now();
+        let act = Act::Runs(s.id().into());
+        let k = if whole { 0.0 } else { self.warm(&act) };
+        let n = s.runs.len();
+        let more = |left: usize| if left > 0 { 30.0 } else { 0.0 };
+        // First the widths, then the place.
+        let mut ws: Vec<f32> = vec![];
+        for (i, q) in s.runs.iter().enumerate() {
+            let used: f32 = ws.iter().map(|w| w + REST + 20.0).sum();
+            let free = to - from - used - REST - more(n - i - 1);
+            let want = self.t.width(&self.b, &q.label, 13.5, 420);
+            let w = if whole { free } else { want.min(250.0) };
+            if i > 0 && (whole || w > free) {
+                break;
+            }
+            ws.push(w.min(free).max(0.0));
+        }
+        let rest = n - ws.len();
+        let all = ws.iter().map(|w| w + REST).sum::<f32>() + 20.0 * ws.len().saturating_sub(1) as f32 + more(rest);
+        let start = (to - all).max(from.min(to - all));
+        if !whole {
+            let q = Rect::new(start - 13.0, cy - 16.0, all + 26.0, 32.0);
+            self.b.boxed(q, 16.0, veil(0.055 + 0.06 * k));
+            self.hot(q, act);
+        }
+        let mut x = start;
+        for (q, w) in s.runs.iter().zip(&ws) {
+            self.icon(x + 6.5, cy, icons::TERMINAL, 13.0, 2.0, t3());
+            if *w > 24.0 {
+                let l = self.t.fit(&self.b, &q.label, *w, 13.5, 420);
+                self.txt(x + 21.0, cy, &l, 13.5, 420, mix(t2(), t1(), k));
+            }
+            let t = crate::runs::long(now - q.since);
+            x += w + REST;
+            let tw = self.t.width(&self.b, &t, 13.5, 600);
+            self.txt(x - tw, cy, &t, 13.5, 600, t1());
+            x += 20.0;
+        }
+        if rest > 0 {
+            let t = format!("+{rest}");
+            let w = self.t.width(&self.b, &t, 13.5, 600);
+            self.txt(start + all - w, cy, &t, 13.5, 600, t3());
+        }
+        start - if whole { 0.0 } else { 13.0 }
+    }
+
     /// Answer buttons at the foot of a session. Returns the height they take.
     fn answers(&mut self, s: &Session, r: Rect, pad: f32, o: f32) -> f32 {
         let Some(list) = s.question.as_ref().map(|q| &q.list) else { return 18.0 };
@@ -296,7 +466,7 @@ impl App {
     }
     fn answer_button(&mut self, r: Rect, text: &str, first: bool, act: Act) {
         let k = self.warm(&act);
-        let (fill, ink) = if first { (mix(T1, rgb(0xdbe8ff, 1.0), k), rgb(0, 1.0)) } else { (white(0.1 + 0.09 * k), T1) };
+        let (fill, ink) = if first { (mix(t1(), sky(0xdbe8ff), k), theme::back()) } else { (veil(0.1 + 0.09 * k), t1()) };
         self.b.boxed(r, 19.0, fill);
         self.mid(r.cx(), r.cy(), text, 15.0, 600, ink);
         self.hot(r, act);
@@ -336,10 +506,10 @@ impl App {
             let (cx, cy) = s.screen.cursor;
             let px = [x + cx as f32 * cw, y + cy as f32 * ch, cw, ch];
             if self.window_focus {
-                self.b.cell_corner(px, 3.0 * self.scale, rgb(0x5b9dff, 1.0), 1.5 * self.scale);
-                self.b.cell(px, rgb(0x2f80ff, 0.45));
+                self.b.cell_corner(px, 3.0 * self.scale, theme::glow(0x5b9dff, 1.0), 1.5 * self.scale);
+                self.b.cell(px, theme::glow(0x2f80ff, 0.45));
             } else {
-                self.b.cell_corner(px, 3.0 * self.scale, T3, self.scale);
+                self.b.cell_corner(px, 3.0 * self.scale, t3(), self.scale);
             }
         }
     }
@@ -351,6 +521,7 @@ impl App {
         let (top, low) = (clip.y * self.scale, clip.bottom() * self.scale);
         let now = self.now as f32;
         let glow = self.cfg.glow;
+        let power = self.cfg.motion.strength;
         for r in 0..rows.min(s.rows) {
             let y = y0 + r as f32 * ch;
             if y + ch < top || y > low {
@@ -360,27 +531,30 @@ impl App {
             // Backgrounds first, joined into runs.
             let mut c = 0;
             while c < s.cols {
-                let bg = |c: usize| if row[c].at & term::INVERSE != 0 { if row[c].fg == term::DEFAULT { 0xe2e2e6 } else { row[c].fg } } else { row[c].bg };
+                let bg = |c: usize| if row[c].at & term::INVERSE != 0 { if row[c].fg == term::DEFAULT { WRITING } else { row[c].fg } } else { row[c].bg };
                 let (b, a) = (bg(c), c);
                 while c < s.cols && bg(c) == b {
                     c += 1;
                 }
                 if b != term::DEFAULT && b != 0 {
-                    self.b.cell([x0 + a as f32 * cw, y, (c - a) as f32 * cw, ch], rgb(b, 1.0));
+                    self.b.cell([x0 + a as f32 * cw, y, (c - a) as f32 * cw, ch], if b == WRITING { tx() } else { rgb(theme::cell(b), 1.0) });
                 }
             }
             if let Some((a, b)) = sel.filter(|(a, b)| (a.0..=b.0).contains(&(r as i32))) {
                 let from = if r as i32 == a.0 { a.1.max(0) as f32 } else { 0.0 };
                 let to = if r as i32 == b.0 { (b.1.max(0) as f32).min(s.cols as f32) } else { s.cols as f32 };
                 if to > from {
-                    self.b.cell([x0 + from * cw, y, (to - from) * cw, ch], rgb(0x1a6dff, 0.45));
+                    self.b.cell([x0 + from * cw, y, (to - from) * cw, ch], theme::glow(0x1a6dff, 0.45));
                 }
             }
             for (c, q) in row.iter().enumerate() {
                 if q.at & term::TAIL != 0 || (q.c == ' ' && q.at & (term::UNDER | term::STRIKE) == 0) {
                     continue;
                 }
-                let mut col = if q.at & term::INVERSE != 0 { rgb(if q.bg == term::DEFAULT { 0 } else { q.bg }, 1.0) } else if q.fg == term::DEFAULT { TX } else { rgb(q.fg, 1.0) };
+                let mut col = if q.at & term::INVERSE != 0 { if q.bg == term::DEFAULT { theme::back() } else { rgb(theme::cell(q.bg), 1.0) } } else if q.fg == term::DEFAULT {
+                    // Dark writing on a strong colour would be hard to read.
+                    if theme::light() && q.bg != term::DEFAULT { theme::on(theme::cell(q.bg)) } else { tx() }
+                } else { rgb(theme::cell(q.fg), 1.0) };
                 if q.at & term::DIM != 0 {
                     col[3] *= 0.6;
                 }
@@ -394,11 +568,12 @@ impl App {
                     let k = age / 0.85;
                     let a = (k / 0.22).min(1.0);
                     let shine = if k < 0.22 { a } else { let z = (k - 0.22) / 0.78; (1.0 - z) * (1.0 - z) };
+                    let shine = (shine * power).min(1.0);
                     if glow > 0.0 {
-                        self.t.mono(&self.g, &mut self.b, x, y + base, q.c, false, size, wide, rgb(0x1f74ff, 0.95 * shine * glow), (4.0 * self.scale) as u8);
-                        self.t.mono(&self.g, &mut self.b, x, y + base, q.c, false, size, wide, rgb(0x8cc0ff, 0.8 * shine * glow), (1.6 * self.scale).max(1.0) as u8);
+                        self.t.mono(&self.g, &mut self.b, x, y + base, q.c, false, size, wide, theme::glow(0x1f74ff, 0.95 * shine * glow), (4.0 * self.scale) as u8);
+                        self.t.mono(&self.g, &mut self.b, x, y + base, q.c, false, size, wide, theme::glow(0x8cc0ff, 0.8 * shine * glow), (1.6 * self.scale).max(1.0) as u8);
                     }
-                    col = fade(mix(col, T1, shine), a);
+                    col = fade(mix(col, t1(), shine), a);
                 }
                 if q.c != ' ' && !self.line_art(q.c, x, y, wide, ch, col) {
                     self.t.mono(&self.g, &mut self.b, x, y + base, q.c, q.at & term::BOLD != 0, size, wide, col, 0);
@@ -517,7 +692,7 @@ impl App {
             }
             let round = if small { 8.0 } else { 12.0 };
             let act = Act::Shot(q.path.clone());
-            self.b.boxed(at, round, rgb(0x121214, 1.0));
+            self.b.boxed(at, round, ground(0x121214, 1.0));
             match pic {
                 Some((tex, _)) => {
                     let lit = self.warm(&act);
@@ -526,10 +701,10 @@ impl App {
                 }
                 None => {
                     let x = ((self.now / 1.6).fract() as f32 * 1.8 - 0.4) * w;
-                    self.b.lit(at, round, x, w * 0.5, h * 1.4, 0.0, rgb(0x3c82ff, 0.5), rgb(0x1e50ff, 0.2), 0.45, 0.7);
+                    self.b.lit(at, round, x, w * 0.5, h * 1.4, 0.0, theme::glow(0x3c82ff, 0.5), theme::glow(0x1e50ff, 0.2), 0.45, 0.7);
                 }
             }
-            self.b.framed(at, round, CLEAR, white(0.1), 1.0);
+            self.b.framed(at, round, CLEAR, veil(0.1), 1.0);
         }
     }
 
@@ -544,9 +719,15 @@ impl App {
         let glow = self.cfg.glow;
         self.b.alpha = o;
         self.light.behind(&mut self.b, f, 28.0, glow);
-        self.b.boxed(f, 28.0, rgb(0x08090d, 0.94));
+        let glassy = self.glassy();
+        if glassy < 1.0 {
+            self.b.boxed(f, 28.0, ground(0x08090d, 0.94));
+        }
+        self.plate(f, 28.0, 0.3, 0.0);
         self.light.inside(&mut self.b, f, 28.0, glow);
-        self.b.framed(f, 28.0, CLEAR, white(0.09), 1.0);
+        if glassy < 1.0 {
+            self.b.framed(f, 28.0, CLEAR, veil(0.09 * (1.0 - glassy)), 1.0);
+        }
         self.hot(f, Act::Field);
         self.b.clip = f;
         let (x, w) = (f.x, f.w);
@@ -565,15 +746,15 @@ impl App {
             for i in 0..self.hold.len() {
                 let pic = self.pics.get(&self.hold[i]).and_then(|p| p.as_ref()).map(|p| (p.tex, p.w / p.h));
                 let r = Rect::new(bx, y + 12.0, 64.0 * pic.map_or(1.0, |p| p.1.clamp(0.4, 2.4)), 64.0);
-                self.b.boxed(r, 12.0, rgb(0x1a1a1f, 1.0));
+                self.b.boxed(r, 12.0, ground(0x1a1a1f, 1.0));
                 if let Some((tex, _)) = pic {
                     self.b.picture(r, 12.0, tex, 1.0, [0.0, 0.0, 1.0, 1.0]);
                 }
                 let act = Act::Drop(i);
                 let k = self.warm(&act);
                 let c = Rect::new(r.right() - 28.0, r.y + 4.0, 24.0, 24.0);
-                self.b.boxed(c, 12.0, mix(rgb(0, 0.66), rgb(0x303038, 1.0), k));
-                self.icon(c.cx(), c.cy(), icons::X, 13.0, 2.4, T1);
+                self.b.boxed(c, 12.0, mix(fade(theme::back(), 0.66), ground(0x303038, 1.0), k));
+                self.icon(c.cx(), c.cy(), icons::X, 13.0, 2.4, t1());
                 self.hot(c, act);
                 bx = r.right() + 8.0;
             }
@@ -583,26 +764,42 @@ impl App {
             let cy = y + 27.0;
             let name = pictures::SOURCES.iter().find(|s| s.0 == self.cfg.pictures).map_or("", |s| s.1);
             let k = self.warm(&Act::Sources);
-            self.icon(x + 27.0, cy, icons::PICTURE, 18.0, 1.9, mix(T2, T1, k));
-            let nw = self.txt(x + 44.0, cy, name, 14.0, 420, mix(T2, T1, k));
+            self.icon(x + 27.0, cy, icons::PICTURE, 18.0, 1.9, mix(t2(), t1(), k));
+            let nw = self.txt(x + 44.0, cy, name, 14.0, 420, mix(t2(), t1(), k));
             self.hot(Rect::new(x + 12.0, cy - 17.0, nw + 44.0, 34.0), Act::Sources);
             if self.hold.is_empty() {
                 let l = SHAPES.iter().enumerate().map(|(i, s)| (self.lang.t(s.0).to_string(), Act::Shape(i), i == self.shape)).collect();
                 self.choice(l, x + w - 14.0, cy, 34.0, 14.0, "shape");
             }
         }
+        let ask = ss.iter().find(|s| s.id() == focus).and_then(Session::waiting);
+        if let Some((l, button)) = self.boosted_lines(ask) {
+            for (i, t) in l.iter().enumerate() {
+                self.txt(x + 24.0, y + 22.0 + 20.0 * i as f32, t, 14.0, 420, t2());
+            }
+            let act = Act::OwnWords;
+            let k = self.warm(&act);
+            let r = Rect::new(x + w - 12.0 - button, y + 7.0, button, 30.0);
+            self.b.boxed(r, 15.0, veil(0.08 + 0.06 * k));
+            self.mid(r.cx(), r.cy(), self.lang.t(T::boost_undo), 14.0, 600, mix(t2(), t1(), k));
+            self.hot(r, act);
+        }
         // Buttons and the text itself
+        let boosting = self.boosting();
         let by = f.bottom() - 28.0;
         let turn = self.making || self.card == Some(Card::Plus);
         self.round(x + 28.0, by, 44.0, if turn { icons::X } else { icons::PLUS }, 19.0, Act::Plus);
         let full = self.full();
         let k = self.warm(&Act::Send);
         let r = Rect::new(x + w - 50.0, by - 22.0, 44.0, 44.0);
-        if full {
-            self.b.halo(r, 22.0, 9.0, rgb(0x1e68ff, 0.6 * glow), -1.0, 0.0);
-            self.b.framed(r, 22.0, mix(BLUE, rgb(0x3d86ff, 1.0), k), rgb(0x8fc0ff, 1.0), 1.0);
+        if boosting {
+            let (c, c2) = self.ring_of(None);
+            self.b.spinner(r.inset(3.0), 2.0, (self.now / 1.5).fract() as f32, c, c2);
+        } else if full {
+            self.b.halo(r, 22.0, 9.0, theme::glow(0x1e68ff, 0.6 * glow), -1.0, 0.0);
+            self.b.framed(r, 22.0, mix(blue(), theme::glow(0x3d86ff, 1.0), k), theme::glow(0x8fc0ff, 1.0), 1.0);
         }
-        self.icon(r.cx(), r.cy(), icons::SEND, 19.0, 2.2, if full { T1 } else { mix(T3, T1, k) });
+        self.icon(r.cx(), r.cy(), icons::SEND, 19.0, 2.2, if boosting { t1() } else if full { on_accent() } else { mix(t3(), t1(), k) });
         self.hot(r, Act::Send);
 
         self.microphone(x + w - 72.0, by);
@@ -610,7 +807,8 @@ impl App {
         let show = self.lines.len().min(8);
         let left = x + 56.0;
         let top = f.bottom() - 16.0 - 24.0 * show as f32;
-        self.b.clip = Rect::new(left - 4.0, top - 4.0, w - 152.0, 24.0 * show as f32 + 8.0).cut(&f);
+        self.model_button(x + w - 98.0, by);
+        self.b.clip = Rect::new(left - 4.0, top - 4.0, w - 152.0 - self.pill, 24.0 * show as f32 + 8.0).cut(&f);
         if self.edit.is_empty() {
             let p = if !self.making { T::message } else if self.hold.is_empty() { T::describe } else { T::change_it };
             let p = self.lang.t(p);
@@ -622,7 +820,7 @@ impl App {
                 Voice::Writing(_) => self.lang.t(T::writes).into(),
                 _ => p.to_string(),
             };
-            self.txt(left, top + 12.0, &p, 16.0, 420, T3);
+            self.txt(left, top + 12.0, &p, 16.0, 420, t3());
         }
         let picked = self.edit.picked();
         for i in self.first_line..(self.first_line + show).min(self.lines.len()) {
@@ -631,15 +829,15 @@ impl App {
             if let Some((p, q)) = picked.filter(|(p, q)| *p <= b && *q > a) {
                 let from = self.t.width(&self.b, &self.edit.text[a..p.clamp(a, b)], 16.0, 420);
                 let to = self.t.width(&self.b, &self.edit.text[a..q.clamp(a, b)], 16.0, 420) + if q > b { 5.0 } else { 0.0 };
-                self.b.boxed(Rect::new(left + from, cy - 12.0, to - from, 24.0), 4.0, rgb(0x1a6dff, 0.5));
+                self.b.boxed(Rect::new(left + from, cy - 12.0, to - from, 24.0), 4.0, theme::glow(0x1a6dff, 0.5));
             }
-            self.t.draw(&self.g, &mut self.b, left, cy, &self.edit.text[a..b], 16.0, 420, T1);
+            self.t.draw(&self.g, &mut self.b, left, cy, &self.edit.text[a..b], 16.0, 420, if boosting { t2() } else { t1() });
         }
-        if self.window_focus && self.view.is_none() {
-            let on = self.light.l.x > 0.4 || (self.now / 0.53) as i64 % 2 == 0;
+        if self.window_focus && self.view.is_none() && self.card != Some(Card::Settings) {
+            let on = self.light.busy() || (self.now / 0.53) as i64 % 2 == 0;
             if on {
                 let cy = top + 12.0 + self.caret.1.x - 24.0 * self.first_line as f32;
-                self.b.boxed(Rect::new(left + self.caret.0.x, cy - 10.0, 2.0, 20.0), 1.0, rgb(0xa9d0ff, 1.0));
+                self.b.boxed(Rect::new(left + self.caret.0.x, cy - 10.0, 2.0, 20.0), 1.0, if theme::light() { blue() } else { theme::tint(Tint::Field, 0xa9d0ff, 1.0) });
             }
         }
         self.b.free(self.w, self.h);
@@ -648,20 +846,60 @@ impl App {
     }
 
     /// The button for speaking. It swells with the voice while it listens.
+    /// What the button for the model shows: session, model and effort. A narrow field only has room for the model.
+    fn model_text(&mut self) -> Option<(String, String, String)> {
+        let s = self.focused().filter(|_| !self.making).filter(|s| !s.raw())?;
+        crate::models::known(s.pane.agent.as_deref()?)?;
+        let (id, used) = (s.id().to_string(), s.uses());
+        let slim = self.field.goal().w < 600.0;
+        let name = if used.model.is_empty() { self.lang.t(T::model).into() } else { used.model };
+        let name = self.t.fit(&self.b, &name, if slim { 96.0 } else { 190.0 }, 14.0, 420);
+        Some((id, name, if slim { String::new() } else { crate::models::label(&used.effort) }))
+    }
+
+    /// Makes room for that button in the text field.
+    fn place_model(&mut self) {
+        self.pill_text = self.model_text();
+        let pill = self.pill_text.clone().map_or(0.0, |(_, name, effort)| {
+            let e = if effort.is_empty() { 0.0 } else { self.t.width(&self.b, &effort, 14.0, 420) + 7.0 };
+            self.t.width(&self.b, &name, 14.0, 420) + e + 50.0
+        });
+        if (pill - self.pill).abs() > 0.5 {
+            self.pill = pill;
+            let h = self.field_h;
+            self.fold();
+            if h != self.field_h {
+                self.place_field(false);
+            }
+        }
+    }
+
+    fn model_button(&mut self, right: f32, cy: f32) {
+        let Some((id, name, effort)) = self.pill_text.clone() else { return };
+        let act = Act::Models(id);
+        let k = if matches!(self.card, Some(Card::Models(_))) { 1.0 } else { self.warm(&act) };
+        let r = Rect::new(right - self.pill + 8.0, cy - 17.0, self.pill - 8.0, 34.0);
+        self.b.boxed(r, 17.0, veil(0.09 * k));
+        let w = self.txt(r.x + 12.0, cy, &name, 14.0, 420, mix(t2(), t1(), k));
+        self.txt(r.x + 19.0 + w, cy, &effort, 14.0, 420, mix(t3(), t2(), k));
+        self.icon(r.right() - 15.0, cy, icons::DOWN, 13.0, 2.2, mix(t3(), t1(), k));
+        self.hot(r, act);
+    }
+
     fn microphone(&mut self, cx: f32, cy: f32) {
-        const RED: Rgba = rgb(0xff5148, 1.0);
         let r = Rect::new(cx - 18.0, cy - 18.0, 36.0, 36.0);
         match &self.voice {
             Voice::Off => return self.round(cx, cy, 44.0, icons::MIC, 19.0, Act::Voice),
             Voice::Listening(_) => {
                 let l = self.level.x.clamp(0.0, 1.0);
-                self.b.halo(r, 18.0, 4.0 + 14.0 * l, rgb(0x1e68ff, 0.4 + 0.55 * l), -1.0, 0.0);
-                self.b.framed(r, 18.0, BLUE, rgb(0x8fc0ff, 1.0), 1.0);
-                self.icon(cx, cy, icons::MIC, 18.0, 1.9, T1);
+                self.b.halo(r, 18.0, 4.0 + 14.0 * l, theme::glow(0x1e68ff, 0.4 + 0.55 * l), -1.0, 0.0);
+                self.b.framed(r, 18.0, blue(), theme::glow(0x8fc0ff, 1.0), 1.0);
+                self.icon(cx, cy, icons::MIC, 18.0, 1.9, on_accent());
             }
             Voice::Writing(_) => {
-                self.b.spinner(r, 2.0, (self.now / 1.5).fract() as f32);
-                self.icon(cx, cy, icons::MIC, 17.0, 1.9, T1);
+                let (c, c2) = self.ring_of(None);
+                self.b.spinner(r, 2.0, (self.now / 1.5).fract() as f32, c, c2);
+                self.icon(cx, cy, icons::MIC, 17.0, 1.9, t1());
             }
             Voice::Failed(_) => {
                 self.b.framed(r, 18.0, CLEAR, RED, 2.0);
@@ -686,12 +924,12 @@ impl App {
                 self.awake = true;
             }
             let r = Rect::new(start + s.0.x, cy - h / 2.0, s.1.x, h);
-            self.b.boxed(r, h / 2.0, white(0.12));
-            self.b.lit(r, h / 2.0, r.w / 2.0, r.w * 0.8, 11.0, 0.0, rgb(0x468cff, 0.75 * self.cfg.glow), rgb(0x468cff, 0.3 * self.cfg.glow), 0.5, 0.8);
+            self.b.boxed(r, h / 2.0, veil(0.12));
+            self.b.lit(r, h / 2.0, r.w / 2.0, r.w * 0.8, 11.0, 0.0, theme::glow(0x468cff, 0.75 * self.cfg.glow), theme::glow(0x468cff, 0.3 * self.cfg.glow), 0.5, 0.8);
         }
         for (i, (text, act, on)) in l.into_iter().enumerate() {
             let k = self.warm(&act);
-            self.mid(x + ws[i] / 2.0, cy, &text, size, 420, if on { T1 } else { mix(T3, T1, k) });
+            self.mid(x + ws[i] / 2.0, cy, &text, size, 420, if on { t1() } else { mix(t3(), t1(), k) });
             self.hot(Rect::new(x, cy - h / 2.0, ws[i], h), act);
             x += ws[i];
         }
@@ -707,11 +945,33 @@ impl App {
             let on = self.focus.as_deref() == Some(s.id());
             let k = self.warm(&act);
             let r = Rect::new(x - 22.0, G + 5.0, 44.0, 44.0);
-            self.b.boxed(r, 22.0, white(if on { 0.12 } else { 0.08 * k }));
+            self.b.boxed(r, 22.0, veil(if on { 0.12 } else { 0.08 * k }));
             self.mark(x, G + 27.0, s, None);
             self.hot(r, act);
         }
         self.sessions = ss;
+    }
+
+    /// The button for a new version, and how much room it takes. It fills up while that is made ready.
+    fn update_button(&mut self, right: f32, cy: f32, tight: bool) -> f32 {
+        if self.news_o.x < 0.01 {
+            return 0.0;
+        }
+        let words = [T::update, T::updating].map(|t| self.lang.t(t));
+        let w = if tight { 38.0 } else { words.iter().map(|t| self.t.width(&self.b, t, 14.0, 600)).fold(0.0, f32::max) + 28.0 };
+        let r = Rect::new(right - w, cy - 19.0, w, 38.0);
+        let k = self.warm(&Act::Update);
+        self.b.alpha = self.news_o.x;
+        let part = if self.built.is_some() { self.bar } else { 1.0 };
+        self.b.boxed(r, 19.0, veil(0.12));
+        self.b.clip = Rect::new(r.x, r.y, r.w * part, r.h);
+        self.b.boxed(r, 19.0, mix(blue(), theme::glow(0x3d86ff, 1.0), k));
+        self.b.free(self.w, self.h);
+        let ink = mix(t1(), on_accent(), part);
+        if tight { self.icon(r.cx(), cy, icons::UPDATE, 17.0, 2.0, ink) } else { self.mid(r.cx(), cy, words[self.built.is_some() as usize], 14.0, 600, ink) }
+        self.b.alpha = 1.0;
+        self.hot(r, Act::Update);
+        w + 10.0
     }
 
     fn toolbar(&mut self) {
@@ -720,42 +980,55 @@ impl App {
             return;
         }
         let round = r.h / 2.0;
-        self.b.boxed(r, round, white(0.042));
+        self.b.boxed(r, round, veil(0.042 * (1.0 - self.glassy())));
+        self.plate(r, round, 0.22, 0.0);
         self.round(r.right() - 28.0, r.cy(), 44.0, icons::TUNE, 19.0, Act::Settings);
         self.round(r.right() - 72.0, r.cy(), 44.0, icons::PLUS, 19.0, Act::New);
+        let tight = r.w < 480.0;
+        let taken = 104.0 + self.update_button(r.right() - 98.0, r.cy(), tight) * self.news_o.x;
         if self.narrow() {
             return;
         }
-        let l: Vec<_> = self.limits.iter().filter(|l| !self.cfg.hidden_limits.contains(&l.name)).cloned().collect();
+        let mut l: Vec<_> = self.limits.iter().filter(|l| self.shown(&l.name)).cloned().collect();
         if l.is_empty() {
             return;
         }
-        let tight = r.w < 480.0;
         let k = self.warm(&Act::Limits);
         let mut x = r.x + 16.0;
         let start = r.x + 6.0;
         // Lay out first, so that the hover body fits its content.
-        let ws: Vec<f32> = l.iter().map(|q| if q.money.is_some() { 23.0 + self.t.width(&self.b, q.money.as_deref().unwrap_or(""), 14.0, 600) } else if tight { 26.0 } else { 34.0 + self.t.width(&self.b, &format!("{} %", q.tightest()), 14.0, 600) }).collect();
-        let whole = ws.iter().sum::<f32>() + 18.0 * (l.len() - 1) as f32 + 22.0;
-        let whole = whole.min(r.w - 104.0);
-        self.b.boxed(Rect::new(start, r.cy() - 22.0, whole, 44.0), 22.0, white(0.06 * k));
+        let mut widths = |tight: bool| -> Vec<f32> { l.iter().map(|q| if q.money.is_some() { 23.0 + self.t.width(&self.b, q.money.as_deref().unwrap_or(""), 14.0, 600) } else if tight { 26.0 } else { 34.0 + self.t.width(&self.b, &format!("{} %", q.tightest()), 14.0, 600) }).collect() };
+        let whole = |ws: &[f32]| ws.iter().sum::<f32>() + 18.0 * (ws.len() - 1) as f32 + 22.0;
+        let room = r.w - taken;
+        // Rings alone if there is no room for the numbers, and nothing that is cut in half.
+        let mut ws = widths(tight);
+        let tight = tight || whole(&ws) > room;
+        if tight {
+            ws = widths(true);
+        }
+        while ws.len() > 1 && whole(&ws) > room {
+            ws.pop();
+            l.pop();
+        }
+        let whole = whole(&ws).min(room);
+        self.b.boxed(Rect::new(start, r.cy() - 22.0, whole, 44.0), 22.0, veil(0.06 * k));
         self.b.clip = Rect::new(start, r.y, whole, r.h);
         for (q, w) in l.iter().zip(&ws) {
             let full = q.tightest() >= 80;
-            let ink = mix(T2, T1, k);
+            let ink = mix(t2(), t1(), k);
             if let Some(m) = &q.money {
                 if let Some(p) = q.logo() {
                     self.icon(x + 7.5, r.cy(), p, 15.0, 0.0, ink);
                 }
                 self.txt(x + 23.0, r.cy(), m, 14.0, 600, ink);
             } else {
-                self.b.ring(Rect::new(x, r.cy() - 13.0, 26.0, 26.0), 2.5, q.tightest().min(100) as f32 / 100.0, if full { rgb(0xff5148, 1.0) } else { rgb(0x3d8bff, 1.0) }, white(0.13));
+                self.b.ring(Rect::new(x, r.cy() - 13.0, 26.0, 26.0), 2.5, q.tightest().min(100) as f32 / 100.0, if full { rgb(0xff5148, 1.0) } else { theme::glow(0x3d8bff, 1.0) }, veil(0.13));
                 match q.logo() {
                     Some(p) => self.icon(x + 13.0, r.cy(), p, 12.0, 0.0, ink),
                     None => self.mid(x + 13.0, r.cy(), &q.name.chars().take(1).collect::<String>(), 12.0, 700, ink),
                 }
                 if !tight {
-                    self.txt(x + 34.0, r.cy(), &format!("{} %", q.tightest()), 14.0, 600, if full { rgb(0xff8a83, 1.0) } else { ink });
+                    self.txt(x + 34.0, r.cy(), &format!("{} %", q.tightest()), 14.0, 600, if full { warning() } else { ink });
                 }
             }
             x += w + 18.0;
@@ -764,7 +1037,7 @@ impl App {
         self.b.free(self.w, self.h);
     }
 
-    fn card_rows(&mut self, c: &Card) -> Vec<Row> {
+    pub fn card_rows(&mut self, c: &Card) -> Vec<Row> {
         let l = self.lang;
         match c {
             Card::Plus => vec![item(icons::CLIP, l.t(T::attach), Act::Attach), item(icons::PICTURE, l.t(T::make), Act::Make)],
@@ -803,7 +1076,7 @@ impl App {
             }
             Card::Limits => {
                 let mut v = vec![Row::Title(l.t(T::limits).into())];
-                v.extend(self.limits.iter().filter(|q| !self.cfg.hidden_limits.contains(&q.name)).cloned().map(Row::Service));
+                v.extend(self.limits.iter().filter(|q| self.shown(&q.name)).cloned().map(Row::Service));
                 v
             }
             Card::New { cwd, .. } => {
@@ -830,34 +1103,21 @@ impl App {
                 }
                 v.push(Row::Item { icon: None, logo: None, text: l.t(T::other_folder).into(), sub: String::new(), right: String::new(), tick: false, act: Act::OtherFolder });
                 v.push(Row::Title(String::new()));
-                for &i in &self.agents {
+                for &i in self.agents.iter().filter(|i| self.offered(**i)) {
                     let a = AGENTS[i];
                     v.push(Row::Item { icon: None, logo: icons::logo(a.0).or(Some("")), text: a.2.into(), sub: String::new(), right: String::new(), tick: false, act: Act::Start(Some(i)) });
+                }
+                for (i, a) in self.cfg.agents.iter().enumerate().filter(|a| !a.1.name.trim().is_empty() && !a.1.command.trim().is_empty()) {
+                    v.push(Row::Item { icon: None, logo: Some(""), text: a.name.trim().into(), sub: String::new(), right: String::new(), tick: false, act: Act::StartOwn(i) });
                 }
                 v.push(item(icons::TERMINAL, l.t(T::shell), Act::Start(None)));
                 v
             }
-            Card::Settings => {
-                let mut v = vec![Row::Title(l.t(T::show_limits).into())];
-                if self.limits.is_empty() {
-                    v.push(Row::Note(l.t(T::no_limits).into()));
-                }
-                for q in &self.limits {
-                    v.push(Row::Switch { logo: q.logo(), text: q.name.clone(), on: !self.cfg.hidden_limits.contains(&q.name), act: Act::ShowLimit(q.name.clone()) });
-                }
-                v.push(Row::Title(l.t(T::looks).into()));
-                let g = self.cfg.glow;
-                v.push(Row::Choice { text: l.t(T::glow).into(), options: vec![(l.t(T::off).into(), Act::Glow(0), g < 0.1), (l.t(T::calm).into(), Act::Glow(1), (0.1..0.8).contains(&g)), (l.t(T::strong).into(), Act::Glow(2), g >= 0.8)] });
-                v.push(Row::Switch { logo: None, text: l.t(T::glow_words).into(), on: self.cfg.words, act: Act::Words });
-                let s = self.cfg.text;
-                v.push(Row::Choice { text: l.t(T::size).into(), options: vec![(l.t(T::small).into(), Act::Size(0), s < 13.5), (l.t(T::normal).into(), Act::Size(1), (13.5..15.0).contains(&s)), (l.t(T::large).into(), Act::Size(2), s >= 15.0)] });
-                v.push(Row::Title(String::new()));
-                v.push(item(icons::MIC, l.t(T::voice), Act::VoiceCard));
-                v
-            }
+            // It has a window of its own, see settings.rs.
+            Card::Settings => vec![],
             Card::Menu { id, .. } => {
                 let Some(s) = self.session(id) else { return vec![] };
-                let (agent, direct) = (s.pane.agent.is_some(), s.direct);
+                let (agent, direct) = (s.agent().is_some(), s.direct);
                 let big = self.big();
                 let mut v = vec![item(icons::SPLIT_RIGHT, l.t(T::beside), Act::NewAt(id.clone(), 0)), item(icons::SPLIT_BELOW, l.t(T::below), Act::NewAt(id.clone(), 1))];
                 if !(big.len() == 1 && big[0] == *id) {
@@ -875,34 +1135,72 @@ impl App {
                 v.push(item(icons::X, l.t(T::close), Act::AskClose(id.clone())));
                 v
             }
+            Card::Runs { id, .. } => {
+                let Some(s) = self.session(id).filter(|s| !s.runs.is_empty()) else { return vec![] };
+                let mut v = vec![Row::Title(l.t(T::runs).into())];
+                v.extend(s.runs.iter().map(|q| Row::Run(q.text.chars().take(700).collect(), q.since)));
+                v
+            }
+            Card::Models(id) => {
+                let Some(used) = self.session(id).map(|s| s.uses()) else { return vec![] };
+                let mut list = self.models_of(id);
+                if list.is_empty() {
+                    return vec![Row::Title(l.t(T::models_loading).into())];
+                }
+                let long = list.len() > 12;
+                if long && self.find.is_empty() {
+                    list.sort_by_key(|m| !crate::models::same(m, &used.model));
+                }
+                let mut v = vec![];
+                let now = list.iter().find(|m| crate::models::same(m, &used.model));
+                if let Some(m) = now.filter(|m| !m.efforts.is_empty() && self.find.is_empty()) {
+                    v.push(Row::Title(l.t(T::effort).into()));
+                    v.push(Row::Lever { id: id.clone(), at: m.efforts.iter().position(|e| *e == used.effort), levels: m.efforts.clone() });
+                }
+                v.push(Row::Title(if !self.find.is_empty() { self.find.clone() } else { l.t(if long { T::search } else { T::model }).into() }));
+                let find = self.find.to_lowercase();
+                let many = list.iter().any(|m| m.by != list[0].by);
+                let n = v.len();
+                v.extend(list.iter().filter(|m| find.split_whitespace().all(|w| m.name.to_lowercase().contains(w) || m.id.to_lowercase().contains(w))).map(|m| Row::Item {
+                    icon: None,
+                    logo: None,
+                    text: m.name.clone(),
+                    sub: String::new(),
+                    right: if many { m.by.clone() } else { String::new() },
+                    tick: now == Some(m),
+                    act: Act::Model(id.clone(), m.id.clone(), m.by.clone()),
+                }));
+                if v.len() == n {
+                    v.push(Row::Note(l.t(T::no_model).into()));
+                }
+                v
+            }
             Card::Sure { id, .. } => vec![Row::Title(l.t(T::close_sure).into()), item(icons::X, l.t(T::close), Act::Close(id.clone()))],
         }
     }
 
     fn paint_card(&mut self) {
         let Some(card) = self.card.clone() else { return };
+        if card == Card::Settings {
+            return self.paint_settings();
+        }
         let rows = self.card_rows(&card);
         if rows.is_empty() {
             self.card = None;
             return;
         }
-        let w = if matches!(card, Card::Settings | Card::Limits | Card::Voice | Card::Key(_) | Card::New { .. }) { 380f32 } else { 316.0 }.min(self.w - 24.0);
+        let w = if matches!(card, Card::Limits | Card::Voice | Card::Key(_) | Card::New { .. } | Card::Models(_)) { 380f32 } else if matches!(card, Card::Runs { .. }) { 520.0 } else { 316.0 }.min(self.w - 24.0);
         let inner = w - 44.0;
-        let mut hs = vec![];
-        for r in &rows {
-            hs.push(match r {
-                Row::Title(t) if t.is_empty() => 10.0,
-                Row::Title(_) => 38.0,
-                Row::Note(t) => 12.0 + 19.0 * self.t.wrap(&self.b, t, inner, 13.0, 420).len() as f32,
-                Row::Item { sub, .. } if !sub.is_empty() => 52.0,
-                Row::Item { .. } | Row::Switch { .. } | Row::Choice { .. } => 46.0,
-                Row::Service(l) => 44.0 + 24.0 * l.bars.len() as f32,
-            });
-        }
-        let h = (hs.iter().sum::<f32>() + 16.0).min(self.h - 24.0);
+        let hs: Vec<f32> = rows.iter().map(|r| self.row_height(r, inner)).collect();
+        let all = hs.iter().sum::<f32>() + 16.0;
+        // A list of models never covers the button that opened it.
+        let most = if matches!(card, Card::Models(_)) { (self.field.now().y - 22.0).min(560.0) } else { self.h - 24.0 };
+        let h = all.min(most.max(120.0));
+        let scroll = self.scrolled(all - h);
         let tools = self.tools.goal();
         let (x, y, up) = match &card {
             Card::Plus | Card::Sources => (self.field.now().x, self.field.now().y - 10.0 - h, true),
+            Card::Models(_) => (self.field.now().right() - 90.0 - w, self.field.now().y - 10.0 - h, true),
             Card::Voice | Card::Key(_) => (self.field.now().right() - w, self.field.now().y - 10.0 - h, true),
             Card::New { at: Some((id, _)), .. } => {
                 let r = self.session(id).map_or(self.stage, |s| s.r.now());
@@ -910,20 +1208,20 @@ impl App {
             }
             Card::Limits | Card::Settings | Card::New { .. } if self.narrow() => (tools.right() - w, tools.bottom() + 10.0, false),
             Card::Limits | Card::Settings | Card::New { .. } => (tools.right() - w, tools.y - 10.0 - h, true),
-            Card::Menu { x, y, .. } | Card::Sure { x, y, .. } => (*x, *y, false),
+            Card::Menu { x, y, .. } | Card::Sure { x, y, .. } | Card::Runs { x, y, .. } => (*x, *y, false),
         };
         let r = Rect::new(x.clamp(12.0, (self.w - w - 12.0).max(12.0)), y.clamp(12.0, (self.h - h - 12.0).max(12.0)), w, h);
         self.card_r = r;
         let o = self.card_o.x;
-        let r = Rect { y: r.y + (1.0 - o) * if up { 14.0 } else { -12.0 }, ..r };
+        let r = Rect { y: r.y + (1.0 - o) * if up { 14.0 } else { -12.0 } * self.cfg.motion.strength, ..r };
         self.b.free(self.w, self.h);
         self.b.alpha = o.clamp(0.0, 1.0);
-        self.b.halo(r, 22.0, 34.0, rgb(0, 0.8), -1.0, 0.0);
-        self.b.framed(r, 22.0, rgb(0x0f1016, 1.0), white(0.11), 1.0);
-        self.b.lit(r, 22.0, r.w / 2.0, r.w * 0.5, 8.0, 1.0, rgb(0x78b0ff, 0.6 * self.cfg.glow), rgb(0x78b0ff, 0.3 * self.cfg.glow), 0.5, 0.8);
+        self.b.halo(r, 22.0, 34.0, theme::shade(0.8), -1.0, 0.0);
+        self.body(r, 22.0, 0.36, ground(0x0f1016, 1.0), 0.11);
+        self.b.lit(r, 22.0, r.w / 2.0, r.w * 0.5, 8.0, 1.0, theme::glow(0x78b0ff, 0.6 * self.cfg.glow), theme::glow(0x78b0ff, 0.3 * self.cfg.glow), 0.5, 0.8);
         self.hot(r, Act::Nothing);
         self.b.clip = r.inset(1.0);
-        let mut y = r.y + 8.0;
+        let mut y = r.y + 8.0 - scroll;
         for (row, h) in rows.into_iter().zip(hs) {
             self.card_row(row, Rect::new(r.x + 8.0, y, r.w - 16.0, h));
             y += h;
@@ -932,28 +1230,43 @@ impl App {
         self.b.alpha = 1.0;
     }
 
-    fn card_row(&mut self, row: Row, r: Rect) {
+    pub fn row_height(&mut self, row: &Row, inner: f32) -> f32 {
+        match row {
+            Row::Title(t) if t.is_empty() => 10.0,
+            Row::Title(_) => 38.0,
+            Row::Note(t) => 12.0 + 19.0 * self.t.wrap(&self.b, t, inner, 13.0, 420).len() as f32,
+            Row::Item { sub, .. } if !sub.is_empty() => 52.0,
+            Row::Run(t, _) => 14.0 + 20.0 * self.t.wrap(&self.b, t, inner - 78.0, 14.0, 420).len().min(6) as f32,
+            Row::Lever { .. } => 76.0,
+            Row::Service(l) => 44.0 + 24.0 * l.bars.len() as f32,
+            _ => self.own_row_height(row, inner),
+        }
+    }
+
+    pub fn card_row(&mut self, row: Row, r: Rect) {
         let left = r.x + 14.0;
         match row {
-            Row::Title(t) if t.is_empty() => self.b.boxed(Rect::new(left, r.cy(), r.w - 28.0, 1.0), 0.0, white(0.08)),
+            Row::Title(t) if t.is_empty() => self.b.boxed(Rect::new(left, r.cy(), r.w - 28.0, 1.0), 0.0, veil(0.08)),
             Row::Title(t) => {
-                self.txt(left, r.y + 22.0, &t, 14.0, 600, T3);
+                self.txt(left, r.y + 22.0, &t, 14.0, 600, t3());
             }
             Row::Note(t) => {
                 for (i, l) in self.t.wrap(&self.b, &t, r.w - 28.0, 13.0, 420).iter().enumerate() {
-                    self.txt(left, r.y + 10.0 + 19.0 * i as f32, l, 13.0, 420, T2);
+                    self.txt(left, r.y + 10.0 + 19.0 * i as f32, l, 13.0, 420, t2());
                 }
             }
             Row::Item { icon, logo, text, sub, right, tick, act } => {
                 let k = self.warm(&act);
-                self.b.boxed(r, 16.0, white(0.08 * k));
-                let ink = mix(T2, T1, k);
+                self.b.boxed(r, 16.0, veil(0.08 * k));
+                let ink = mix(t2(), t1(), k);
                 let mut x = left;
                 if let Some(i) = icon {
                     self.icon(x + 9.0, r.cy(), i, 17.0, 1.9, ink);
                     x += 30.0;
                 } else if let Some(l) = logo {
-                    if l.is_empty() {
+                    if l == " " {
+                        // Only keeps the place, so that all names stand in one line.
+                    } else if l.is_empty() {
                         self.mid(x + 9.0, r.cy(), &text.chars().take(1).collect::<String>(), 14.0, 700, ink);
                     } else {
                         self.icon(x + 9.0, r.cy(), l, 15.0, 0.0, ink);
@@ -963,28 +1276,32 @@ impl App {
                 let room = r.right() - x - 44.0;
                 if sub.is_empty() {
                     let t = self.t.fit(&self.b, &text, room, 15.0, 420);
-                    self.txt(x, r.cy(), &t, 15.0, 420, if tick { T1 } else { ink });
+                    self.txt(x, r.cy(), &t, 15.0, 420, if tick { t1() } else { ink });
                 } else {
                     let t = self.t.fit(&self.b, &text, room, 15.0, 600);
-                    self.txt(x, r.cy() - 9.0, &t, 15.0, 600, mix(TX, T1, k));
+                    self.txt(x, r.cy() - 9.0, &t, 15.0, 600, mix(tx(), t1(), k));
                     let t = self.t.fit(&self.b, &sub, room, 13.0, 420);
-                    self.txt(x, r.cy() + 10.0, &t, 13.0, 420, T3);
+                    self.txt(x, r.cy() + 10.0, &t, 13.0, 420, t3());
                 }
                 if tick {
-                    self.icon(r.right() - 20.0, r.cy(), icons::CHECK, 17.0, 2.4, rgb(0x2f80ff, 1.0));
+                    self.icon(r.right() - 20.0, r.cy(), icons::CHECK, 17.0, 2.4, theme::glow(0x2f80ff, 1.0));
                 } else if !right.is_empty() {
                     let w = self.t.width(&self.b, &right, 13.0, 420);
-                    self.txt(r.right() - 14.0 - w, r.cy(), &right, 13.0, 420, T3);
+                    self.txt(r.right() - 14.0 - w, r.cy(), &right, 13.0, 420, t3());
                 }
                 self.hot(r, act);
             }
             Row::Switch { logo, text, on, act } => {
                 let mut x = left;
                 if let Some(l) = logo {
-                    self.icon(x + 8.0, r.cy(), l, 15.0, 0.0, T2);
+                    if l.is_empty() {
+                        self.mid(x + 8.0, r.cy(), &text.chars().take(1).collect::<String>().to_uppercase(), 14.0, 700, t2());
+                    } else {
+                        self.icon(x + 8.0, r.cy(), l, 15.0, 0.0, t2());
+                    }
                     x += 28.0;
                 }
-                self.txt(x, r.cy(), &text, 15.0, 420, TX);
+                self.txt(x, r.cy(), &text, 15.0, 420, tx());
                 let mut hs = std::collections::hash_map::DefaultHasher::new();
                 format!("switch{act:?}").hash(&mut hs);
                 let s = self.slide.entry(hs.finish()).or_insert((Spring::unit(on as u8 as f32, 380.0, 0.75), Spring::unit(0.0, 1.0, 1.0)));
@@ -994,45 +1311,83 @@ impl App {
                 }
                 let k = s.0.x;
                 let b = Rect::new(r.right() - 60.0, r.cy() - 14.0, 46.0, 28.0);
-                self.b.halo(b, 14.0, 8.0, rgb(0x1e68ff, 0.6 * k.clamp(0.0, 1.0) * self.cfg.glow), -1.0, 0.0);
-                self.b.framed(b, 14.0, mix(white(0.14), BLUE, k), rgb(0x7db4ff, k.clamp(0.0, 1.0)), 1.0);
-                self.b.boxed(Rect::new(b.x + 3.0 + 18.0 * k, b.y + 3.0, 22.0, 22.0), 11.0, T1);
+                self.b.halo(b, 14.0, 8.0, theme::glow(0x1e68ff, 0.6 * k.clamp(0.0, 1.0) * self.cfg.glow), -1.0, 0.0);
+                self.b.framed(b, 14.0, mix(veil(0.14), blue(), k), theme::glow(0x7db4ff, k.clamp(0.0, 1.0)), 1.0);
+                self.b.boxed(Rect::new(b.x + 3.0 + 18.0 * k, b.y + 3.0, 22.0, 22.0), 11.0, mix(t1(), on_accent(), k.clamp(0.0, 1.0)));
                 self.hot(r, act);
             }
             Row::Choice { text, options } => {
-                self.txt(left, r.cy(), &text, 15.0, 420, TX);
+                let two = r.h > 60.0;
+                self.txt(left, if two { r.y + 20.0 } else { r.cy() }, &text, 15.0, 420, tx());
                 let key = text.clone();
-                self.choice(options, r.right() - 8.0, r.cy(), 34.0, 14.0, &key);
+                self.choice(options, r.right() - 8.0, if two { r.y + 58.0 } else { r.cy() }, 34.0, 14.0, &key);
             }
             Row::Service(l) => {
                 let y = r.y + 20.0;
                 let mut x = left;
-                if let Some(p) = l.logo() {
-                    self.icon(x + 8.0, y, p, 15.0, 0.0, T2);
-                    x += 26.0;
+                match l.logo() {
+                    Some(p) => self.icon(x + 8.0, y, p, 15.0, 0.0, t2()),
+                    None => self.mid(x + 8.0, y, &l.name.chars().take(1).collect::<String>().to_uppercase(), 14.0, 700, t2()),
                 }
-                self.txt(x, y, &l.name, 15.0, 650, T1);
+                x += 26.0;
+                self.txt(x, y, &l.name, 15.0, 650, t1());
                 if let Some(m) = &l.money {
                     let t = format!("{m} {}", self.lang.t(T::left));
                     let w = self.t.width(&self.b, &t, 15.0, 650);
-                    self.txt(r.right() - 14.0 - w, y, &t, 15.0, 650, T1);
+                    self.txt(r.right() - 14.0 - w, y, &t, 15.0, 650, t1());
                 }
-                for (i, (name, p, when)) in l.bars.iter().enumerate() {
+                let now = crate::limits::now();
+                for (i, q) in l.bars.iter().enumerate() {
+                    let p = q.used;
+                    let name = match q.label.as_str() {
+                        "Week" => self.lang.t(T::week),
+                        "Month" => self.lang.t(T::month),
+                        "Tools" => self.lang.t(T::tools),
+                        n => n,
+                    };
                     let y = r.y + 48.0 + 24.0 * i as f32;
-                    let full = *p >= 80;
-                    self.txt(left, y, name, 14.0, 420, T3);
+                    let full = p >= 80;
+                    let name = self.t.fit(&self.b, name, 60.0, 14.0, 420);
+                    self.txt(left, y, &name, 14.0, 420, t3());
                     let (a, b) = (left + 66.0, r.right() - 14.0 - 146.0);
                     let c = Rect::new(a, y - 2.5, b - a, 5.0);
-                    self.b.boxed(c, 2.5, white(0.12));
-                    self.b.boxed(Rect { w: c.w * (*p).min(100) as f32 / 100.0, ..c }, 2.5, if full { rgb(0xff5148, 1.0) } else { rgb(0x3d8bff, 1.0) });
+                    self.b.boxed(c, 2.5, veil(0.12));
+                    self.b.boxed(Rect { w: c.w * p.min(100) as f32 / 100.0, ..c }, 2.5, if full { rgb(0xff5148, 1.0) } else { theme::glow(0x3d8bff, 1.0) });
                     let t = format!("{p} %");
                     let w = self.t.width(&self.b, &t, 14.0, 600);
-                    self.txt(b + 54.0 - w, y, &t, 14.0, 600, if full { rgb(0xff8a83, 1.0) } else { T1 });
-                    let when = self.t.fit(&self.b, when, 86.0, 14.0, 420);
+                    self.txt(b + 54.0 - w, y, &t, 14.0, 600, if full { warning() } else { t1() });
+                    let when = q.again.show(now, self.lang == Lang::De);
+                    let when = self.t.fit(&self.b, &when, 86.0, 14.0, 420);
                     let w = self.t.width(&self.b, &when, 14.0, 420);
-                    self.txt(r.right() - 14.0 - w, y, &when, 14.0, 420, T3);
+                    self.txt(r.right() - 14.0 - w, y, &when, 14.0, 420, t3());
                 }
             }
+            Row::Lever { id, levels, at } => {
+                let act = Act::Lever(id.clone());
+                let over = if matches!(self.drag, Drag::Lever) { 1.0 } else { self.warm(&act) };
+                self.awake |= self.lever.set(&id, &levels, at, r);
+                // Its light shines out over the sides of the card.
+                let clip = self.b.clip;
+                (self.b.clip.x, self.b.clip.w) = (0.0, self.w);
+                self.lever.draw(&mut self.b, r, self.cfg.glow, self.cfg.motion.strength, self.now, over);
+                self.b.clip = clip;
+                for (i, l) in levels.iter().enumerate() {
+                    let c = mix(t3(), t1(), self.lever.lit(i));
+                    self.mid(self.lever.stop(i), r.y + 57.0, &crate::models::label(l), 14.0, 420, c);
+                }
+                self.hot(r, act);
+            }
+            Row::Run(t, since) => {
+                let room = r.w - 28.0 - 78.0;
+                for (i, l) in self.t.wrap(&self.b, &t, room, 14.0, 420).iter().take(6).enumerate() {
+                    let l = self.t.fit(&self.b, l, room, 14.0, 420);
+                    self.txt(left, r.y + 17.0 + 20.0 * i as f32, &l, 14.0, 420, tx());
+                }
+                let t = crate::runs::long(crate::limits::now() - since);
+                let w = self.t.width(&self.b, &t, 14.0, 600);
+                self.txt(r.right() - 14.0 - w, r.y + 17.0, &t, 14.0, 600, t1());
+            }
+            row => self.own_row(row, r),
         }
     }
 
@@ -1053,15 +1408,15 @@ impl App {
         let (nw, aw, bw) = (self.t.width(&self.b, &name, 15.0, 420), self.t.width(&self.b, a, 15.0, 600) + 28.0, self.t.width(&self.b, b, 15.0, 600) + 28.0);
         let w = 20.0 + nw + 14.0 + aw + bw + 44.0;
         let bar = Rect::new((self.w - w) / 2.0, self.h - 72.0, w, 48.0);
-        self.b.framed(bar, 24.0, rgb(0x18181c, 0.94), white(0.09), 1.0);
+        self.body(bar, 24.0, 0.3, ground(0x18181c, 0.94), 0.09);
         self.hot(bar, Act::Nothing);
-        self.txt(bar.x + 20.0, bar.cy(), &name, 15.0, 420, T2);
+        self.txt(bar.x + 20.0, bar.cy(), &name, 15.0, 420, t2());
         let mut x = bar.x + 34.0 + nw;
         for (t, w, act) in [(a, aw, Act::ViewInsert), (b, bw, Act::ViewChange)] {
             let k = self.warm(&act);
             let r = Rect::new(x, bar.cy() - 18.0, w, 36.0);
-            self.b.boxed(r, 18.0, white(0.12 * k));
-            self.mid(r.cx(), r.cy(), t, 15.0, 600, T1);
+            self.b.boxed(r, 18.0, veil(0.12 * k));
+            self.mid(r.cx(), r.cy(), t, 15.0, 600, t1());
             self.hot(r, act);
             x += w;
         }
@@ -1077,18 +1432,18 @@ impl App {
                 self.b.picture(Rect::new(x - 75.0, y - 75.0 / k, 150.0, 150.0 / k), 12.0, tex, 0.95, [0.0, 0.0, 1.0, 1.0]);
             }
         } else if let Some(s) = g.id.clone().and_then(|i| self.at(&i)) {
-            let (name, logo) = (self.sessions[s].name.clone(), self.sessions[s].pane.agent.as_deref().and_then(icons::logo));
+            let (name, logo) = (self.sessions[s].name.clone(), self.sessions[s].agent().and_then(icons::logo));
             let name = self.t.fit(&self.b, &name, 260.0, 15.0, 650);
             let w = self.t.width(&self.b, &name, 15.0, 650) + if logo.is_some() { 61.0 } else { 36.0 };
             let r = Rect::new(x - w / 2.0, y - 22.0, w, 44.0);
-            self.b.halo(r, 22.0, 20.0, rgb(0, 0.7), -1.0, 0.0);
-            self.b.framed(r, 22.0, rgb(0x24242a, 0.96), white(0.12), 1.0);
+            self.b.halo(r, 22.0, 20.0, theme::shade(0.7), -1.0, 0.0);
+            self.body(r, 22.0, 0.3, ground(0x24242a, 0.96), 0.12);
             let mut tx = r.x + 18.0;
             if let Some(l) = logo {
-                self.icon(tx + 7.5, r.cy(), l, 15.0, 0.0, T1);
+                self.icon(tx + 7.5, r.cy(), l, 15.0, 0.0, t1());
                 tx += 25.0;
             }
-            self.txt(tx, r.cy(), &name, 15.0, 650, T1);
+            self.txt(tx, r.cy(), &name, 15.0, 650, t1());
         }
     }
 
@@ -1096,9 +1451,11 @@ impl App {
         use winit::window::CursorIcon as C;
         match (&self.drag, &self.hover) {
             (Drag::Pane { .. } | Drag::Shot { .. }, _) => C::Grabbing,
+            (Drag::Side { .. }, _) | (_, Some(Act::Side)) => C::ColResize,
+            (Drag::Shade(_), _) | (_, Some(Act::Shade(_))) => C::Crosshair,
             (Drag::Divider { d, .. }, _) => if d.across { C::ColResize } else { C::RowResize },
             (_, Some(Act::Divider(i))) => if self.dividers.get(*i).is_some_and(|d| d.across) { C::ColResize } else { C::RowResize },
-            (_, Some(Act::Field | Act::Body(_))) => C::Text,
+            (_, Some(Act::Field | Act::Body(_) | Act::Input(_))) => C::Text,
             _ => C::Default,
         }
     }

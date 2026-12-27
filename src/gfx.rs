@@ -45,6 +45,12 @@ void main(){
 
 const FRAG: &str = r#"
 in vec2 p; flat in vec4 r, u, c, c2, q, k, f; uniform sampler2D atlas; uniform sampler2D pic; out vec4 o;
+uniform vec2 screen; uniform sampler2D sharp; uniform sampler2D soft; uniform vec4 glass; uniform float unit;
+vec3 behind(vec2 v){ vec2 t=vec2(v.x,screen.y-v.y)/screen; return mix(texture(sharp,t).rgb,texture(soft,t).rgb,glass.w); }
+float grain(vec2 v){ return (fract(sin(dot(v,vec2(12.9898,78.233)))*43758.5453)-0.5)/255.0; }
+vec2 arc(vec2 m, float R, float w, float turn, float sharpness){
+  vec2 v=p-m; float l=length(v), d=l-R; float g=d>0.0? exp(-d/w) : max(exp(d/(1.3*unit)),0.16*exp(d/(w*0.3)));
+  return vec2(g,pow(0.5+0.5*dot(v/l,vec2(cos(turn),sin(turn))),sharpness)); }
 float box(vec2 a, vec2 h, float rad){ vec2 d=abs(a)-h+rad; return length(max(d,0.0))+min(max(d.x,d.y),0.0)-rad; }
 vec4 light(float d, float m1, float m2, float a2){
   vec3 rgb=mix(c.rgb,c2.rgb,clamp(d/m1,0.0,1.0));
@@ -65,15 +71,63 @@ void main(){
   else if(kind==6){ float d=box(a,h,q.y); float g=d<=0.0?0.0:exp(-d/q.z*2.2)*(1.0-smoothstep(q.w*0.7,q.w,d)); float v=smoothstep(u.x,u.y,(p.y-r.y)/r.w); o=vec4(c.rgb,1.0)*c.a*g*v; }
   else if(kind==7){ float l=length(a), R=h.x; float m=clamp(R-l+0.5,0.0,1.0)*clamp(l-(R-q.z)+0.5,0.0,1.0); float w=fract(atan(a.x,-a.y)/6.2831853-u.y+1.0);
     if(q.y<0.5){ vec4 x=w<u.x? c : c2; o=vec4(x.rgb,1.0)*x.a*m; }
-    else { vec3 z=mix(vec3(0.11,0.41,1.0),mix(vec3(0.5,0.71,1.0),vec3(1.0),smoothstep(0.88,0.98,w)),smoothstep(0.6,0.88,w)); float g=mix(0.1,1.0,smoothstep(0.3,0.62,w))*(w>0.99?(1.0-w)*100.0:1.0); o=vec4(z,1.0)*max(g,0.1)*c.a*m; } }
+    else { vec3 z=mix(c.rgb,mix(c2.rgb,vec3(1.0),smoothstep(0.88,0.98,w)),smoothstep(0.6,0.88,w)); float g=mix(0.1,1.0,smoothstep(0.3,0.62,w))*(w>0.99?(1.0-w)*100.0:1.0); o=vec4(z,1.0)*max(g,0.1)*c.a*m; } }
+  else if(kind==8){ float d=box(a,h,min(q.y,min(h.x,h.y))); vec4 x=mix(c,c2,pow(clamp(t.x,0.0,1.0),q.z)); o=vec4(x.rgb,1.0)*x.a*clamp(0.5-d,0.0,1.0); }
+  else if(kind==9){
+    float R=min(q.y,min(h.x,h.y)); float d=box(a,h,R); float m=clamp(0.5-d,0.0,1.0); if(m<=0.0) discard;
+    vec2 g=abs(a)-h+R; vec2 n=(max(g.x,g.y)>0.0? normalize(max(g,0.0)+1e-5) : g.x>g.y? vec2(1.0,0.0):vec2(0.0,1.0))*vec2(a.x<0.0?-1.0:1.0,a.y<0.0?-1.0:1.0);
+    // The edge is rounded like a lens: the steeper it is, the further away lies what is seen through it.
+    float e=clamp(1.0+d/min(u.y,R),0.0,1.0); float s=min(e,0.985); float off=tan(asin(s)-asin(s/1.5))*u.x;
+    vec3 x=behind(p-n*off);
+    x=mix(vec3(dot(x,vec3(0.3,0.59,0.11))),x,1.2); x=mix(x,c.rgb,c.a*(1.0-0.45*e*e));
+    // The light hangs where the mouse is. It shines on the side that faces it, and leaves through the opposite one.
+    vec2 m0=r.xy+r.zw*0.5, dl=(glass.xy-m0)/unit; float wide=0.55*min(h.x,h.y)/unit;
+    // Over the middle it has no side: there it fades into a light from the upper left instead of flipping over.
+    vec2 L=dl/sqrt(dot(dl,dl)+wide*wide); L+=vec2(-0.3,-0.5)*(1.0-length(L));
+    vec2 to=(glass.xy-p)/unit, back=(2.0*m0-glass.xy-p)/unit; float far=dot(to,to), face=dot(n,L);
+    float hit=pow(max(face,0.0),2.2)/(1.0+far/52000.0)+0.55*pow(max(-face,0.0),2.2)/(1.0+dot(back,back)/52000.0);
+    float up=max(-n.y,0.0), down=max(n.y,0.0), line=smoothstep(1.7*unit,0.4*unit,-d), lit=glass.z*u.z;
+    float edge=0.045+0.1*up+lit*hit*1.25;
+    float sheen=e*e*e*(0.03*up+lit*hit*0.32)+lit*0.03*exp(-far/36000.0);
+    x*=1.0-0.25*e*e*down; x+=c2.rgb*(line*edge+sheen); o=vec4(clamp(x+grain(p),0.0,1.0),1.0)*m*c2.a; }
+  else if(kind==10){
+    vec2 z=r.zw, s=q.zw; float t=q.y; vec3 x=u.rgb;
+    vec2 A=arc(vec2(0.2*z.x,1.5*z.y)+s+z.y*0.03*vec2(sin(t*0.11),cos(t*0.09)),1.12*z.y,0.2*z.y,-1.25+0.35*sin(t*0.05),5.0);
+    vec2 B=arc(vec2(0.88*z.x,-0.6*z.y)+s*1.7+z.y*0.03*vec2(cos(t*0.08),sin(t*0.1)),1.02*z.y,0.16*z.y,1.75+0.3*sin(t*0.06+2.0),6.0);
+    vec2 C=arc(vec2(0.6*z.x,0.86*z.y)+s*2.6+z.y*0.04*vec2(sin(t*0.07+1.0),sin(t*0.09)),0.36*z.y,0.1*z.y,-0.5+0.8*sin(t*0.04),4.0);
+    vec3 i=vec3(A.x*A.y,B.x*B.y*0.85,C.x*C.y*0.6); vec3 g=vec3(A.x,B.x,C.x); g*=g*g;
+    for(int j=0;j<3;j++) x=mix(x,mix(c.rgb,c2.rgb,g[j]),clamp(i[j]*c.a,0.0,1.0));
+    o=vec4(x+grain(p),1.0); }
+  else if(kind==11){ float d=box(a,h,min(q.y,min(h.x,h.y))); vec2 v=clamp(t,0.0,1.0); float hue=q.z>0.5? v.x : u.x;
+    vec3 x=clamp(abs(fract(hue+vec3(0.0,2.0,1.0)/3.0)*6.0-3.0)-1.0,0.0,1.0); if(q.z<0.5) x=mix(vec3(1.0),x,v.x)*(1.0-v.y);
+    o=vec4(x+grain(p),1.0)*c.a*clamp(0.5-d,0.0,1.0); }
   if(f.y>f.x) o*=smoothstep(f.x,f.y,p.y);
   if(f.w>f.z) o*=1.0-smoothstep(f.z,f.w,p.y);
 }"#;
+
+/// Covers the whole target with one triangle.
+const WHOLE: &str = "out vec2 t; void main(){ t=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2)); gl_Position=vec4(t*2.0-1.0,0.0,1.0); }";
+/// Blurs by going down in size and up again, a few taps for each step.
+const BLUR: &str = "in vec2 t; out vec4 o; uniform sampler2D src; uniform vec3 step;
+void main(){ vec2 h=step.xy; vec4 x;
+  if(step.z<0.5){ x=texture(src,t)*4.0+texture(src,t-h)+texture(src,t+h)+texture(src,t+vec2(h.x,-h.y))+texture(src,t+vec2(-h.x,h.y)); o=x/8.0; }
+  else { x=texture(src,t+vec2(-2.0*h.x,0.0))+texture(src,t+vec2(2.0*h.x,0.0))+texture(src,t+vec2(0.0,2.0*h.y))+texture(src,t+vec2(0.0,-2.0*h.y));
+    x+=2.0*(texture(src,t+vec2(-h.x,h.y))+texture(src,t+h)+texture(src,t-h)+texture(src,t+vec2(h.x,-h.y))); o=x/12.0; } }";
+
+/// What all glass of one frame has in common.
+#[derive(Clone, Copy)]
+pub struct Shine {
+    /// Where the light hangs, in logical pixels, and how strong it is.
+    pub lamp: (f32, f32),
+    pub light: f32,
+}
 
 /// Collects quads for one frame. Coordinates are logical pixels; `s` turns them into real ones.
 pub struct Batch {
     quads: Vec<Quad>,
     runs: Vec<(u64, usize)>,
+    /// From here on glass shows what was painted before, blurred this much (0 to 1).
+    cuts: Vec<(usize, f32)>,
     pub s: f32,
     pub clip: Rect,
     /// Soft edges in y: invisible at .0, full at .1, full until .2, invisible at .3.
@@ -84,11 +138,12 @@ pub struct Batch {
 
 impl Batch {
     pub fn new() -> Self {
-        Self { quads: Vec::with_capacity(8192), runs: vec![], s: 1.0, clip: Rect::default(), soft: [0.0; 4], alpha: 1.0 }
+        Self { quads: Vec::with_capacity(8192), runs: vec![], cuts: vec![], s: 1.0, clip: Rect::default(), soft: [0.0; 4], alpha: 1.0 }
     }
     pub fn start(&mut self, w: f32, h: f32, s: f32) {
         self.quads.clear();
         self.runs.clear();
+        self.cuts.clear();
         self.s = s;
         self.alpha = 1.0;
         self.free(w, h);
@@ -158,11 +213,38 @@ impl Batch {
         let s = self.s;
         self.push(self.px(r), [from, to, 0.0, 0.0], c, [0.0; 4], [6.0, radius * s, size * s, size * 1.6 * s], 0);
     }
+    /// A box that turns from `c` on the left into `c2` on the right. The higher `bend`, the later.
+    pub fn fill(&mut self, r: Rect, radius: f32, c: Rgba, c2: Rgba, bend: f32) {
+        self.push(self.px(r), [0.0; 4], c, c2, [8.0, radius * self.s, bend, 0.0], 0);
+    }
+    /// All shades of one hue: from grey to full from left to right, and down to black. Without a hue: all of those.
+    pub fn shades(&mut self, r: Rect, radius: f32, hue: Option<f32>) {
+        self.push(self.px(r), [hue.unwrap_or(0.0), 0.0, 0.0, 0.0], [1.0; 4], [0.0; 4], [11.0, radius * self.s, hue.is_none() as u8 as f32, 0.0], 0);
+    }
+    pub fn cut(&mut self, blur: f32) {
+        self.cuts.push((self.quads.len(), blur));
+    }
+    /// A plate of glass. `tint` darkens or colours it by its alpha, `bend` is how far its edge moves what lies behind.
+    pub fn glass(&mut self, r: Rect, radius: f32, tint: Rgba, shine: Rgba, bend: f32, light: f32) {
+        let (s, a) = (self.s, self.alpha);
+        // The tint is no opacity: a plate that fades in keeps it.
+        self.alpha = 1.0;
+        let edge = 9.0 + 15.0 * (bend / 60.0).min(1.0);
+        let n = self.quads.len();
+        self.push(self.px(r), [bend * s, edge * s, light, 0.0], tint, [shine[0], shine[1], shine[2], a.max(0.002)], [9.0, radius * s, 0.0, 0.0], 0);
+        self.alpha = a;
+        debug_assert!(self.quads.len() == n + 1);
+    }
+    /// The light behind all glass: `c` in its glow, `c2` on its sharp edge, and how far the mouse has moved it.
+    pub fn backdrop(&mut self, r: Rect, back: Rgba, c: Rgba, c2: Rgba, time: f32, by: (f32, f32)) {
+        self.push(self.px(r), back, c, c2, [10.0, time, by.0 * self.s, by.1 * self.s], 0);
+    }
     pub fn ring(&mut self, r: Rect, w: f32, part: f32, c: Rgba, rest: Rgba) {
         self.push(self.px(r), [part, 0.0, 0.0, 0.0], c, rest, [7.0, 0.0, w * self.s, 0.0], 0);
     }
-    pub fn spinner(&mut self, r: Rect, w: f32, turn: f32) {
-        self.push(self.px(r), [0.0, turn, 0.0, 0.0], [1.0; 4], [0.0; 4], [7.0, 1.0, w * self.s, 0.0], 0);
+    /// A ring that turns: `c` at its tail, `c2` towards its white tip.
+    pub fn spinner(&mut self, r: Rect, w: f32, turn: f32, c: Rgba, c2: Rgba) {
+        self.push(self.px(r), [0.0, turn, 0.0, 0.0], c, c2, [7.0, 1.0, w * self.s, 0.0], 0);
     }
 }
 
@@ -172,7 +254,8 @@ pub struct Gfx {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     atlas: glow::Texture,
-    screen: Option<glow::UniformLocation>,
+    at: [Option<glow::UniformLocation>; 3],
+    lens: Lens,
     pics: HashMap<u64, glow::Texture>,
     next: u64,
 }
@@ -182,24 +265,7 @@ impl Gfx {
         unsafe {
             let es = gl.version().is_embedded;
             let head = if es { "#version 300 es\nprecision highp float;\nprecision highp int;\n" } else { "#version 330 core\n" };
-            let prog = gl.create_program()?;
-            for (kind, src) in [
-                (glow::VERTEX_SHADER, format!("{head}bool q0(float k){{return k>5.5&&k<6.5;}}\n{VERT}")),
-                (glow::FRAGMENT_SHADER, format!("{head}{FRAG}")),
-            ] {
-                let sh = gl.create_shader(kind)?;
-                gl.shader_source(sh, &src);
-                gl.compile_shader(sh);
-                if !gl.get_shader_compile_status(sh) {
-                    return Err(gl.get_shader_info_log(sh));
-                }
-                gl.attach_shader(prog, sh);
-                gl.delete_shader(sh);
-            }
-            gl.link_program(prog);
-            if !gl.get_program_link_status(prog) {
-                return Err(gl.get_program_info_log(prog));
-            }
+            let prog = program(&gl, &format!("{head}bool q0(float k){{return k>5.5&&k<6.5;}}\n{VERT}"), &format!("{head}{FRAG}"))?;
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
             gl.bind_vertex_array(Some(vao));
@@ -217,10 +283,13 @@ impl Gfx {
             gl.use_program(Some(prog));
             gl.uniform_1_i32(gl.get_uniform_location(prog, "atlas").as_ref(), 0);
             gl.uniform_1_i32(gl.get_uniform_location(prog, "pic").as_ref(), 1);
-            let screen = gl.get_uniform_location(prog, "screen");
+            gl.uniform_1_i32(gl.get_uniform_location(prog, "sharp").as_ref(), 2);
+            gl.uniform_1_i32(gl.get_uniform_location(prog, "soft").as_ref(), 3);
+            let at = ["screen", "glass", "unit"].map(|n| gl.get_uniform_location(prog, n));
+            let lens = Lens::new(&gl, head)?;
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-            Ok(Self { gl, prog, vao, vbo, atlas, screen, pics: HashMap::new(), next: 1 })
+            Ok(Self { gl, prog, vao, vbo, atlas, at, lens, pics: HashMap::new(), next: 1 })
         }
     }
     pub fn upload_glyph(&self, x: i32, y: i32, w: i32, h: i32, rgba: &[u8]) {
@@ -245,32 +314,145 @@ impl Gfx {
             self.next
         }
     }
-    pub fn draw(&self, b: &Batch, w: u32, h: u32) {
+    pub fn draw(&mut self, b: &Batch, w: u32, h: u32, back: Rgba, shine: Shine) {
         unsafe {
+            if !b.cuts.is_empty() {
+                self.lens.fit(&self.gl, w as i32, h as i32);
+            }
             let gl = &self.gl;
             gl.viewport(0, 0, w as i32, h as i32);
-            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear_color(back[0], back[1], back[2], 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             if b.quads.is_empty() {
                 return;
             }
-            gl.use_program(Some(self.prog));
-            gl.uniform_2_f32(self.screen.as_ref(), w as f32, h as f32);
-            gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             let raw = std::slice::from_raw_parts(b.quads.as_ptr() as *const u8, std::mem::size_of_val(b.quads.as_slice()));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, raw, glow::STREAM_DRAW);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas));
+            let ready = |soft: f32| {
+                gl.use_program(Some(self.prog));
+                gl.uniform_2_f32(self.at[0].as_ref(), w as f32, h as f32);
+                gl.uniform_4_f32(self.at[1].as_ref(), shine.lamp.0 * b.s, shine.lamp.1 * b.s, shine.light, soft);
+                gl.uniform_1_f32(self.at[2].as_ref(), b.s);
+                gl.bind_vertex_array(Some(self.vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas));
+            };
+            ready(0.0);
+            let mut cuts = b.cuts.iter().peekable();
             for (i, &(tex, from)) in b.runs.iter().enumerate() {
                 let to = b.runs.get(i + 1).map_or(b.quads.len(), |n| n.1);
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, self.pics.get(&tex).copied());
-                for a in 0..7 {
-                    gl.vertex_attrib_pointer_f32(a, 4, glow::FLOAT, false, FLOATS * 4, (from as i32) * FLOATS * 4 + a as i32 * 16);
+                let mut from = from;
+                while from < to {
+                    if let Some(&&(_, blur)) = cuts.peek().filter(|c| c.0 <= from) {
+                        cuts.next();
+                        self.lens.look(gl, blur);
+                        // Without any blur the copy itself is seen.
+                        ready((blur * 12.0).min(1.0));
+                    }
+                    let end = cuts.peek().map_or(to, |c| c.0.min(to));
+                    if end <= from {
+                        continue;
+                    }
+                    gl.active_texture(glow::TEXTURE1);
+                    gl.bind_texture(glow::TEXTURE_2D, self.pics.get(&tex).copied());
+                    for a in 0..7 {
+                        gl.vertex_attrib_pointer_f32(a, 4, glow::FLOAT, false, FLOATS * 4, (from as i32) * FLOATS * 4 + a as i32 * 16);
+                    }
+                    gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (end - from) as i32);
+                    from = end;
                 }
-                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (to - from) as i32);
             }
         }
+    }
+}
+
+unsafe fn program(gl: &glow::Context, vert: &str, frag: &str) -> Result<glow::Program, String> {
+    let prog = gl.create_program()?;
+    for (kind, src) in [(glow::VERTEX_SHADER, vert), (glow::FRAGMENT_SHADER, frag)] {
+        let sh = gl.create_shader(kind)?;
+        gl.shader_source(sh, src);
+        gl.compile_shader(sh);
+        if !gl.get_shader_compile_status(sh) {
+            return Err(gl.get_shader_info_log(sh));
+        }
+        gl.attach_shader(prog, sh);
+        gl.delete_shader(sh);
+    }
+    gl.link_program(prog);
+    if gl.get_program_link_status(prog) { Ok(prog) } else { Err(gl.get_program_info_log(prog)) }
+}
+
+/// What glass looks through: a copy of what is painted so far, and a blurred one.
+struct Lens {
+    prog: glow::Program,
+    step: Option<glow::UniformLocation>,
+    vao: glow::VertexArray,
+    frame: glow::Framebuffer,
+    /// The copy, then half, a quarter and an eighth of its size.
+    levels: Vec<glow::Texture>,
+    size: (i32, i32),
+}
+
+impl Lens {
+    unsafe fn new(gl: &glow::Context, head: &str) -> Result<Self, String> {
+        let prog = program(gl, &format!("{head}{WHOLE}"), &format!("{head}{BLUR}"))?;
+        Ok(Self { step: gl.get_uniform_location(prog, "step"), prog, vao: gl.create_vertex_array()?, frame: gl.create_framebuffer()?, levels: vec![], size: (0, 0) })
+    }
+    fn part(&self, i: usize) -> (i32, i32) {
+        ((self.size.0 >> i).max(1), (self.size.1 >> i).max(1))
+    }
+    unsafe fn fit(&mut self, gl: &glow::Context, w: i32, h: i32) {
+        if self.size == (w, h) {
+            return;
+        }
+        self.size = (w, h);
+        for t in self.levels.drain(..) {
+            gl.delete_texture(t);
+        }
+        gl.active_texture(glow::TEXTURE2);
+        for i in 0..4 {
+            let Ok(t) = gl.create_texture() else { return };
+            let (w, h) = self.part(i);
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            // The blurred ones keep more tones, so that dark light does not turn into stripes.
+            let (inner, outer, kind) = if i == 0 { (glow::RGB8, glow::RGB, glow::UNSIGNED_BYTE) } else { (glow::RGB10_A2, glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV) };
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, inner as i32, w, h, 0, outer, kind, glow::PixelUnpackData::Slice(None));
+            for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+            }
+            self.levels.push(t);
+        }
+    }
+    /// Takes over what is painted so far.
+    unsafe fn look(&self, gl: &glow::Context, blur: f32) {
+        if self.levels.len() < 4 {
+            return;
+        }
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.levels[0]));
+        gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, self.size.0, self.size.1);
+        gl.disable(glow::BLEND);
+        gl.use_program(Some(self.prog));
+        gl.bind_vertex_array(Some(self.vao));
+        gl.active_texture(glow::TEXTURE3);
+        gl.uniform_1_i32(gl.get_uniform_location(self.prog, "src").as_ref(), 3);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.frame));
+        // Every step down doubles the blur, and the taps lie further apart in between.
+        let far = 16.0 * blur.clamp(0.0, 1.0);
+        let (way, wide): (&[(usize, usize)], f32) = if far < 4.0 { (&[(0, 1)], far / 2.0) } else if far < 8.0 { (&[(0, 1), (1, 2), (2, 1)], far / 4.0) } else { (&[(0, 1), (1, 2), (2, 3), (3, 2), (2, 1)], far / 8.0) };
+        for &(from, to) in way {
+            let ((fw, fh), (tw, th)) = (self.part(from), self.part(to));
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(self.levels[to]), 0);
+            gl.viewport(0, 0, tw, th);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.levels[from]));
+            gl.uniform_3_f32(self.step.as_ref(), wide / fw as f32, wide / fh as f32, (from > to) as u8 as f32);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.viewport(0, 0, self.size.0, self.size.1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.levels[1]));
+        gl.enable(glow::BLEND);
     }
 }

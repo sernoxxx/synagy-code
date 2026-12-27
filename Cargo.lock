@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "synagy-code"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "base64",
@@ -1705,6 +1705,7 @@ dependencies = [
  "glutin",
  "glutin-winit",
  "image",
+ "libc",
  "raw-window-handle",
  "serde",
  "serde_json",

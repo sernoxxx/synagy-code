@@ -8,14 +8,22 @@ mod herdr;
 mod icons;
 mod keys;
 mod lang;
+mod lever;
 mod light;
+mod sounds;
+mod boost;
 mod limits;
 mod pictures;
+mod models;
+mod runs;
 mod session;
+mod settings;
 mod spring;
 mod term;
 mod text;
+mod theme;
 mod tree;
+mod update;
 mod view;
 mod voice;
 
@@ -30,12 +38,12 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 const HELP: &str = "Synagy Code: one calm window for the coding agents that run in herdr
 
@@ -61,6 +69,11 @@ struct Main {
     failed: Option<String>,
     frames: Option<(Instant, u32)>,
     last: Instant,
+    /// The connection to the screen, and the window of the version before this one.
+    wire: Vec<std::os::fd::RawFd>,
+    before: Option<(update::Hold, update::Stood)>,
+    begun: Instant,
+    shown: bool,
 }
 
 impl Main {
@@ -72,6 +85,15 @@ impl Main {
             use winit::platform::x11::WindowAttributesExtX11;
             attr = WindowAttributesExtWayland::with_name(attr, "synagy-code", "");
             attr = WindowAttributesExtX11::with_name(attr, "synagy-code", "synagy-code");
+        }
+        if let Some((_, s)) = &self.before {
+            attr = attr.with_visible(false).with_maximized(s.max).with_fullscreen(s.full.then_some(Fullscreen::Borderless(None)));
+            if s.size.0 > 0 && !s.max && !s.full {
+                attr = attr.with_inner_size(PhysicalSize::new(s.size.0, s.size.1));
+            }
+            if let Some((x, y)) = s.at {
+                attr = attr.with_position(PhysicalPosition::new(x, y));
+            }
         }
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attr))
@@ -107,6 +129,23 @@ impl Main {
     fn draw(&mut self) {
         let (Some(gl), Some(app)) = (&self.gl, &mut self.app) else { return };
         self.asked = false;
+        // The window of the version before stays in sight until this one can show the same.
+        if self.before.is_some() {
+            if !self.shown && !app.stands() && self.begun.elapsed() < Duration::from_secs(2) {
+                app.tick();
+                self.next = Some(Instant::now() + Duration::from_millis(8));
+                return;
+            }
+            if self.shown {
+                if let Some((_hold, stood)) = self.before.take() {
+                    stood.widen();
+                }
+            } else {
+                self.shown = true;
+                app.settle();
+                gl.window.set_visible(true);
+            }
+        }
         // Where the screen does not set the pace, this does: never more than 250 pictures a second.
         let soon = Instant::now() + Duration::from_millis(4);
         let next = app.tick();
@@ -117,7 +156,7 @@ impl Main {
         let now = Instant::now();
         self.last = now;
         self.next = match next {
-            _ if app.awake => Some(soon),
+            _ if app.awake || self.before.is_some() => Some(soon),
             app::Next::Now => Some(soon),
             app::Next::In(s) => Some(now + Duration::from_secs_f32(s)),
             app::Next::Rest => None,
@@ -149,6 +188,15 @@ impl ApplicationHandler<herdr::Msg> for Main {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let (Some(gl), Some(app)) = (&self.gl, &mut self.app) {
+            if app.change {
+                let w = &gl.window;
+                let stood = update::Stood { full: w.fullscreen().is_some(), max: w.is_maximized(), size: w.inner_size().into(), at: w.outer_position().ok().map(Into::into), width: app.w };
+                app.leave();
+                update::change(&self.wire, &stood);
+                return el.exit();
+            }
+        }
         let (Some(gl), Some(app)) = (&self.gl, &self.app) else { return };
         let due = self.next.map_or(app.awake, |n| n <= Instant::now()) || (app.awake && self.last.elapsed() > Duration::from_millis(4));
         if due && !self.asked {
@@ -215,6 +263,8 @@ impl ApplicationHandler<herdr::Msg> for Main {
 }
 
 fn main() {
+    let before = update::arrive();
+    update::program();
     let mut session = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -232,6 +282,7 @@ fn main() {
             }
         }
     }
+    let other = update::sockets();
     let el = match EventLoop::<herdr::Msg>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
@@ -239,8 +290,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let wire = update::sockets().into_iter().filter(|s| !other.contains(s)).collect();
     let frames = std::env::var_os("SCODE_FRAMES").map(|_| (Instant::now(), 0));
-    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now() };
+    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, begun: Instant::now(), shown: false };
     let r = el.run_app(&mut m);
     if let Some(e) = m.failed.or(r.err().map(|e| e.to_string())) {
         eprintln!("scode: {e}");

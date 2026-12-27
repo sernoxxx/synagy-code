@@ -1,24 +1,33 @@
 //! The window's state: which session is where, what the mouse and keys do. Drawing lives in view.rs.
 
+use crate::boost;
 use crate::config::{self, Config};
 use crate::edit::Edit;
 use crate::gfx::{Batch, Gfx};
-use crate::herdr::{Herdr, Live, Msg, Pane, Send, Status};
+use crate::herdr::{self, Herdr, Live, Msg, Owned, Pane, Send, Start, Status};
 use crate::keys;
 use crate::lang::{self, Lang, T};
+use crate::lever::Lever;
 use crate::light::Light;
-use crate::limits::{self, Limit};
+use crate::limits::{self, Limit, Order, Plan, Problem, Source};
+use crate::models::{self, Model, Used};
 use crate::pictures;
-use crate::session::{Role, Session, Shot};
+use crate::runs;
+use crate::session::{Boosted, Role, Session, Shot};
+use crate::settings::{Field, Form, Hue, Page, Pick, Slide, Tab, Toggle};
+use crate::sounds::{Player, Sound};
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
 use crate::text::Text;
+use crate::theme::Tint;
 use crate::tree::{self, Divider, Node, Side};
+use crate::update::{self, News};
 use crate::voice::{self, Fail, Rec, Voice};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -29,7 +38,7 @@ pub const HEAD: f32 = 54.0;
 pub const FOOT: f32 = 56.0 + G + 22.0;
 pub const SHAPES: [(T, &str, f32); 3] = [(T::wide, "3:2", 1.5), (T::square, "1:1", 1.0), (T::tall, "2:3", 2.0 / 3.0)];
 /// Agents that can be started: (herdr's name, its program, shown name).
-pub const AGENTS: [(&str, &str, &str); 7] = [
+pub const AGENTS: [(&str, &str, &str); 24] = [
     ("claude", "claude", "Claude Code"),
     ("codex", "codex", "Codex"),
     ("agy", "agy", "Antigravity"),
@@ -37,6 +46,23 @@ pub const AGENTS: [(&str, &str, &str); 7] = [
     ("opencode", "opencode", "OpenCode"),
     ("cursor", "cursor-agent", "Cursor"),
     ("copilot", "copilot", "Copilot"),
+    ("amp", "amp", "Amp"),
+    ("cline", "cline", "Cline"),
+    ("devin", "devin", "Devin"),
+    ("droid", "droid", "Droid"),
+    ("grok", "grok", "Grok"),
+    ("hermes", "hermes", "Hermes"),
+    ("kilo", "kilo", "Kilo Code"),
+    ("kimi", "kimi", "Kimi"),
+    ("kiro", "kiro-cli", "Kiro"),
+    ("letta", "letta", "Letta Code"),
+    ("maki", "maki", "Maki"),
+    ("mastracode", "mastracode", "Mastra Code"),
+    ("muse", "muse", "Muse"),
+    ("omp", "omp", "Oh My Pi"),
+    ("pi", "pi", "Pi"),
+    ("qodercli", "qodercli", "Qoder"),
+    ("qwen", "qwen", "Qwen Code"),
 ];
 
 #[derive(Clone, PartialEq, Debug)]
@@ -48,10 +74,19 @@ pub enum Act {
     Mark(String),
     Away(String),
     AskClose(String),
+    /// Shows what runs in this session.
+    Runs(String),
+    /// Shows the models of the agent.
+    Models(String),
+    /// Gives a session this model, by its id and source.
+    Model(String, String, String),
+    /// The lever for the effort of a session.
+    Lever(String),
     Close(String),
     Answer(String, u8),
     Field,
     Send,
+    Update,
     Plus,
     Attach,
     Make,
@@ -64,19 +99,44 @@ pub enum Act {
     In(String),
     OtherFolder,
     Start(Option<usize>),
+    StartOwn(usize),
     Settings,
+    Tab(Tab),
+    Page(Option<Page>),
+    /// A colour, or the standard one.
+    Paint(Hue, Option<u32>),
+    Terminal(usize),
+    Plain,
+    PlainGlass,
+    PlainSixteen,
+    /// German or not.
+    Language(bool),
+    Toggle(Toggle),
+    Slide(Slide),
+    Input(Field),
     ShowLimit(String),
-    Glow(u8),
-    Words,
-    Size(u8),
+    Subscribe(&'static str),
+    /// The copied key belongs to this service.
+    KeyFor(&'static str),
+    AddAgent,
+    RemoveAgent(usize),
+    PlanOf(usize, &'static str),
+    /// Whether an agent stands in the list for new sessions.
+    Offer(usize),
     Shot(PathBuf),
     Divider(usize),
+    /// The gap between the stage and the small sessions.
+    Side,
+    /// The field of shades of a colour, or the strip with all hues.
+    Shade(bool),
+    Choose(Pick),
+    /// Takes back what Prompt Boost wrote.
+    OwnWords,
     NewAt(String, u8),
     Only(String),
     All,
     Direct(String),
     Voice,
-    VoiceCard,
     VoiceUse(&'static str),
     KeyPage(&'static str),
     KeyPaste,
@@ -96,6 +156,8 @@ pub enum Card {
     Key(&'static str),
     Menu { id: String, x: f32, y: f32 },
     Sure { id: String, x: f32, y: f32 },
+    Runs { id: String, x: f32, y: f32 },
+    Models(String),
 }
 
 pub enum Drag {
@@ -103,8 +165,14 @@ pub enum Drag {
     Press { act: Act, x: f32, y: f32, right: bool },
     Pane { id: String, small: bool },
     Divider { d: Divider, x: f32, y: f32, a: f32, b: f32, sum: f32 },
+    /// Where the mouse took hold of the gap, and how wide the small sessions were.
+    Side { x: f32, side: f32 },
+    Shade(bool),
     Select,
     Field,
+    Slide(Slide),
+    Lever,
+    Input,
     Shot { path: PathBuf },
 }
 
@@ -146,6 +214,35 @@ struct Saved {
     tree: Option<Node>,
     order: Vec<String>,
     focus: Option<String>,
+    /// How much of the width the small sessions have, if the user has set that.
+    #[serde(default)]
+    side: Option<f32>,
+}
+
+/// A message on its way through Prompt Boost: its number, its session, the text and the pictures that go with it.
+struct Going {
+    n: u64,
+    id: String,
+    text: String,
+    hold: Vec<PathBuf>,
+}
+
+/// What else the next version needs, so that nothing is lost when this one changes into it.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Kept {
+    sessions: HashMap<String, Memory>,
+    caret: usize,
+    hold: Vec<PathBuf>,
+    clip: Option<String>,
+}
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Memory {
+    draft: String,
+    past: Vec<String>,
+    seen: bool,
+    direct: bool,
+    /// Pictures made here, with their shape.
+    made: Vec<(PathBuf, f32)>,
 }
 
 pub enum Next {
@@ -173,6 +270,7 @@ pub struct App {
     pub focus: Option<String>,
     pub stage: Rect,
     pub side: f32,
+    share: Option<f32>,
     pub dividers: Vec<Divider>,
     pub tools: RectSpring,
     pub field: RectSpring,
@@ -193,10 +291,21 @@ pub struct App {
     pub card: Option<Card>,
     pub card_o: Spring,
     pub card_r: Rect,
+    pub card_scroll: Spring,
+    pub form: Form,
     pub hits: Vec<(Rect, Act)>,
     pub hover: Option<Act>,
     pub warm: HashMap<u64, Spring>,
     pub slide: HashMap<u64, (Spring, Spring)>,
+    pub lever: Lever,
+    /// The light over the glass follows the mouse, and the one behind it wanders by itself.
+    pub lamp: (Spring, Spring),
+    /// Where the mouse has moved the light behind the glass.
+    sway: (Spring, Spring),
+    pub glass_o: Spring,
+    pub flow: f32,
+    /// When a card was last scrolled.
+    rolled: f64,
     pub mouse: (f32, f32),
     pub mods: ModifiersState,
     pub drag: Drag,
@@ -207,6 +316,16 @@ pub struct App {
     pub view: Option<View>,
     pub pics: HashMap<PathBuf, Option<Pic>>,
     pub limits: Vec<Limit>,
+    /// What each source of limits said last.
+    pub found: Vec<(Source, Result<Vec<Limit>, Problem>)>,
+    pub limits_to: Sender<Order>,
+    owned: Owned,
+    running: runs::Agents,
+    pub models: models::Lists,
+    /// What was typed to find a model, and the room that its button takes in the text field.
+    pub find: String,
+    pub pill: f32,
+    pub pill_text: Option<(String, String, String)>,
     pub note: Option<(String, f64)>,
     pub select: Option<Select>,
     pub agents: Vec<usize>,
@@ -219,6 +338,23 @@ pub struct App {
     pub level: Spring,
     /// The download of the local speech model: percent, and how to stop it.
     pub loading: Option<(u8, Arc<AtomicBool>)>,
+    /// A new version of this program, and how far it is: percent while it is made ready.
+    pub news: Option<News>,
+    pub news_o: Spring,
+    pub built: Option<u8>,
+    pub bar: f32,
+    /// It is ready, and the main loop may change into it.
+    ready: bool,
+    pub change: bool,
+    pressed: f64,
+    copied: Option<String>,
+    pub sounds: Player,
+    going: Vec<Going>,
+    boosts: u64,
+    /// Sessions that just finished, and when that is sure. Some stop for a moment and go on.
+    ended: Vec<(String, f64)>,
+    /// How full each limit was at the last look.
+    pub filled: HashMap<String, u32>,
     heard: u64,
     said: Option<Arc<Vec<u8>>>,
     epoch: Instant,
@@ -244,10 +380,19 @@ impl App {
         let small_list = Arc::new(Mutex::new(vec![]));
         herdr.watch(send.clone());
         herdr.read_small(small_list.clone(), send.clone());
-        limits::watch(cfg.limits_command.clone(), send.clone());
+        let owned = Owned::default();
+        herdr.tend(owned.clone());
+        let running = runs::Agents::default();
+        runs::watch(herdr.clone(), running.clone(), send.clone());
+        let models = models::Lists::default();
+        models::watch(herdr.clone(), running.clone(), models.clone(), send.clone());
+        let limits_to = limits::watch(send.clone());
+        let _ = limits_to.send(Order::Plan(Plan::of(&cfg)));
+        update::watch(send.clone());
         let agents = (0..AGENTS.len()).filter(|&i| config::find(AGENTS[i].1).is_some()).collect();
         let lang = lang::pick(&cfg.language);
-        Self {
+        let glass_o = Spring::unit(cfg.glass.on as u8 as f32, 150.0, 1.0);
+        let mut app = Self {
             g,
             t: Text::new(),
             b: Batch::new(),
@@ -266,6 +411,7 @@ impl App {
             focus: None,
             stage: Rect::default(),
             side: 0.0,
+            share: None,
             dividers: vec![],
             tools: RectSpring::new(Rect::default(), 200.0, 0.95),
             field: RectSpring::new(Rect::default(), 260.0, 0.95),
@@ -279,17 +425,25 @@ impl App {
             making: false,
             shape: 0,
             made: 0,
-            light: Light::new(0.2),
-            ask: Light::new(0.0),
+            light: Light::new(0.2, Tint::Field),
+            ask: Light::new(0.0, Tint::Asks),
             ask_r: RectSpring::new(Rect::default(), 200.0, 0.95),
             ask_id: None,
             card: None,
             card_o: Spring::unit(0.0, 380.0, 0.85),
             card_r: Rect::default(),
+            card_scroll: Spring::px(0.0, 500.0, 1.0),
+            form: Form::new(),
             hits: vec![],
             hover: None,
             warm: HashMap::new(),
             slide: HashMap::new(),
+            lever: Lever::new(),
+            lamp: (Spring::px(400.0, 90.0, 0.9), Spring::px(-60.0, 90.0, 0.9)),
+            sway: (Spring::px(400.0, 90.0, 0.9), Spring::px(-60.0, 90.0, 0.9)),
+            flow: 0.0,
+            glass_o,
+            rolled: 0.0,
             mouse: (-1.0, -1.0),
             mods: ModifiersState::empty(),
             drag: Drag::None,
@@ -300,6 +454,14 @@ impl App {
             view: None,
             pics: HashMap::new(),
             limits: vec![],
+            found: vec![],
+            limits_to,
+            owned,
+            running,
+            models,
+            find: String::new(),
+            pill: 0.0,
+            pill_text: None,
             note: None,
             select: None,
             agents,
@@ -310,6 +472,19 @@ impl App {
             voice: Voice::Off,
             level: Spring::unit(0.0, 420.0, 1.0),
             loading: None,
+            news: None,
+            news_o: Spring::unit(0.0, 190.0, 1.0),
+            built: None,
+            bar: 0.0,
+            ready: false,
+            change: false,
+            pressed: -9.0,
+            copied: None,
+            sounds: Player::new(),
+            going: vec![],
+            boosts: 0,
+            ended: vec![],
+            filled: HashMap::new(),
             heard: 0,
             said: None,
             epoch: Instant::now(),
@@ -324,7 +499,13 @@ impl App {
             sized: -9.0,
             clicked: (-9.0, 0.0, 0.0, 0),
             slashed: -9.0,
-        }
+        };
+        app.share = app.saved().side;
+        app.apply();
+        app
+    }
+    pub fn play(&mut self, s: Sound) {
+        self.sounds.play(&self.cfg, s);
     }
 
     // ── Sessions ──
@@ -357,11 +538,89 @@ impl App {
     fn state_file(&self) -> PathBuf {
         config::state().join("arrangement.json")
     }
+    fn saved(&self) -> Saved {
+        std::fs::read_to_string(self.state_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
     fn save(&self) {
-        let s = Saved { herdr: self.herdr.session.clone().unwrap_or_default(), tree: self.tree.clone(), order: self.order.clone(), focus: self.focus.clone() };
+        let s = Saved { side: self.share, herdr: self.herdr.session.clone().unwrap_or_default(), tree: self.tree.clone(), order: self.order.clone(), focus: self.focus.clone() };
         if let Ok(t) = serde_json::to_string(&s) {
             config::write(&self.state_file(), &t);
         }
+    }
+
+    // ── Updates ──
+
+    fn kept_file(&self) -> PathBuf {
+        config::state().join("kept.json")
+    }
+    /// Whether nothing is under way that would be lost with this process.
+    fn quiet(&self) -> bool {
+        // Not while the user is somewhere else: a new window would push itself in front there.
+        self.window_focus
+            && self.now - self.pressed > 1.0
+            && matches!(self.drag, Drag::None)
+            && !matches!(self.voice, Voice::Listening(_) | Voice::Writing(_))
+            && self.loading.is_none()
+            && self.herdr.quiet()
+            && self.going.is_empty()
+            && !self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()))
+    }
+    /// The last thing before the next version takes over.
+    pub fn leave(&mut self) {
+        self.save();
+        let text = self.edit.text.clone();
+        if let Some(s) = self.focused_mut() {
+            s.draft = text;
+        }
+        // A copied text ends together with the program it was copied in.
+        let clip = self.copied.take().filter(|c| *c == self.clip_text());
+        let of = |s: &Session| Memory { draft: s.draft.clone(), past: s.past.clone(), seen: s.seen, direct: s.direct, made: s.shots.iter().filter(|q| q.row.is_none()).map(|q| (q.path.clone(), q.shape)).collect() };
+        let k = Kept { sessions: self.sessions.iter().filter(|s| !s.gone).map(|s| (s.id().to_string(), of(s))).collect(), caret: self.edit.at, hold: self.hold.clone(), clip };
+        if let Ok(t) = serde_json::to_vec(&k) {
+            let _ = std::fs::create_dir_all(config::state());
+            let _ = config::write_private(&self.kept_file(), &t);
+        }
+        let ends: Vec<_> = self.sessions.iter_mut().filter_map(|s| s.live.as_mut()).map(Live::end).collect();
+        std::thread::scope(|t| ends.into_iter().for_each(|e| drop(t.spawn(e))));
+    }
+    /// Takes over what the version before has left.
+    fn arrive(&mut self) {
+        let file = self.kept_file();
+        let Some(k) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Kept>(&t).ok()) else { return };
+        let _ = std::fs::remove_file(file);
+        for s in &mut self.sessions {
+            let Some(m) = k.sessions.get(s.id()) else { continue };
+            (s.draft, s.past, s.seen, s.direct) = (m.draft.clone(), m.past.clone(), m.seen, m.direct);
+            s.shots = m.made.iter().map(|(p, shape)| Shot { path: p.clone(), row: None, making: None, shape: *shape, at: None, o: Spring::unit(1.0, 120.0, 1.0) }).collect();
+        }
+        for p in k.sessions.values().flat_map(|m| &m.made).map(|m| &m.0).chain(&k.hold) {
+            self.want_picture(p);
+        }
+        if let Some(s) = self.focused_mut() {
+            let draft = std::mem::take(&mut s.draft);
+            self.edit.set(&draft);
+            self.edit.at = if draft.is_char_boundary(k.caret) { k.caret } else { draft.len() };
+            self.hold = k.hold;
+        }
+        if let Some(t) = k.clip {
+            if self.clipboard().is_some_and(|c| c.set_text(t.clone()).is_ok()) {
+                self.copied = Some(t);
+            }
+        }
+    }
+    /// Everything is where it belongs at once.
+    pub fn settle(&mut self) {
+        for s in &mut self.sessions {
+            s.r.snap(s.r.goal());
+            s.o.snap(s.o.t);
+            s.m.snap(s.m.t);
+        }
+        self.arrange(true);
+        self.field_o.snap(self.field_o.t);
+    }
+    /// Whether the sessions in front stand there with their text.
+    pub fn stands(&self) -> bool {
+        self.known && self.sessions.iter().all(|s| s.role != Role::Big || (!s.fresh && s.screen.rows > 0))
     }
 
     fn panes(&mut self, list: Vec<Pane>) {
@@ -369,14 +628,21 @@ impl App {
         let ids: Vec<String> = list.iter().map(|p| p.pane_id.clone()).collect();
         let mut old: Vec<Session> = std::mem::take(&mut self.sessions);
         let before: Vec<String> = old.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
-        let mut changed = before != ids;
+        let (mut changed, mut asks) = (before != ids, false);
         for p in list {
             match old.iter().position(|s| s.id() == p.pane_id && !s.gone) {
                 Some(i) => {
                     let mut s = old.remove(i);
+                    let (busy, asked) = (s.busy(), s.asks());
                     if s.update(p) {
                         changed = true;
                         s.read();
+                    }
+                    asks |= s.asks() && !asked;
+                    if s.busy() || s.asks() {
+                        self.ended.retain(|e| e.0 != s.id());
+                    } else if busy {
+                        self.ended.push((s.id().into(), self.now + 0.6));
                     }
                     self.sessions.push(s);
                 }
@@ -390,6 +656,15 @@ impl App {
             s.role = Role::Hidden;
             self.sessions.push(s);
         }
+        if asks {
+            self.play(Sound::Asks);
+        }
+        // An agent that asks something wants an answer first.
+        if matches!(&self.card, Some(Card::Models(id)) if self.session(id).is_none_or(Session::asks)) {
+            self.card = None;
+        }
+        *self.running.lock().unwrap() = self.sessions.iter().filter(|s| !s.gone).filter_map(|s| Some((s.id().to_string(), s.pane.agent.clone()?))).collect();
+        *self.owned.lock().unwrap() = self.sessions.iter().filter(|s| !s.gone).filter_map(|s| s.pane.tokens.get(herdr::OWN).map(|n| (s.id().to_string(), n.clone(), s.pane.agent.as_ref().is_some_and(|a| a != n)))).collect();
         self.order.retain(|o| ids.contains(o));
         for i in &ids {
             if !self.order.contains(i) {
@@ -398,11 +673,12 @@ impl App {
         }
         if !self.known {
             self.known = true;
-            let saved: Saved = std::fs::read_to_string(self.state_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let saved = self.saved();
             if saved.herdr == self.herdr.session.clone().unwrap_or_default() {
                 self.order.sort_by_key(|i| saved.order.iter().position(|o| o == i).unwrap_or(usize::MAX));
                 self.tree = saved.tree;
                 self.focus = saved.focus;
+                self.arrive();
             }
         }
         for id in self.big() {
@@ -436,6 +712,8 @@ impl App {
             }
         }
         if changed {
+            // A question may have come or gone, and its answers need room in the text field.
+            self.fold();
             self.arrange(false);
         }
         self.look();
@@ -451,12 +729,20 @@ impl App {
     }
 
     pub fn focus_changed(&mut self) {
+        // Whoever comes back may want to type right away.
+        self.pressed = self.now;
         self.look();
         self.wake();
     }
 
     /// Text from an input method.
     pub fn commit(&mut self, t: &str) {
+        if self.card == Some(Card::Settings) {
+            if self.form.at.is_some() {
+                self.insert_field(t);
+            }
+            return;
+        }
         if self.focused().is_some_and(Session::raw) {
             self.typing(t.as_bytes());
         } else {
@@ -476,6 +762,8 @@ impl App {
             self.making = false;
             let draft = self.focused_mut().map(|s| std::mem::take(&mut s.draft)).unwrap_or_default();
             self.edit.set(&draft);
+            // The folded lines still belong to the text of the session before.
+            self.fold();
             self.flash(None);
         }
         self.look();
@@ -500,6 +788,7 @@ impl App {
         self.focus_on(id);
         self.arrange(false);
         self.save();
+        self.play(Sound::Session);
     }
 
     fn away(&mut self, id: &str) {
@@ -542,8 +831,57 @@ impl App {
         self.save();
     }
 
+    /// The models that the agent of a session has.
+    pub fn models_of(&self, id: &str) -> Vec<Model> {
+        self.session(id).and_then(|s| models::known(s.pane.agent.as_deref()?)).map_or(vec![], |a| models::of(&self.models, a))
+    }
+
+    /// Changes the model or the effort of a session.
+    fn use_model(&mut self, id: &str, to: Option<(String, String)>, effort: Option<String>) {
+        let Some(i) = self.at(id) else { return };
+        let s = &self.sessions[i];
+        let Some(agent) = s.pane.agent.as_deref().and_then(models::known) else { return };
+        if s.asks() {
+            self.card = None;
+            self.note = Some((self.lang.t(T::answer_first).into(), self.now + 5.0));
+            return;
+        }
+        let used = s.uses();
+        let list = models::of(&self.models, agent);
+        let whole = to.is_some();
+        let m = list.into_iter().find(|m| to.as_ref().map_or_else(|| models::same(m, &used.model), |t| m.id == t.0 && m.by == t.1));
+        let Some(m) = m.filter(|m| !whole || !models::same(m, &used.model)) else { return };
+        // The effort stays, if the new model has it. Otherwise the agent takes the one it finds right.
+        let e = effort.unwrap_or(used.effort.clone());
+        let e = if m.efforts.contains(&e) { e } else { String::new() };
+        let s = &mut self.sessions[i];
+        let new = Used { model: if whole { m.name.clone() } else { used.model }, effort: e.clone() };
+        if whole {
+            s.wanted = Some((new.clone(), s.uses()));
+        }
+        s.picked = Some(new);
+        s.held = s.busy();
+        s.sent += 1;
+        let (h, send, id, way) = (self.herdr.clone(), self.send.clone(), id.to_string(), self.herdr.way());
+        std::thread::spawn(move || {
+            let _way = way;
+            if let Err(e) = models::change(&h, &id, agent, &m, &e, whole) {
+                send(Msg::Note(e));
+            } else {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+            // What the agent shows by now is what counts.
+            send(Msg::Settled(id));
+        });
+    }
+
     fn answer(&mut self, id: &str, n: u8) {
         let Some(i) = self.at(id) else { return };
+        let s = &mut self.sessions[i];
+        if let Some((yes, no)) = s.wanted.take() {
+            s.picked = Some(if n == 1 { yes } else { no });
+            s.held = s.busy();
+        }
         match self.sessions[i].question.as_ref().and_then(|q| q.marked) {
             None => self.herdr.tell(&self.send, "pane.send_text", json!({"pane_id": id, "text": n.to_string()})),
             Some(m) => {
@@ -572,11 +910,19 @@ impl App {
         if w >= 1000.0 { (w * 0.3).min(420.0).round() } else if w >= 560.0 { 150.0 } else { 84.0 }
     }
 
+    /// Where a large session lies in its share of the stage.
+    fn on_stage(&self, r: Rect) -> Rect {
+        if self.cfg.glass.on { r.inset(G / 2.0) } else { r }
+    }
     pub fn arrange(&mut self, snap: bool) {
         let (w, h) = (self.w, self.h);
         let small = self.small();
         let narrow = self.narrow();
         self.side = if small.is_empty() || narrow { 520f32.min(w - 2.0 * G) } else if w >= 2300.0 { (w * 0.4).round() } else { (w * 0.29).clamp(340.0, 580.0).round() };
+        if let Some(k) = self.share.filter(|_| !small.is_empty() && !narrow) {
+            // The stage keeps room to work in, and the small ones keep room for a line of text.
+            self.side = (w * k).min(w - 440.0).clamp(240.0, w * 0.7).round();
+        }
         self.stage = if narrow {
             Rect::new(0.0, 66.0, w, h - 66.0)
         } else if small.is_empty() {
@@ -584,16 +930,21 @@ impl App {
         } else {
             Rect::new(0.0, 0.0, w - self.side - G, h)
         };
+        if self.cfg.glass.on && !narrow {
+            // Plates of glass keep the same gap everywhere, so half of it goes around the stage and half around each.
+            let s = self.stage;
+            self.stage = Rect::new(G / 2.0, G / 2.0, s.w - G, if small.is_empty() { s.h } else { s.h - G });
+        }
         let mut place: HashMap<String, (Rect, Role)> = HashMap::new();
         self.dividers.clear();
         if narrow {
             if let Some(f) = &self.focus {
-                place.insert(f.clone(), (self.stage, Role::Big));
+                place.insert(f.clone(), (self.on_stage(self.stage), Role::Big));
             }
         } else if let Some(t) = &self.tree {
             let mut o = HashMap::new();
             t.place(self.stage, &mut o, &mut self.dividers, &mut vec![]);
-            place.extend(o.into_iter().map(|(k, r)| (k, (r, Role::Big))));
+            place.extend(o.into_iter().map(|(k, r)| (k, (self.on_stage(r), Role::Big))));
         }
         if !narrow && !small.is_empty() {
             let n = small.len();
@@ -605,11 +956,12 @@ impl App {
             let cw = (self.side - (cols - 1) as f32 * G) / cols as f32;
             for (k, id) in small.iter().enumerate() {
                 let alone = cols > 1 && k == n - 1 && n % 2 == 1;
-                let r = Rect::new(self.stage.w + (k % cols) as f32 * (cw + G), G + (k / cols) as f32 * (ch + G), if alone { self.side } else { cw }, ch);
+                let r = Rect::new(w - self.side - G + (k % cols) as f32 * (cw + G), G + (k / cols) as f32 * (ch + G), if alone { self.side } else { cw }, ch);
                 place.insert(id.clone(), (r, Role::Small));
             }
         }
-        let t = if narrow { Rect::new(w - G - 98.0, G, 98.0, 54.0) } else { Rect::new(w - G - self.side, h - G - 56.0, self.side, 56.0) };
+        let wide = if self.news.is_some() || self.built.is_some() { 142.0 } else { 98.0 };
+        let t = if narrow { Rect::new(w - G - wide, G, wide, 54.0) } else { Rect::new(w - G - self.side, h - G - 56.0, self.side, 56.0) };
         if snap { self.tools.snap(t) } else { self.tools.to(t) }
 
         let dragged = match &self.drag {
@@ -649,7 +1001,7 @@ impl App {
             let (foot, hide) = if s.raw() && s.slash == 0 { (18.0, 0) } else { (FOOT, s.hide) };
             let rows = (((r.h - HEAD - foot) / chh).floor() as i64).clamp(4, 300) as usize + hide;
             match &mut s.live {
-                Some(l) if matches!(self.drag, Drag::Divider { .. }) && l.size != (cols, rows) => {}
+                Some(l) if matches!(self.drag, Drag::Divider { .. } | Drag::Side { .. }) && l.size != (cols, rows) => {}
                 Some(l) => {
                     if l.size != (cols, rows) {
                         l.resize(cols, rows);
@@ -683,12 +1035,9 @@ impl App {
         let f = Rect::new(r.x + G, r.bottom() - G - self.field_h, r.w - 2.0 * G, self.field_h);
         self.field_o.t = if raw { 0.0 } else { 1.0 };
         if snap || self.field_o.x < 0.02 { self.field.snap(f) } else { self.field.to(f) }
-        if !self.light.busy() {
-            self.light.gx.t = f.w / 2.0;
-            self.light.half.t = (f.w * 0.42).min(460.0);
-            if snap {
-                self.light.gx.snap(f.w / 2.0);
-            }
+        self.rest_light();
+        if snap && !self.light.busy() {
+            self.light.gx.snap(self.light.gx.t);
         }
     }
 
@@ -702,30 +1051,55 @@ impl App {
     pub fn wake(&mut self) {
         self.awake = true;
     }
+    /// Whether the light of the text field stays with what is written there.
+    fn holds_light(&self) -> bool {
+        self.light.power > 0.01 && !self.edit.text.is_empty()
+    }
+    /// As long as something stands in the text field the light stays at the caret, bright. After that it lies in the
+    /// middle, dim.
+    fn rest_light(&mut self) {
+        let held = self.holds_light();
+        self.light.calm(if held { self.light.at(0.92) } else { 0.2 });
+        if !self.light.busy() {
+            let w = self.field.goal().w;
+            (self.light.gx.t, self.light.half.t) = if held { (56.0 + self.caret.0.t, 230.0) } else { (w / 2.0, (w * 0.42).min(460.0)) };
+        }
+    }
     /// The text field flares where it was touched.
     fn flash(&mut self, x: Option<f32>) {
         let w = self.field.goal().w.max(200.0);
+        if self.light.power < 0.01 {
+            return;
+        }
         self.light.gx.snap(x.unwrap_or(w / 2.0).clamp(60.0, w - 60.0));
         self.light.half.snap(70.0);
-        self.light.gx.t = w / 2.0;
-        self.light.half.t = w * 0.6;
+        (self.light.gx.t, self.light.half.t) = if self.holds_light() { (56.0 + self.caret.0.t, 230.0) } else { (w / 2.0, w * 0.6) };
         self.light.flare(1.0, self.now, 0.95);
         self.wake();
     }
     /// While typing the light follows the caret.
     fn typed(&mut self) {
+        let (id, text) = (self.focus.clone(), self.edit.text.trim());
+        // Whoever goes on writing does not want the message to leave yet.
+        self.going.retain(|g| Some(&g.id) != id.as_ref() || g.text == text);
+        if text.is_empty() {
+            if let Some(s) = self.focused_mut() {
+                s.boosted = None;
+            }
+        }
         self.fold();
-        let x = self.caret.0.t;
-        self.light.gx.t = 56.0 + x;
-        self.light.half.t = 230.0;
-        self.light.flare(0.92, self.now, 0.62);
+        if self.light.power > 0.01 {
+            self.light.gx.t = 56.0 + self.caret.0.t;
+            self.light.half.t = 230.0;
+            self.light.flare(0.92, self.now, 0.62);
+        }
         self.arrange(false);
     }
 
     // ── Text field ──
 
-    pub fn field_text_width(&self) -> f32 {
-        (self.field.goal().w - 156.0).max(60.0)
+    pub fn field_text_width(&mut self) -> f32 {
+        (self.field.goal().w - 156.0 - self.pill).max(60.0)
     }
     /// Folds the message into lines and finds the caret.
     pub fn fold(&mut self) {
@@ -769,8 +1143,19 @@ impl App {
         if self.making {
             h += 44.0;
         }
+        let ask = self.focused().and_then(Session::waiting);
+        h += self.boosted_lines(ask).map_or(0.0, |l| 20.0 * l.0.len() as f32 + 18.0);
         h += self.answer_rows();
         self.field_h = h;
+    }
+    /// The line above a message that was rewritten: what it says, and the width of the button that takes it back.
+    pub fn boosted_lines(&mut self, ask: Option<String>) -> Option<(Vec<String>, f32)> {
+        let ask = ask?;
+        let button = self.t.width(&self.b, self.lang.t(T::boost_undo), 14.0, 600) + 28.0;
+        let text = if ask.is_empty() { self.lang.t(T::boost_look).to_string() } else { ask };
+        let mut l = self.t.wrap(&self.b, &text, (self.field.goal().w - 48.0 - button).max(80.0), 14.0, 420);
+        l.truncate(4);
+        Some((l, button))
     }
     /// Height of the answer buttons above the text.
     fn answer_rows(&mut self) -> f32 {
@@ -837,35 +1222,119 @@ impl App {
             }
             self.making = false;
         } else {
-            let mut msg = text.clone();
-            for p in &self.hold {
-                let p = p.to_string_lossy();
-                let p = if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
-                msg = if msg.is_empty() { p } else { format!("{msg} {p}") };
+            let Some(id) = self.focus.clone() else { return };
+            // Enter once more while it is being rewritten: then it goes out as it is.
+            let waits = self.going.iter().position(|g| g.id == id).map(|i| self.going.remove(i)).is_some();
+            if !waits && self.wants_boost(&text) {
+                return self.start_boost(id, text);
             }
-            let (h, send) = (self.herdr.clone(), self.send.clone());
-            let Some(s) = self.focused_mut() else { return };
-            let (id, asks) = (s.id().to_string(), s.asks());
-            if !text.is_empty() {
-                s.past.push(text);
-            }
-            s.back = 0;
-            std::thread::spawn(move || {
-                // herdr waits until the agent has taken a pasted text before it presses Enter.
-                let ok = !asks && h.ask("agent.prompt", json!({"target": id, "text": msg})).is_ok();
-                if !ok {
-                    if let Err(e) = h.ask("pane.send_input", json!({"pane_id": id, "text": msg, "keys": ["enter"]})) {
-                        send(Msg::Note(e));
-                    }
-                }
-            });
+            let hold = self.hold.clone();
+            self.deliver(&id, &text, &text, &hold);
         }
+        self.play(Sound::Sent);
         self.edit.set("");
         self.hold.clear();
         self.fold();
         self.flash(None);
         self.light.flare(1.1, now, 0.8);
         self.arrange(false);
+    }
+
+    /// Gives a message to a session. `typed` is what the user wrote, `text` what the agent gets.
+    fn deliver(&mut self, id: &str, typed: &str, text: &str, hold: &[PathBuf]) {
+        let mut msg = text.to_string();
+        for p in hold {
+            let p = p.to_string_lossy();
+            let p = if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
+            msg = if msg.is_empty() { p } else { format!("{msg} {p}") };
+        }
+        let (h, send, way) = (self.herdr.clone(), self.send.clone(), self.herdr.way());
+        let Some(i) = self.at(id) else { return };
+        let s = &mut self.sessions[i];
+        let (id, asks) = (id.to_string(), s.asks());
+        if !typed.is_empty() {
+            s.past.push(typed.into());
+        }
+        s.back = 0;
+        s.boosted = None;
+        std::thread::spawn(move || {
+            let _way = way;
+            // herdr waits until the agent has taken a pasted text before it presses Enter.
+            let ok = !asks && h.ask("agent.prompt", json!({"target": id, "text": msg})).is_ok();
+            if !ok {
+                if let Err(e) = h.ask("pane.send_input", json!({"pane_id": id, "text": msg, "keys": ["enter"]})) {
+                    send(Msg::Note(e));
+                }
+            }
+        });
+    }
+
+    // ── Prompt Boost ──
+
+    /// Whether what stands in the text field is being rewritten right now.
+    pub fn boosting(&self) -> bool {
+        self.going.iter().any(|g| self.focus.as_ref() == Some(&g.id) && g.text == self.edit.text.trim())
+    }
+    fn wants_boost(&self, text: &str) -> bool {
+        let Some(s) = self.focused() else { return false };
+        let Some(agent) = s.pane.agent.as_deref() else { return false };
+        self.cfg.boost.on && s.boosted.is_none() && !s.asks() && !boost::plain(text) && boost::who(&self.cfg.boost).is_some() && !boost::by_itself(agent)
+    }
+    fn start_boost(&mut self, id: String, text: String) {
+        self.boosts += 1;
+        let about = self.focused().filter(|_| self.cfg.boost.context).map_or(String::new(), Session::about);
+        boost::run(self.boosts, self.cfg.boost.clone(), text.clone(), about, self.send.clone());
+        self.going.push(Going { n: self.boosts, id, text, hold: self.hold.clone() });
+        self.wake();
+    }
+    fn boosted(&mut self, n: u64, r: Result<boost::Out, String>) {
+        let Some(g) = self.going.iter().position(|g| g.n == n).map(|i| self.going.remove(i)) else { return };
+        let Some(i) = self.at(&g.id) else { return };
+        let here = self.focus.as_ref() == Some(&g.id);
+        let now = if here { &self.edit.text } else { &self.sessions[i].draft };
+        // Changed in the meantime, or the agent asks something by now and would take it for the answer.
+        if now.trim() != g.text || self.sessions[i].asks() {
+            return;
+        }
+        let new = match r {
+            Ok(boost::Out::Keep) => g.text.clone(),
+            Ok(boost::Out::New(t, ask)) if self.cfg.boost.review || !ask.is_empty() => {
+                self.sessions[i].boosted = Some(Boosted { was: g.text, ask });
+                if !here {
+                    self.sessions[i].draft = t;
+                    return;
+                }
+                self.edit.set(&t);
+                self.fold();
+                self.flash(None);
+                return self.arrange(false);
+            }
+            Ok(boost::Out::New(t, _)) => t,
+            Err(e) => {
+                self.play(Sound::Error);
+                self.note = Some((format!("{}. {e}", self.lang.t(T::boost_failed)).trim_end_matches(". ").into(), self.now + 8.0));
+                g.text.clone()
+            }
+        };
+        self.deliver(&g.id, &g.text, &new, &g.hold);
+        self.play(Sound::Sent);
+        if !here {
+            return self.sessions[i].draft.clear();
+        }
+        self.edit.set("");
+        self.hold.clear();
+        self.fold();
+        self.flash(None);
+        self.light.flare(1.1, self.now, 0.8);
+        self.arrange(false);
+    }
+    /// The user's own words again. They go out without another try.
+    fn own_words(&mut self) {
+        let Some(b) = self.focused_mut().and_then(|s| s.boosted.as_mut()) else { return };
+        b.ask.clear();
+        let was = std::mem::take(&mut b.was);
+        self.edit.set(&was);
+        self.typed();
     }
 
     fn attach(&mut self, p: PathBuf) {
@@ -889,10 +1358,22 @@ impl App {
         }
         self.clip.as_mut()
     }
-    fn copy(&mut self, s: String) {
-        if let Some(c) = self.clipboard() {
-            let _ = c.set_text(s);
+    pub fn clip_text(&mut self) -> String {
+        self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default()
+    }
+    /// What was just selected in a terminal, if the settings want it copied right away.
+    fn copy_selected(&mut self) {
+        if self.cfg.copy_on_select {
+            if let Some(t) = self.selected_text() {
+                self.copy(t);
+            }
         }
+    }
+    pub fn copy(&mut self, s: String) {
+        if let Some(c) = self.clipboard() {
+            let _ = c.set_text(s.clone());
+        }
+        self.copied = Some(s);
         self.note = Some((self.lang.t(T::copied).into(), self.now + 1.2));
         self.wake();
     }
@@ -919,7 +1400,7 @@ impl App {
 
     // ── Voice ──
 
-    fn say(&mut self, t: T, secs: f64) {
+    pub fn say(&mut self, t: T, secs: f64) {
         self.note = Some((self.lang.t(t).into(), self.now + secs));
     }
 
@@ -937,7 +1418,10 @@ impl App {
                 self.card = None;
                 self.note = None;
                 match Rec::start() {
-                    Some(r) => self.voice = Voice::Listening(r),
+                    Some(r) => {
+                        self.voice = Voice::Listening(r);
+                        self.play(Sound::MicOn);
+                    }
                     None => self.say(T::no_mic, 6.0),
                 }
             }
@@ -945,6 +1429,7 @@ impl App {
     }
     fn heard_all(&mut self, r: Rec) {
         let sound = r.stop();
+        self.play(Sound::MicOff);
         if voice::silent(&sound) { self.say(T::heard_nothing, 4.0) } else { self.write_down(Arc::new(sound)) }
     }
     fn write_down(&mut self, sound: Arc<Vec<u8>>) {
@@ -966,6 +1451,7 @@ impl App {
             Err(e) => e,
         };
         self.voice = said.map_or(Voice::Off, Voice::Failed);
+        self.play(Sound::Error);
         match e {
             Fail::Key => {
                 self.say(T::key_wrong, 6.0);
@@ -977,8 +1463,11 @@ impl App {
         }
     }
     fn paste_key(&mut self) {
-        let Some(Card::Key(id)) = self.card else { return };
-        let text = self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default();
+        let id = match (&self.card, &self.form.page) {
+            (Some(Card::Key(id)), _) | (Some(Card::Settings), Some(Page::Key(id))) => *id,
+            _ => return,
+        };
+        let text = self.clip_text();
         let Some(k) = config::as_key(&text) else { return self.say(T::key_none, 4.0) };
         match config::save_key(id, k) {
             Ok(()) => {
@@ -991,7 +1480,7 @@ impl App {
     fn use_voice(&mut self, id: &str) {
         self.cfg.voice = id.into();
         self.cfg.save();
-        self.card = None;
+        if self.card == Some(Card::Settings) { self.form.page = None } else { self.card = None }
     }
 
     // ── What the threads report ──
@@ -1010,7 +1499,7 @@ impl App {
             }
             Msg::Text(id, text) => {
                 let (_, _, ch, _) = self.cell(true);
-                let (now, words) = (self.now as f32, self.cfg.words);
+                let (now, words) = (self.now as f32, self.words());
                 let Some(i) = self.at(&id) else { return };
                 let s = &mut self.sessions[i];
                 let longest = text.lines().map(|l| l.len()).max().unwrap_or(0).clamp(20, 400);
@@ -1045,7 +1534,38 @@ impl App {
                     }
                 }
             }
-            Msg::Limits(l) => self.limits = l,
+            Msg::Runs(l) => {
+                for s in &mut self.sessions {
+                    s.runs = l.iter().find(|r| r.0 == s.id()).map_or(vec![], |r| r.1.clone());
+                    s.runs_o.t = !s.runs.is_empty() as u8 as f32;
+                }
+            }
+            Msg::Used(id, mut u) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id() == id) {
+                    // Hermes shows its model, but not the effort: the last one picked here stays.
+                    if u.effort.is_empty() && s.pane.agent.as_deref() == Some("hermes") {
+                        u.effort = s.uses().effort;
+                    }
+                    s.used = Some(u);
+                    if !s.held && s.sent < 2 {
+                        s.picked = None;
+                    }
+                }
+            }
+            Msg::Models => {}
+            Msg::Settled(id) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id() == id) {
+                    if !s.asks() {
+                        s.wanted = None;
+                    }
+                    s.sent = s.sent.saturating_sub(1);
+                    let p = if s.held || s.sent > 0 { None } else { s.picked.take() };
+                    if let (Some(p), Some(u), Some("hermes")) = (p, &mut s.used, s.pane.agent.as_deref()) {
+                        u.effort = p.effort;
+                    }
+                }
+            }
+            Msg::Limits(s, r) => self.found(s, r),
             Msg::Picture(p, w, h, data) => {
                 let tex = self.g.add_picture(w, h, &data);
                 self.pics.insert(p, Some(Pic { tex, w: w as f32, h: h as f32 }));
@@ -1065,6 +1585,7 @@ impl App {
                 if let Some(p) = &ok {
                     self.want_picture(p);
                 }
+                self.play(if ok.is_some() { Sound::Picture } else { Sound::Error });
                 for s in &mut self.sessions {
                     match &ok {
                         Some(p) => {
@@ -1087,6 +1608,7 @@ impl App {
                     self.heard(r);
                 }
             }
+            Msg::Boosted(n, r) => self.boosted(n, r),
             Msg::Loading(p) => {
                 if let Some(l) = &mut self.loading {
                     l.0 = p;
@@ -1115,6 +1637,16 @@ impl App {
                 let at = self.want.take().and_then(|w| w.1);
                 self.want = Some((id, at));
             }
+            Msg::News(n) => {
+                self.news = n;
+                self.arrange(false);
+            }
+            Msg::Building(p) => self.built = Some(p),
+            Msg::Built(Ok(())) => (self.built, self.ready) = (Some(100), true),
+            Msg::Built(Err(e)) => {
+                self.built = None;
+                self.note = Some((format!("{}. {e}", self.lang.t(T::no_update)).trim_end_matches(". ").into(), self.now + 8.0));
+            }
             Msg::Note(n) => self.note = Some((n, self.now + 5.0)),
         }
     }
@@ -1123,7 +1655,7 @@ impl App {
         let (_, _, ch, _) = self.cell(false);
         let ch = ch / self.scale;
         let calm = self.now - self.scrolled > 0.5 && self.now - self.sized > 0.8;
-        let (now, words) = (self.now, self.cfg.words);
+        let (now, words) = (self.now, self.words());
         let Some(i) = self.at(&id) else { return };
         let s = &mut self.sessions[i];
         if s.gen != gen {
@@ -1226,7 +1758,12 @@ impl App {
     pub fn open(&mut self, c: Card) {
         self.card_o.snap(0.0);
         self.card_o.t = 1.0;
+        self.card_scroll.snap(0.0);
+        if matches!(c, Card::Limits | Card::Settings) {
+            let _ = self.limits_to.send(Order::Look);
+        }
         self.card = Some(c);
+        self.play(Sound::Window);
         self.wake();
     }
     fn toggle(&mut self, c: Card) {
@@ -1239,7 +1776,8 @@ impl App {
 
     pub fn act(&mut self, a: Act, x: f32, y: f32) {
         match a {
-            Act::Nothing | Act::Field | Act::Divider(_) => {}
+            Act::Nothing | Act::Field | Act::Divider(_) | Act::Lever(_) | Act::Side | Act::Shade(_) => {}
+            Act::OwnWords => self.own_words(),
             Act::Body(id) | Act::Head(id) => self.focus_on_and_place(&id),
             Act::Small(id) | Act::Mark(id) => self.go(&id),
             Act::Away(id) => {
@@ -1247,12 +1785,27 @@ impl App {
                 self.away(&id)
             }
             Act::AskClose(id) => self.open(Card::Sure { id, x, y }),
+            Act::Runs(id) => self.toggle(Card::Runs { id, x, y }),
+            Act::Models(id) => {
+                self.find.clear();
+                if let Some(a) = self.session(&id).and_then(|s| models::known(s.pane.agent.as_deref()?)) {
+                    models::load(&self.models, a, &self.send);
+                }
+                self.toggle(Card::Models(id))
+            }
+            Act::Model(id, m, by) => self.use_model(&id, Some((m, by)), None),
             Act::Close(id) => {
                 self.card = None;
                 self.herdr.tell(&self.send, "pane.close", json!({"pane_id": id}));
             }
             Act::Answer(id, n) => self.answer(&id, n),
             Act::Send => self.submit(),
+            Act::Update => {
+                if let (Some(n), None) = (self.news, self.built) {
+                    self.built = Some(0);
+                    update::prepare(n, self.send.clone());
+                }
+            }
             Act::Plus => {
                 if self.making {
                     self.making = false;
@@ -1299,35 +1852,22 @@ impl App {
                 }
             }
             Act::OtherFolder => pictures::choose_folder(self.lang.t(T::other_folder), self.lang.t(T::no_dialog), self.send.clone()),
-            Act::Start(k) => {
+            Act::Start(_) | Act::StartOwn(_) => {
+                let what = match a {
+                    Act::StartOwn(i) => match self.cfg.agents.get(i) {
+                        Some(o) => Start::Own { name: o.name.trim().into(), command: o.command.trim().into() },
+                        None => return,
+                    },
+                    Act::Start(Some(k)) => Start::Kind(AGENTS[k].0),
+                    _ => Start::Shell,
+                };
                 let Some(Card::New { cwd, at }) = self.card.take() else { return };
                 let space = self.sessions.iter().find(|s| !s.gone && s.pane.cwd.as_deref() == Some(&cwd)).map(|s| s.pane.workspace_id.clone());
                 self.want = Some((String::new(), at));
-                self.herdr.create(&self.send, cwd, space, k.map(|k| AGENTS[k].0));
+                self.herdr.create(&self.send, cwd, space, what);
             }
             Act::Settings => self.toggle(Card::Settings),
-            Act::ShowLimit(n) => {
-                if let Some(i) = self.cfg.hidden_limits.iter().position(|h| *h == n) {
-                    self.cfg.hidden_limits.remove(i);
-                } else {
-                    self.cfg.hidden_limits.push(n);
-                }
-                self.cfg.save();
-            }
-            Act::Glow(n) => {
-                self.cfg.glow = [0.0, 0.55, 1.0][n as usize];
-                self.cfg.save();
-                self.light.flare(1.0, self.now, 0.7);
-            }
-            Act::Words => {
-                self.cfg.words = !self.cfg.words;
-                self.cfg.save();
-            }
-            Act::Size(n) => {
-                self.cfg.text = [13.0, 14.0, 16.0][n as usize];
-                self.cfg.save();
-                self.arrange(false);
-            }
+            Act::ShowLimit(n) => self.show_limit(n),
             Act::Shot(p) => self.show(p),
             Act::NewAt(id, side) => {
                 let cwd = self.session(&id).map_or_else(|| self.folder(), |s| s.cwd().into());
@@ -1352,7 +1892,6 @@ impl App {
                 self.arrange(false);
             }
             Act::Voice => self.talk(),
-            Act::VoiceCard => self.toggle(Card::Voice),
             Act::VoiceUse(id) => {
                 if id == voice::LOCAL && !voice::installed() {
                     if let Some((_, stop)) = &self.loading {
@@ -1363,7 +1902,8 @@ impl App {
                         voice::install(stop, self.send.clone());
                     }
                 } else if id != voice::LOCAL && (self.cfg.voice == id || !voice::ready(id)) {
-                    self.open(Card::Key(id));
+                    // No second window over the settings: the key gets a page there.
+                    if self.card == Some(Card::Settings) { self.set(Act::Page(Some(Page::Key(id)))) } else { self.open(Card::Key(id)) }
                 } else {
                     self.use_voice(id);
                 }
@@ -1382,6 +1922,7 @@ impl App {
                 }
                 self.unshow();
             }
+            a => self.set(a),
         }
         self.wake();
     }
@@ -1472,7 +2013,7 @@ impl App {
                     let tree = self.tree.clone().map_or(tree::leaf(&id), |n| n.dropped(&id, t.0.as_deref(), t.1));
                     tree.place(self.stage, &mut o, &mut vec![], &mut vec![]);
                     if let Some(r) = o.get(&id) {
-                        let r = Rect::new(r.x + 8.0, r.y + G, r.w - 16.0, r.h - 2.0 * G);
+                        let r = if self.cfg.glass.on { self.on_stage(*r) } else { Rect::new(r.x + 8.0, r.y + G, r.w - 16.0, r.h - 2.0 * G) };
                         if self.place_o.x < 0.03 { self.place.snap(r) } else { self.place.to(r) }
                     }
                 }
@@ -1496,6 +2037,13 @@ impl App {
                 }
                 self.arrange(true);
             }
+            Drag::Side { x: x0, side } => {
+                self.share = Some((side + x0 - x) / self.w.max(1.0));
+                self.arrange(true);
+                // So that the hand can turn around at once at the end of the way.
+                self.share = Some(self.side / self.w.max(1.0));
+            }
+            Drag::Shade(all) => self.shade_to(*all, x, y),
             Drag::Select => {
                 let Some(id) = self.select.as_ref().map(|s| s.id.clone()) else { return };
                 if let (Some(c), Some(s)) = (self.cell_under(&id, x, y), &mut self.select) {
@@ -1506,6 +2054,14 @@ impl App {
                 let at = self.caret_at(x, y);
                 self.edit.go(at, true);
                 self.fold();
+            }
+            Drag::Slide(s) => self.slide_to(*s, x),
+            Drag::Lever => self.lever.pull(x),
+            Drag::Input => {
+                if let Some(f) = self.form.at.clone() {
+                    let at = self.caret_in(&f, x);
+                    self.form.edit.go(at, true);
+                }
             }
             _ => {}
         }
@@ -1578,11 +2134,45 @@ impl App {
                 self.card = None;
             }
         }
+        if self.form.at.is_some() && !matches!(&act, Some(Act::Input(f)) if self.form.at.as_ref() == Some(f)) {
+            self.leave_field();
+        }
         let Some(act) = act else { return };
         let twice = self.now - self.clicked.0 < 0.35 && (x - self.clicked.1).hypot(y - self.clicked.2) < 5.0;
         self.clicked = (self.now, x, y, if twice { self.clicked.3 + 1 } else { 1 });
         if !right {
             match &act {
+                Act::Slide(s) => {
+                    self.drag = Drag::Slide(*s);
+                    return self.slide_to(*s, x);
+                }
+                Act::Side => {
+                    if twice {
+                        self.share = None;
+                        self.arrange(false);
+                        self.save();
+                    } else {
+                        self.drag = Drag::Side { x, side: self.side };
+                    }
+                    return;
+                }
+                Act::Shade(all) => {
+                    self.drag = Drag::Shade(*all);
+                    return self.shade_to(*all, x, y);
+                }
+                Act::Lever(_) => {
+                    self.drag = Drag::Lever;
+                    return self.lever.grab(x);
+                }
+                Act::Input(f) => {
+                    if self.form.at.as_ref() != Some(f) {
+                        self.edit_field(f.clone());
+                    }
+                    let at = self.caret_in(f, x);
+                    if twice { self.form.edit.all() } else { self.form.edit.go(at, self.mods.shift_key()) }
+                    self.drag = Drag::Input;
+                    return;
+                }
                 Act::Field => {
                     let at = self.caret_at(x, y);
                     if twice { self.edit.all() } else { self.edit.go(at, self.mods.shift_key()) }
@@ -1625,6 +2215,9 @@ impl App {
                         }
                         self.select = Some(s);
                         self.drag = if twice { Drag::None } else { Drag::Select };
+                        if twice {
+                            self.copy_selected();
+                        }
                     }
                     return;
                 }
@@ -1647,6 +2240,9 @@ impl App {
                     };
                     self.open(Card::Menu { id, x, y });
                 } else if self.hit(x, y).as_ref() == Some(&act) {
+                    if !matches!(act, Act::Nothing | Act::Send | Act::Small(_) | Act::Head(_) | Act::Mark(_)) {
+                        self.play(Sound::Button);
+                    }
                     self.act(act, x, y);
                 }
             }
@@ -1666,15 +2262,16 @@ impl App {
                         self.fold();
                         self.arrange(false);
                         self.save();
+                        self.play(Sound::Session);
                     }
-                    None if !small && x > self.stage.w => {
+                    None if !small && x > self.stage.right() => {
                         self.away(&id);
                         self.arrange(false);
                     }
                     None => self.arrange(false),
                 }
             }
-            Drag::Divider { .. } => {
+            Drag::Divider { .. } | Drag::Side { .. } => {
                 self.arrange(false);
                 self.save();
             }
@@ -1687,7 +2284,11 @@ impl App {
                         self.follow_link(&id, at);
                     }
                 }
+                self.copy_selected();
             }
+            Drag::Slide(s) => self.slid(s),
+            Drag::Shade(_) => self.cfg.save(),
+            Drag::Lever => self.lever.let_go(self.now),
             Drag::Shot { path } => {
                 self.ghost = None;
                 let over = self.sessions.iter().find(|s| s.role != Role::Hidden && s.r.goal().has(x, y)).map(|s| s.id().to_string());
@@ -1737,6 +2338,18 @@ impl App {
 
     pub fn scroll(&mut self, dy: f32, lines: bool) {
         let (x, y) = self.mouse;
+        if self.card.is_some() && self.card_r.has(x, y) {
+            // A list that is being scrolled does not catch on the lever when it comes by.
+            if self.now - self.rolled > 0.4 && matches!(self.hit(x, y), Some(Act::Lever(_))) {
+                self.lever.turn(if lines { dy } else { dy / 40.0 }, self.now);
+                return self.wake();
+            }
+            self.rolled = self.now;
+            let s = &mut self.card_scroll;
+            // A wheel glides from notch to notch, a touchpad is followed at once.
+            if lines { s.t -= dy * 64.0 } else { s.snap(s.t - dy) }
+            return self.wake();
+        }
         let (_, _, ch, _) = self.cell(false);
         self.wheel += if lines { dy * 3.0 } else { dy / (ch / self.scale) };
         let n = self.wheel.trunc();
@@ -1760,6 +2373,7 @@ impl App {
 
     pub fn key(&mut self, key: &Key, plain: &Key, digit: Option<u8>, text: Option<&str>) {
         self.wake();
+        self.pressed = self.now;
         let m = self.mods;
         let (ctrl, alt, shift) = (m.control_key(), m.alt_key(), m.shift_key());
         let named = if let Key::Named(n) = key { Some(*n) } else { None };
@@ -1772,6 +2386,15 @@ impl App {
                 _ => {}
             }
             return;
+        }
+        if self.card == Some(Card::Settings) {
+            return match named {
+                _ if self.form.at.is_some() => self.field_key(key, letter, text),
+                Some(NamedKey::Escape) if self.form.page.is_some() => self.set(Act::Page(self.form.from.clone())),
+                Some(NamedKey::Escape) => self.card = None,
+                _ if ctrl && letter == Some('v') => self.paste_key(),
+                _ => {}
+            };
         }
         if named == Some(NamedKey::Escape) && (self.card.is_some() || self.making || !matches!(self.drag, Drag::None)) {
             if matches!(self.drag, Drag::Pane { .. }) {
@@ -1790,9 +2413,27 @@ impl App {
         if ctrl && letter == Some('v') && matches!(self.card, Some(Card::Key(_))) {
             return self.paste_key();
         }
+        // While the models are open, letters look for one.
+        if let Some(Card::Models(id)) = self.card.clone().filter(|_| !ctrl && !alt) {
+            if named == Some(NamedKey::Enter) && !self.find.is_empty() {
+                let first = self.card_rows(&Card::Models(id)).into_iter().find_map(|r| if let crate::view::Row::Item { act, .. } = r { Some(act) } else { None });
+                self.card = None;
+                return if let Some(a) = first { self.act(a, 0.0, 0.0) };
+            }
+            if named == Some(NamedKey::Backspace) {
+                self.find.pop();
+            } else if let Some(t) = text.filter(|t| !t.chars().any(char::is_control)) {
+                self.find.push_str(t);
+            }
+            self.card_scroll.snap(0.0);
+            return;
+        }
         let raw = self.focused().is_some_and(Session::raw);
         if !raw && self.card.is_none() && !matches!(self.voice, Voice::Off) {
             if named == Some(NamedKey::Escape) {
+                if matches!(self.voice, Voice::Listening(_)) {
+                    self.play(Sound::MicOff);
+                }
                 self.voice = Voice::Off;
                 self.said = None;
                 self.note = None;
@@ -1801,6 +2442,10 @@ impl App {
             if named == Some(NamedKey::Enter) && !shift && matches!(self.voice, Voice::Listening(_)) {
                 return self.talk();
             }
+        }
+        if !raw && self.card.is_none() && named == Some(NamedKey::Escape) && self.boosting() {
+            let id = self.focus.clone();
+            return self.going.retain(|g| Some(&g.id) != id.as_ref());
         }
         // A terminal gets Alt V itself, unless it ends the listening.
         if alt && !ctrl && letter == Some('v') && (!raw || matches!(self.voice, Voice::Listening(_))) {
@@ -1913,6 +2558,7 @@ impl App {
             }
             if let Some(t) = text.filter(|t| !t.chars().any(char::is_control)) {
                 self.edit.insert(t);
+                self.play(Sound::Key(0));
                 self.typed();
             }
             return;
@@ -1930,6 +2576,7 @@ impl App {
             NamedKey::Enter => self.submit(),
             NamedKey::Space => {
                 self.edit.insert(" ");
+                self.play(Sound::Key(0));
                 self.typed();
             }
             NamedKey::Backspace | NamedKey::Delete => {
@@ -1943,6 +2590,7 @@ impl App {
                 } else {
                     self.edit.backspace(ctrl);
                 }
+                self.play(Sound::Key(0));
                 self.typed();
             }
             NamedKey::Escape => on(self),
@@ -1998,6 +2646,7 @@ impl App {
             return;
         }
         s.back = n;
+        s.boosted = None;
         let t = if n == 0 { String::new() } else { s.past[s.past.len() - n].clone() };
         self.edit.set(&t);
         self.fold();
@@ -2005,6 +2654,17 @@ impl App {
     }
 
     // ── Time ──
+
+    /// Whether new text lights up.
+    fn words(&self) -> bool {
+        self.cfg.words && self.cfg.motion.strength > 0.01
+    }
+
+    /// How far the mouse has moved the light behind the glass.
+    pub fn shift(&self) -> (f32, f32) {
+        let k = 0.035 * self.cfg.motion.sway.clamp(0.0, 4.0);
+        ((self.sway.0.x - self.w / 2.0) * k, (self.sway.1.x - self.h / 2.0) * k)
+    }
 
     /// Moves everything on. Returns when the next picture is needed.
     pub fn tick(&mut self) -> Next {
@@ -2018,14 +2678,23 @@ impl App {
             let gone = std::mem::replace(&mut self.now, 0.0);
             self.last = 0.0;
             self.note = None;
-            (self.scrolled, self.sized, self.slashed) = (self.scrolled - gone, self.sized - gone, self.slashed - gone);
+            (self.scrolled, self.sized, self.slashed, self.pressed, self.rolled) = (self.scrolled - gone, self.sized - gone, self.slashed - gone, self.pressed - gone, self.rolled - gone);
             self.light.flare(self.light.rest, 0.0, 0.01);
         }
         let dt = ((self.now - self.last) as f32).clamp(0.001, if self.moving { 0.05 } else { 0.012 });
         self.last = self.now;
+        if self.card != Some(Card::Settings) && (self.form.at.is_some() || self.form.page.is_some()) {
+            self.leave_field();
+            self.form.page = None;
+            self.prune();
+        }
+        // The settings decide what moves and how fast. `real` is for what is no decoration.
+        let (real, mo) = (dt, &self.cfg.motion);
+        let (follow, pace) = (mo.follow, mo.pace.clamp(0.1, 6.0));
+        let (dt, big, soft) = (mo.step(dt, true), mo.step(dt, mo.windows), mo.step(dt, mo.hover));
         let mut m = self.t.tick();
         for s in &mut self.sessions {
-            let c = s.r.step(dt) | s.o.step(dt) | s.m.step(dt) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt);
+            let c = s.r.step(big) | s.o.step(big) | s.m.step(big) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt) | s.runs_o.step(big);
             m |= c;
             for q in &mut s.shots {
                 q.o.t = 1.0;
@@ -2033,12 +2702,10 @@ impl App {
             }
         }
         self.sessions.retain(|s| !s.gone || s.o.x > 0.01);
-        m |= self.tools.step(dt) | self.field.step(dt) | self.field_o.step(dt) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(dt) | self.place.step(dt) | self.place_o.step(dt);
-        let (l, sank) = self.light.step(self.now, dt);
-        m |= l;
-        if sank {
-            self.place_field(false);
-        }
+        m |= self.tools.step(big) | self.field.step(big) | self.field_o.step(big) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(big) | self.place.step(big) | self.place_o.step(big);
+        m |= self.card_scroll.step(dt);
+        self.rest_light();
+        m |= self.light.step(self.now, dt);
         let asking = self.ask_id.as_ref().and_then(|i| self.session(i)).map(|s| s.r.goal());
         self.ask.calm(if asking.is_some() { 0.7 } else { 0.0 });
         if let Some(r) = asking {
@@ -2046,9 +2713,27 @@ impl App {
             self.ask.gx.t = r.w / 2.0;
             self.ask.half.t = (r.w * 0.44).max(34.0);
         }
-        m |= self.ask_r.step(dt) | self.ask.step(self.now, dt).0;
+        m |= self.ask_r.step(dt) | self.ask.step(self.now, dt);
         for s in self.warm.values_mut() {
-            m |= s.step(dt);
+            m |= s.step(soft);
+        }
+        let open = matches!(self.card, Some(Card::Models(_)));
+        if let Some((id, effort)) = self.lever.due(self.now, open) {
+            self.use_model(&id, None, Some(effort));
+        }
+        m |= self.lever.step(dt, self.cfg.motion.strength);
+        let wanders = self.cfg.glass.on && self.cfg.glass.wander && self.cfg.glass.backdrop > 0.0 && self.window_focus && dt.is_finite();
+        self.glass_o.t = self.cfg.glass.on as u8 as f32;
+        m |= self.glass_o.step(dt);
+        if self.cfg.glass.on {
+            // Without a mouse the light hangs over the upper edge.
+            (self.lamp.0.t, self.lamp.1.t) = if self.mouse.0 < 0.0 { (self.w * 0.3, -60.0) } else { self.mouse };
+            m |= self.lamp.0.step(dt) | self.lamp.1.step(dt);
+            (self.sway.0.t, self.sway.1.t) = if follow { (self.lamp.0.t, self.lamp.1.t) } else { (self.w / 2.0, self.h / 2.0) };
+            m |= self.sway.0.step(dt * pace) | self.sway.1.step(dt * pace);
+            if wanders {
+                self.flow += dt;
+            }
         }
         for s in self.slide.values_mut() {
             m |= s.0.step(dt) | s.1.step(dt);
@@ -2057,7 +2742,7 @@ impl App {
             m |= g.x.step(dt) | g.y.step(dt);
         }
         if let Some(v) = &mut self.view {
-            m |= v.r.step(dt) | v.o.step(dt);
+            m |= v.r.step(big) | v.o.step(big);
             if v.closing && v.o.x < 0.02 {
                 self.view = None;
             }
@@ -2065,25 +2750,49 @@ impl App {
         if self.note.as_ref().is_some_and(|n| n.1 < self.now) {
             self.note = None;
         }
+        let now = self.now;
+        let sure: Vec<String> = self.ended.iter().filter(|e| e.1 <= now).map(|e| e.0.clone()).collect();
+        self.ended.retain(|e| e.1 > now);
+        let mut heard: Vec<Sound> = self.sessions.iter_mut().filter_map(|s| s.alarm.take()).collect();
+        // What ended with an error has made its own sound.
+        if sure.iter().filter_map(|id| self.session(id)).any(|s| !s.failed()) {
+            heard.push(Sound::Done);
+        }
+        heard.into_iter().for_each(|s| self.play(s));
         if matches!(&self.voice, Voice::Listening(r) if r.over()) {
             self.talk();
         }
+        self.news_o.t = (self.news.is_some() || self.built.is_some()) as u8 as f32;
+        m |= self.news_o.step(big);
+        let near = |pace: f32| 1.0 - (-real * pace).exp();
+        match self.built {
+            None => self.bar = 0.0,
+            Some(p) => {
+                self.bar += (p as f32 / 100.0 - self.bar).max(0.0) * near(4.0);
+                // Nobody knows how long a package takes, so the bar comes slowly closer to its end by itself.
+                self.bar += (0.97 - self.bar).max(0.0) * near(if p >= update::LAST { 0.07 } else { 0.015 });
+            }
+        }
+        self.change = self.ready && self.quiet();
         self.level.t = if let Voice::Listening(r) = &self.voice { r.level() } else { 0.0 };
-        m |= self.level.step(dt);
+        m |= self.level.step(real);
         let talking = matches!(self.voice, Voice::Listening(_) | Voice::Writing(_));
         let fresh = self.now as f32 - 1.6;
-        let words = self.cfg.words && self.sessions.iter().any(|s| s.screen.cells.iter().chain(&s.small.cells).any(|c| c.born > fresh));
+        let words = self.words() && self.sessions.iter().any(|s| s.screen.cells.iter().chain(&s.small.cells).any(|c| c.born > fresh));
         self.moving = m || words;
         self.awake = false;
         let making = self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()));
         if self.moving {
             Next::Now
-        } else if making || talking || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
+        } else if wanders || (open && (self.lever.alive() || self.lever.waits())) || making || talking || !self.going.is_empty() || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
             Next::In(1.0 / 30.0)
-        } else if self.note.is_some() {
+        } else if self.note.is_some() || self.ready || !self.ended.is_empty() {
             Next::In(0.3)
-        } else if self.window_focus && self.field_o.x > 0.5 {
+        } else if self.window_focus && (self.field_o.x > 0.5 || self.form.at.is_some()) {
             Next::In(0.53)
+        } else if self.sessions.iter().any(|s| !s.runs.is_empty()) {
+            // Their time goes on.
+            Next::In(1.0)
         } else {
             Next::Rest
         }
