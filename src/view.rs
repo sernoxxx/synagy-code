@@ -1,6 +1,7 @@
 //! Drawing. Everything is painted anew for each frame, and every painted button notes where it can be hit.
 
 use crate::app::*;
+use crate::check::Do;
 use crate::gfx::{fade, mix, rgb, Rgba, Shine};
 use crate::host::Status;
 use crate::icons;
@@ -180,11 +181,14 @@ impl App {
         }
         self.paint_card();
         self.paint_view();
+        self.paint_check();
         self.paint_ghost();
         if let Some((n, _)) = self.note.clone() {
             let n = self.t.fit(&self.b, &n, self.w - 80.0, 15.0, 600);
             let w = self.t.width(&self.b, &n, 15.0, 600) + 36.0;
-            let r = Rect::new((self.stage.w - w).max(24.0) / 2.0, 16.0, w, 40.0);
+            // The visual check has its own buttons up there.
+            let y = if self.check.is_some() { 76.0 } else { 16.0 };
+            let r = Rect::new((self.stage.w - w).max(24.0) / 2.0, y, w, 40.0);
             self.body(r, 20.0, 0.4, ground(0x16181f, 0.97), 0.12);
             self.txt(r.x + 18.0, r.cy(), &n, 15.0, 600, t1());
         }
@@ -1141,7 +1145,7 @@ impl App {
         let l = self.lang;
         match c {
             Card::Plus => {
-                let mut v = vec![item(icons::CLIP, l.t(T::attach), Act::Attach), item(icons::PICTURE, l.t(T::make), Act::Make)];
+                let mut v = vec![item(icons::CLIP, l.t(T::attach), Act::Attach), item(icons::PICTURE, l.t(T::make), Act::Make), item(icons::COMPARE, l.t(T::check), Act::Check(Do::Open))];
                 let shown = self.pills.len();
                 if shown < self.cfg.quick.len() && self.focused().is_some_and(|s| !s.raw() && !s.asks()) {
                     v.push(Row::Title(String::new()));
@@ -1224,6 +1228,7 @@ impl App {
                     v.push(Row::Item { icon: None, logo: Some(""), text: a.name.trim().into(), sub: String::new(), right: String::new(), tick: false, act: Act::StartOwn(i) });
                 }
                 v.push(item(icons::TERMINAL, l.t(T::shell), Act::Start(None)));
+                v.push(item(icons::COMPARE, l.t(T::check), Act::Check(Do::Open)));
                 v.push(item(icons::BREAK, l.t(T::pause), Act::Pause));
                 v
             }
@@ -1518,15 +1523,16 @@ impl App {
         self.b.alpha = o;
         let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into());
         let name = self.t.fit(&self.b, &name, self.w * 0.34, 15.0, 420);
-        let (a, b) = (self.lang.t(T::insert), self.lang.t(T::change));
-        let (nw, aw, bw) = (self.t.width(&self.b, &name, 15.0, 420), self.t.width(&self.b, a, 15.0, 600) + 28.0, self.t.width(&self.b, b, 15.0, 600) + 28.0);
-        let w = 20.0 + nw + 14.0 + aw + bw + 44.0;
+        let (a, b, c) = (self.lang.t(T::insert), self.lang.t(T::change), self.lang.t(T::compare));
+        let nw = self.t.width(&self.b, &name, 15.0, 420);
+        let [aw, bw, cw] = [a, b, c].map(|t| self.t.width(&self.b, t, 15.0, 600) + 28.0);
+        let w = 20.0 + nw + 14.0 + aw + bw + cw + 44.0;
         let bar = Rect::new((self.w - w) / 2.0, self.h - 72.0, w, 48.0);
         self.body(bar, 24.0, 0.3, ground(0x18181c, 0.94), 0.09);
         self.hot(bar, Act::Nothing);
         self.txt(bar.x + 20.0, bar.cy(), &name, 15.0, 420, t2());
         let mut x = bar.x + 34.0 + nw;
-        for (t, w, act) in [(a, aw, Act::ViewInsert), (b, bw, Act::ViewChange)] {
+        for (t, w, act) in [(a, aw, Act::ViewInsert), (b, bw, Act::ViewChange), (c, cw, Act::ViewCheck)] {
             let k = self.warm(&act);
             let r = Rect::new(x, bar.cy() - 18.0, w, 36.0);
             self.b.boxed(r, 18.0, veil(0.12 * k));

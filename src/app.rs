@@ -1,6 +1,7 @@
 //! The window's state: which session is where, what the mouse and keys do. Drawing lives in view.rs.
 
 use crate::boost;
+use crate::check::{Check, Do};
 use crate::config::{self, Config, Quick};
 use crate::edit::Edit;
 use crate::gfx::{Batch, Gfx};
@@ -151,6 +152,8 @@ pub enum Act {
     Only(String),
     All,
     Direct(String),
+    /// The visual check, see check.rs.
+    Check(Do),
     /// Opens the break, or one of its sites.
     Pause,
     Site(usize),
@@ -165,6 +168,7 @@ pub enum Act {
     KeyPaste,
     ViewClose,
     ViewInsert,
+    ViewCheck,
     ViewChange,
 }
 
@@ -193,6 +197,10 @@ pub enum Drag {
     Shade(bool),
     Select,
     Web,
+    /// In the visual check: its slider, its time, or the picture itself.
+    CheckCut,
+    CheckTime,
+    CheckMove { x: f32, y: f32, look: Rect },
     Field,
     Slide(Slide),
     Lever,
@@ -385,6 +393,7 @@ pub struct App {
     pub window_focus: bool,
     pub voice: Voice,
     pub pause: Option<Pause>,
+    pub check: Option<Check>,
     pub level: Spring,
     /// The download of the local speech model: percent, and how to stop it.
     pub loading: Option<(u8, Arc<AtomicBool>)>,
@@ -413,7 +422,7 @@ pub struct App {
     last: f64,
     moving: bool,
     small_list: Arc<Mutex<Vec<(String, bool)>>>,
-    gen: u64,
+    pub gen: u64,
     want: Option<(String, Option<(String, Side)>)>,
     clip: Option<arboard::Clipboard>,
     wheel: f32,
@@ -519,6 +528,7 @@ impl App {
             window_focus: true,
             voice: Voice::Off,
             pause: None,
+            check: None,
             level: Spring::unit(0.0, 420.0, 1.0),
             loading: None,
             news: None,
@@ -1619,7 +1629,7 @@ impl App {
         self.typed();
     }
 
-    fn attach(&mut self, p: PathBuf) {
+    pub fn attach(&mut self, p: PathBuf) {
         if self.hold.len() < 6 && !self.hold.contains(&p) {
             self.want_picture(&p);
             self.hold.push(p);
@@ -1873,6 +1883,7 @@ impl App {
                 self.arrange(false);
             }
             Msg::Break(gen, n) => self.on_break(gen, n),
+            Msg::Check(gen, n) => self.on_check(gen, n),
             Msg::Attach(p) => self.attach(p),
             Msg::Made(n, r) => {
                 let ok = r.as_ref().ok().cloned();
@@ -2104,6 +2115,12 @@ impl App {
             }
             Act::AskClose(id) => self.open(Card::Sure { id, x, y }),
             Act::Pause => self.open_pause(),
+            Act::Check(d) => self.check_do(d),
+            Act::ViewCheck => {
+                let p = self.view.as_ref().map(|v| v.path.clone());
+                self.unshow();
+                self.open_check(p);
+            }
             Act::Site(i) if web::SITES[i].outside => browse(web::SITES[i].url),
             Act::Site(i) => {
                 if let Some(p) = &mut self.pause {
@@ -2391,6 +2408,7 @@ impl App {
                 self.share = Some(self.side / self.w.max(1.0));
             }
             Drag::Shade(all) => self.shade_to(*all, x, y),
+            Drag::CheckCut | Drag::CheckTime | Drag::CheckMove { .. } => self.check_drag(x, y),
             Drag::Select => {
                 let Some(id) = self.select.as_ref().map(|s| s.id.clone()) else { return };
                 if let (Some(c), Some(s)) = (self.cell_under(&id, x, y), &mut self.select) {
@@ -2564,6 +2582,12 @@ impl App {
                         self.drag = Drag::Divider { d, x, y, a, b, sum };
                     }
                     return;
+                }
+                Act::Check(d) => {
+                    if let Some(g) = self.check_press(d, twice) {
+                        self.drag = g;
+                        return;
+                    }
                 }
                 Act::Web => {
                     self.focus_on_and_place(web::ID);
@@ -2744,6 +2768,9 @@ impl App {
             if lines { s.t -= dy * 64.0 } else { s.snap(s.t - dy) }
             return self.wake();
         }
+        if self.check.is_some() {
+            return self.check_scroll(dy, lines);
+        }
         if self.hit(x, y) == Some(Act::Web) {
             if let (Some((x, y)), Some(p)) = (self.on_page(x, y), &self.pause) {
                 p.web.scroll(x, y, 0.0, -dy * if lines { 120.0 } else { 1.0 });
@@ -2794,6 +2821,9 @@ impl App {
                 self.mods = m;
             }
             return;
+        }
+        if self.check.as_ref().is_some_and(|c| !c.closing) {
+            return self.check_key(key, digit);
         }
         if self.view.is_some() {
             match named {
@@ -3142,6 +3172,7 @@ impl App {
         self.sessions.retain(|s| !s.gone || s.o.x > 0.01);
         m |= self.tools.step(big) | self.field.step(big) | self.field_o.step(big) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(big) | self.place.step(big) | self.place_o.step(big);
         m |= self.card_scroll.step(dt);
+        m |= self.check_tick(big);
         let held = if let Drag::Quick { i, .. } = self.drag { Some(i) } else { None };
         for (_, x) in self.pill_x.iter_mut().enumerate().filter(|p| Some(p.0) != held) {
             m |= x.step(big);
