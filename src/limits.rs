@@ -1,79 +1,657 @@
-//! Usage limits. A command of the user's choice prints one line per service:
+//! Usage limits: how much of a plan is used, and when it starts again.
+//!
+//! Claude Code, Codex and Antigravity are asked themselves, so their sign-in stays with them. OpenRouter, z.ai and
+//! Kimi are asked with a key. For everything else a command of the user's choice prints one line per service:
 //!
 //!   Claude 5h 17% (3h02) · Week 16% (Sat 01:00)
 //!   OpenRouter $18.82
-//!
-//! The first word is the name, every percentage a bar, an amount of money stands for itself.
 
+use crate::config::{self, Config};
 use crate::herdr::{Msg, Send};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum When {
+    Unknown,
+    Text(String),
+    /// Seconds since 1970.
+    At(i64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bar {
+    pub label: String,
+    /// Percent used.
+    pub used: u32,
+    pub again: When,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Limit {
     pub name: String,
-    /// Label, percent used, when it starts again.
-    pub bars: Vec<(String, u32, String)>,
+    pub bars: Vec<Bar>,
     pub money: Option<String>,
 }
 
 impl Limit {
-    pub fn tightest(&self) -> u32 {
-        self.bars.iter().map(|b| b.1).max().unwrap_or(0)
-    }
     pub fn logo(&self) -> Option<&'static str> {
         crate::icons::logo(&self.name.to_lowercase())
     }
+    pub fn tightest(&self) -> u32 {
+        self.bars.iter().map(|b| b.used).max().unwrap_or(0)
+    }
 }
 
-pub fn parse(text: &str) -> Vec<Limit> {
-    let mut out = vec![];
-    for l in text.lines() {
-        let Some((name, rest)) = l.trim().split_once(' ') else { continue };
-        let mut lim = Limit { name: name.trim_end_matches(':').into(), bars: vec![], money: None };
-        for part in rest.split(['·', '|']) {
-            let part = part.trim();
-            if let Some((before, after)) = part.split_once('%') {
-                let mut w: Vec<&str> = before.split_whitespace().collect();
-                let Some(p) = w.pop().and_then(|n| n.replace(',', ".").parse::<f32>().ok()) else { continue };
-                let when = after.trim().trim_matches(['(', ')']).to_string();
-                lim.bars.push((w.join(" "), p.round() as u32, when));
-            } else if lim.money.is_none() && part.contains(['$', '€']) {
-                lim.money = part.split_whitespace().find(|w| w.contains(['$', '€'])).map(String::from);
-            }
-        }
-        if !lim.bars.is_empty() || lim.money.is_some() {
-            out.push(lim);
-        }
-    }
-    out
+#[derive(Clone, Copy, PartialEq)]
+pub enum Needs {
+    /// The agent's own program, signed in.
+    Program(&'static str),
+    /// A key: its variable, and the page where one gets it.
+    Key(&'static str, &'static str),
 }
 
-pub fn watch(command: String, send: Send) {
-    if command.trim().is_empty() {
-        return;
+pub struct Service {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub needs: Needs,
+    /// Minutes between two looks.
+    every: u64,
+}
+
+pub const SERVICES: [Service; 6] = [
+    // Claude Code takes seconds to start, so it is asked less often.
+    Service { id: "claude", name: "Claude", needs: Needs::Program("claude"), every: 10 },
+    Service { id: "codex", name: "Codex", needs: Needs::Program("codex"), every: 3 },
+    Service { id: "gemini", name: "Gemini", needs: Needs::Program("agy"), every: 3 },
+    Service { id: "openrouter", name: "OpenRouter", needs: Needs::Key("OPENROUTER_API_KEY", "https://openrouter.ai/keys"), every: 5 },
+    Service { id: "zai", name: "z.ai", needs: Needs::Key("Z_AI_API_KEY", "https://z.ai/manage-apikey/apikey-list"), every: 5 },
+    Service { id: "kimi", name: "Kimi", needs: Needs::Key("KIMI_CODE_API_KEY", "https://www.kimi.com/code/console"), every: 5 },
+];
+
+pub fn service(id: &str) -> Option<&'static Service> {
+    SERVICES.iter().find(|s| s.id == id)
+}
+
+impl Service {
+    /// Whether the program or the key is there.
+    pub fn ready(&self) -> bool {
+        match self.needs {
+            Needs::Program(p) => config::find(p).is_some(),
+            Needs::Key(env, _) => config::key(self.id, env).is_some(),
+        }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    /// The program or the key is missing.
+    Missing,
+    /// Not signed in, or the key was refused.
+    Refused,
+    Says(String),
+}
+
+// ── Following them ──
+
+/// What is to be looked at: the command for all, services, and commands of own agents as (name, command).
+#[derive(Clone, PartialEq, Default)]
+pub struct Plan {
+    pub all: String,
+    pub services: Vec<&'static str>,
+    pub own: Vec<(String, String)>,
+}
+
+/// Where a limit comes from. This is also the order in which they are shown.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum Source {
+    All,
+    Service(usize),
+    Own(String),
+}
+
+impl Plan {
+    pub fn of(c: &Config) -> Self {
+        let wanted = |id: &str| c.subscriptions.iter().any(|s| s == id) || c.agents.iter().any(|a| a.limits == id);
+        Self {
+            all: c.limits_command.trim().into(),
+            services: SERVICES.iter().map(|s| s.id).filter(|id| wanted(id)).collect(),
+            own: c.agents.iter().filter(|a| a.limits == "command" && !a.limits_command.trim().is_empty()).map(|a| (a.name.clone(), a.limits_command.trim().into())).collect(),
+        }
+    }
+    fn sources(&self) -> Vec<(Source, String, u64)> {
+        let mut v = vec![];
+        if !self.all.is_empty() {
+            v.push((Source::All, self.all.clone(), 30));
+        }
+        v.extend(SERVICES.iter().enumerate().filter(|s| self.services.contains(&s.1.id)).map(|(i, s)| (Source::Service(i), String::new(), s.every * 60)));
+        v.extend(self.own.iter().map(|(n, c)| (Source::Own(n.clone()), c.clone(), 60)));
+        v
+    }
+}
+
+pub enum Order {
+    Plan(Plan),
+    /// Someone is looking at them: ask those again that are older than a minute.
+    Look,
+    /// Something about this one changed, for example its key.
+    Again(&'static str),
+}
+
+pub fn watch(send: Send) -> Sender<Order> {
+    let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let mut last = vec![];
+        learn_zone();
+        let mut plan = Plan::default();
+        // For each source: when it was asked, and with which command.
+        let mut asked: HashMap<Source, (Instant, String)> = HashMap::new();
+        let busy: Arc<Mutex<HashSet<Source>>> = Arc::default();
         loop {
-            let out = Command::new("sh").args(["-c", &command]).stdin(Stdio::null()).stderr(Stdio::null()).output();
-            let now = out.map(|o| parse(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
-            if now != last && !now.is_empty() {
-                send(Msg::Limits(now.clone()));
-                last = now;
+            let mut soon = Duration::from_secs(3600);
+            for (s, command, every) in plan.sources() {
+                let age = asked.get(&s).filter(|a| a.1 == command).map(|a| a.0.elapsed());
+                let every = Duration::from_secs(every);
+                match age.filter(|a| *a < every) {
+                    Some(a) => soon = soon.min(every - a),
+                    None => {
+                        soon = soon.min(every);
+                        if busy.lock().unwrap().insert(s.clone()) {
+                            asked.insert(s.clone(), (Instant::now(), command.clone()));
+                            let (send, busy) = (send.clone(), busy.clone());
+                            std::thread::spawn(move || {
+                                let r = look(&s, &command);
+                                busy.lock().unwrap().remove(&s);
+                                send(Msg::Limits(s, r));
+                            });
+                        } else {
+                            soon = soon.min(Duration::from_secs(2));
+                        }
+                    }
+                }
             }
-            std::thread::sleep(Duration::from_secs(30));
+            match rx.recv_timeout(soon) {
+                Ok(Order::Plan(p)) => {
+                    let known: HashSet<Source> = p.sources().into_iter().map(|s| s.0).collect();
+                    asked.retain(|s, _| known.contains(s));
+                    plan = p;
+                }
+                Ok(Order::Look) => asked.retain(|_, a| a.0.elapsed() < Duration::from_secs(60)),
+                Ok(Order::Again(id)) => asked.retain(|s, _| !matches!(s, Source::Service(i) if SERVICES[*i].id == id)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
     });
+    tx
+}
+
+fn look(s: &Source, command: &str) -> Result<Vec<Limit>, Problem> {
+    match s {
+        Source::All => run(shell(command), "", 60).map(|t| parse(&t)),
+        Source::Own(name) => {
+            let t = run(shell(command), "", 60)?;
+            let l = own(name, &t);
+            if l.bars.is_empty() && l.money.is_none() { Err(Problem::Says(String::new())) } else { Ok(vec![l]) }
+        }
+        Source::Service(i) => {
+            let s = &SERVICES[*i];
+            if !s.ready() {
+                return Err(Problem::Missing);
+            }
+            let mut l = match s.id {
+                "claude" => claude(&run(ask_claude(), "", 60)?),
+                "codex" => codex(&ask_codex()?),
+                "gemini" => gemini(&read(&run(ask_agy(), "", 40)?)?),
+                "openrouter" => openrouter(&get(s, "https://openrouter.ai/api/v1/credits", "Bearer ")?),
+                // Its documentation does not mention this address, and tools disagree about the header.
+                "zai" => {
+                    let u = "https://api.z.ai/api/monitor/usage/quota/limit";
+                    zai(&get(s, u, "Bearer ").or_else(|e| if e == Problem::Refused { get(s, u, "") } else { Err(e) })?)
+                }
+                _ => kimi(&get(s, "https://api.kimi.com/coding/v1/usages", "Bearer ")?),
+            };
+            l.name = s.name.into();
+            if l.bars.is_empty() && l.money.is_none() { Err(Problem::Refused) } else { Ok(vec![l]) }
+        }
+    }
+}
+
+// ── Asking ──
+
+fn program(name: &str) -> Command {
+    let mut c = Command::new(config::find(name).unwrap_or_else(|| name.into()));
+    // Not in the folder of a project: agents look around where they are started.
+    c.current_dir(std::env::temp_dir());
+    c
+}
+fn shell(command: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.args(["-c", command]).current_dir(config::home());
+    c
+}
+/// Claude Code prints its own usage page, without a question to the model and without leaving a session behind.
+fn ask_claude() -> Command {
+    let mut c = program("claude");
+    c.args(["-p", "/usage", "--no-session-persistence", "--setting-sources=", "--strict-mcp-config"]);
+    c
+}
+fn ask_agy() -> Command {
+    let mut c = program("agy");
+    c.args(["--log-file", "/dev/null", "usage", "--json"]);
+    c
+}
+
+/// Ends a program that takes too long.
+fn wait(mut c: Child, secs: u64) -> bool {
+    let from = Instant::now();
+    loop {
+        match c.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if from.elapsed() < Duration::from_secs(secs) => std::thread::sleep(Duration::from_millis(40)),
+            _ => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn run(mut c: Command, input: &str, secs: u64) -> Result<String, Problem> {
+    let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Problem::Missing)?;
+    if let Some(mut i) = c.stdin.take() {
+        let _ = i.write_all(input.as_bytes());
+    }
+    let out = c.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut b = vec![];
+        if let Some(mut o) = out {
+            let _ = o.read_to_end(&mut b);
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    let ok = wait(c, secs);
+    // A program that was stopped may have left children that still hold the pipe.
+    if !ok && !reader.is_finished() {
+        std::thread::sleep(Duration::from_millis(200));
+        if !reader.is_finished() {
+            return Err(Problem::Says(String::new()));
+        }
+    }
+    let text = reader.join().unwrap_or_default();
+    if ok || !text.trim().is_empty() { Ok(text) } else { Err(Problem::Refused) }
+}
+
+fn read(t: &str) -> Result<Value, Problem> {
+    serde_json::from_str(t).map_err(|_| Problem::Refused)
+}
+
+/// The key goes in through a pipe, so that it never shows up in the list of processes.
+fn get(s: &Service, url: &str, word: &str) -> Result<Value, Problem> {
+    let Needs::Key(env, _) = s.needs else { return Err(Problem::Missing) };
+    let key = config::key(s.id, env).ok_or(Problem::Missing)?;
+    let mut c = Command::new("curl");
+    c.args(["-sS", "-m", "20", "-K", "-", "-H", "Accept: application/json", "-w", "\n%{http_code}", url]);
+    let t = run(c, &format!("header = \"Authorization: {word}{key}\"\n"), 30)?;
+    let (body, code) = t.rsplit_once('\n').unwrap_or((&t, ""));
+    match code {
+        "200" => read(body),
+        "401" | "403" => Err(Problem::Refused),
+        _ => Err(Problem::Says(format!("HTTP {code}"))),
+    }
+}
+
+/// Codex answers over its app server: one request per line.
+fn ask_codex() -> Result<Value, Problem> {
+    let mut c = program("codex").arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Problem::Missing)?;
+    let (Some(mut i), Some(o)) = (c.stdin.take(), c.stdout.take()) else { return Err(Problem::Missing) };
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for l in BufReader::new(o).lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                return;
+            }
+        }
+    });
+    let me = json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "synagy-code", "title": "Synagy Code", "version": env!("CARGO_PKG_VERSION")}}});
+    let _ = writeln!(i, "{me}");
+    let until = Instant::now() + Duration::from_secs(25);
+    let mut r = Err(Problem::Says(String::new()));
+    while let Ok(l) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let v: Value = serde_json::from_str(&l).unwrap_or_default();
+        if v["id"] == 1 {
+            let _ = writeln!(i, "{}\n{}", json!({"method": "initialized"}), json!({"id": 2, "method": "account/rateLimits/read"}));
+        } else if v["id"] == 2 {
+            r = if v["error"].is_null() { Ok(v["result"].clone()) } else { Err(Problem::Refused) };
+            break;
+        }
+    }
+    drop(i);
+    wait(c, 2);
+    r
+}
+
+// ── Reading the answers ──
+
+fn percent(v: f64) -> u32 {
+    v.round().clamp(0.0, 999.0) as u32
+}
+fn bar(label: &str, used: f64, again: When) -> Bar {
+    Bar { label: label.into(), used: percent(used), again }
+}
+/// "5h", "Week", or a number of days.
+fn span(minutes: i64) -> String {
+    match minutes {
+        10080 => "Week".into(),
+        m if m >= 1440 => format!("{}d", m / 1440),
+        m if m >= 60 => format!("{}h", m / 60),
+        m => format!("{m}m"),
+    }
+}
+
+/// Lines such as "Current week (all models): 20% used · day 2 of 7 · resets Jan 2, 2027, 1am (Europe/Berlin)".
+fn claude(t: &str) -> Limit {
+    let mut l = Limit::default();
+    for line in t.lines() {
+        let Some((label, rest)) = line.split_once(':').filter(|l| l.0.starts_with("Current ")) else { continue };
+        let Some(b) = sentence(rest) else { continue };
+        let label = match label {
+            "Current session" => "5h".to_string(),
+            "Current week (all models)" => "Week".to_string(),
+            // A limit for one model only matters once that model is used.
+            _ if b.used == 0 => continue,
+            _ => label.rsplit_once('(').map_or(label, |p| p.1).trim_end_matches(')').to_string(),
+        };
+        l.bars.push(Bar { label, ..b });
+    }
+    l
+}
+
+/// "20% used, resets Jan 2, 1am" or "80% left": the label stays empty.
+fn sentence(t: &str) -> Option<Bar> {
+    let (before, after) = t.split_once('%')?;
+    let n: f64 = before.split_whitespace().next_back()?.replace(',', ".").parse().ok()?;
+    let word = after.trim_start().to_lowercase();
+    let left = ["left", "remaining", "available"].iter().any(|w| word.starts_with(w));
+    if !left && !word.starts_with("used") {
+        return None;
+    }
+    let again = after.split_once("resets ").map_or(When::Unknown, |r| date(r.1.trim(), now()));
+    Some(bar("", if left { 100.0 - n } else { n }, again))
+}
+
+fn codex(v: &Value) -> Limit {
+    let r = &v["rateLimits"];
+    let bars = ["primary", "secondary"].iter().filter_map(|k| {
+        let w = &r[*k];
+        Some(bar(&span(w["windowDurationMins"].as_i64()?), w["usedPercent"].as_f64()?, w["resetsAt"].as_i64().map_or(When::Unknown, When::At)))
+    });
+    Limit { bars: bars.collect(), ..Default::default() }
+}
+
+fn gemini(v: &Value) -> Limit {
+    let mut l = Limit::default();
+    for g in v["command"]["data"]["groups"].as_array().into_iter().flatten().filter(|g| g["name"].as_str().is_some_and(|n| n.starts_with("Gemini"))) {
+        for b in g["buckets"].as_array().into_iter().flatten() {
+            if let Some(left) = b["remaining_fraction"].as_f64() {
+                let w = b["window"].as_str().unwrap_or("");
+                l.bars.push(bar(if w == "weekly" { "Week" } else { w }, 100.0 * (1.0 - left), iso(&b["reset_time"])));
+            }
+        }
+    }
+    l.bars.sort_by_key(|b| b.label == "Week");
+    l
+}
+
+fn openrouter(v: &Value) -> Limit {
+    let d = &v["data"];
+    let left = d["total_credits"].as_f64().zip(d["total_usage"].as_f64()).map(|(a, b)| format!("${:.2}", a - b));
+    Limit { money: left, ..Default::default() }
+}
+
+fn zai(v: &Value) -> Limit {
+    let all = v["data"]["limits"].as_array().cloned().unwrap_or_default();
+    let of = |kinds: &[&str]| -> Vec<Value> { all.iter().filter(|l| l["type"].as_str().is_some_and(|t| kinds.contains(&t))).cloned().collect() };
+    let again = |l: &Value| l["nextResetTime"].as_i64().filter(|t| *t > 0).map_or(When::Unknown, |t| When::At(t / 1000));
+    // The first window is the short one. Units: 3 hours, 5 months, 6 weeks.
+    let mut bars: Vec<Bar> = of(&["TOKENS_LIMIT", "CREDIT_LIMIT"])
+        .iter()
+        .filter_map(|l| {
+            let n = l["number"].as_i64().unwrap_or(1);
+            let label = match l["unit"].as_i64() {
+                Some(3) => format!("{n}h"),
+                Some(5) => "Month".into(),
+                Some(6) => "Week".into(),
+                _ => String::new(),
+            };
+            Some(bar(&label, l["percentage"].as_f64()?, again(l)))
+        })
+        .collect();
+    bars.extend(of(&["TIME_LIMIT"]).iter().filter_map(|l| l["percentage"].as_f64().filter(|p| *p > 0.0).map(|p| bar("Tools", p, again(l)))));
+    Limit { bars, ..Default::default() }
+}
+
+fn kimi(v: &Value) -> Limit {
+    let mut l = Limit::default();
+    for (key, label) in [("limit_5h", "5h"), ("limit_7d", "Week"), ("limit_month_total", "Month")] {
+        let p = &v["usages"][key];
+        if let Some(r) = p["used_ratio"].as_f64() {
+            l.bars.push(bar(label, r * 100.0, iso(&p["reset_time"])));
+        }
+    }
+    // The older answer counts requests.
+    let count = |d: &Value, k: &str| d[k].as_f64().or_else(|| d[k].as_str()?.parse().ok());
+    let u = &v["usage"];
+    if let (true, Some(all)) = (l.bars.is_empty(), count(u, "limit").filter(|n| *n > 0.0)) {
+        let used = count(u, "used").or_else(|| Some(all - count(u, "remaining")?));
+        if let Some(n) = used {
+            let again = ["resetTime", "resetAt", "reset_time", "reset_at"].iter().map(|k| iso(&u[*k])).find(|w| *w != When::Unknown);
+            l.bars.push(bar("Week", 100.0 * n / all, again.unwrap_or(When::Unknown)));
+        }
+    }
+    l
+}
+
+/// The command for all: the first word of a line is the name, every percentage a bar, an amount stands for itself.
+pub fn parse(text: &str) -> Vec<Limit> {
+    text.lines()
+        .filter_map(|l| {
+            let (name, rest) = l.trim().split_once(' ')?;
+            let mut lim = Limit { name: name.trim_end_matches(':').into(), ..Default::default() };
+            parts(rest, &mut lim);
+            (!lim.bars.is_empty() || lim.money.is_some()).then_some(lim)
+        })
+        .collect()
+}
+
+/// The command of one agent: the same lines without a name, or sentences as agents print them.
+fn own(name: &str, text: &str) -> Limit {
+    let mut lim = Limit { name: name.into(), ..Default::default() };
+    for l in text.lines().map(str::trim) {
+        let l = l.get(..name.len()).filter(|p| p.eq_ignore_ascii_case(name)).map_or(l, |_| l[name.len()..].trim_start_matches([':', ' ']));
+        match sentence(l) {
+            Some(b) => {
+                let before = l.split('%').next().unwrap_or("");
+                let label = before.trim_end().rsplit_once([' ', ':']).map_or("", |p| p.0).trim().trim_end_matches(':');
+                lim.bars.push(Bar { label: label.into(), ..b });
+            }
+            None => parts(l, &mut lim),
+        }
+    }
+    lim
+}
+
+fn parts(rest: &str, lim: &mut Limit) {
+    for part in rest.split(['·', '|']) {
+        let part = part.trim();
+        if let Some((before, after)) = part.split_once('%') {
+            let mut w: Vec<&str> = before.split_whitespace().collect();
+            let Some(p) = w.pop().and_then(|n| n.replace(',', ".").parse::<f64>().ok()) else { continue };
+            let when = after.trim().trim_matches(['(', ')']).to_string();
+            lim.bars.push(bar(&w.join(" "), p, if when.is_empty() { When::Unknown } else { When::Text(when) }));
+        } else if lim.money.is_none() && part.contains(['$', '€']) {
+            lim.money = part.split_whitespace().find(|w| w.contains(['$', '€'])).map(String::from);
+        }
+    }
+}
+
+// ── Time ──
+
+/// Seconds that the clock here is ahead of UTC.
+static ZONE: AtomicI64 = AtomicI64::new(0);
+
+fn learn_zone() {
+    let z = Command::new("date").arg("+%z").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if let Some(n) = z.get(1..).and_then(|n| n.parse::<i64>().ok()) {
+        ZONE.store((n / 100 * 3600 + n % 100 * 60) * if z.starts_with('-') { -1 } else { 1 }, Relaxed);
+    }
+}
+pub fn now() -> i64 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Days since 1970 of a date.
+fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+fn year(t: i64) -> i64 {
+    (1970..).find(|y| days(y + 1, 1, 1) * 86400 > t).unwrap_or(1970)
+}
+
+/// "2027-01-02T21:52:13Z"
+fn iso(v: &Value) -> When {
+    let read = || {
+        let t = v.as_str()?;
+        let n = |a: usize, b: usize| t.get(a..b)?.parse::<i64>().ok();
+        let at = days(n(0, 4)?, n(5, 7)?, n(8, 10)?) * 86400 + n(11, 13)? * 3600 + n(14, 16)? * 60 + n(17, 19).unwrap_or(0);
+        let zone = t.get(19..).and_then(|z| z.rfind(['+', '-']).map(|i| &z[i..]));
+        let off = zone.and_then(|z| Some((z.get(1..3)?.parse::<i64>().ok()? * 60 + z.get(4..6)?.parse::<i64>().ok()?) * if z.starts_with('-') { -60 } else { 60 })).unwrap_or(0);
+        Some(at - off)
+    };
+    read().map_or(When::Unknown, When::At)
+}
+
+/// "Dec 27, 2:40am (Europe/Berlin)" or "Jan 2, 2027, 1am", in the time of this computer.
+fn date(t: &str, now: i64) -> When {
+    let t = t.split('(').next().unwrap_or(t).trim();
+    let read = || {
+        let mut p = t.split([' ', ',']).filter(|w| !w.is_empty());
+        let m = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| p.clone().next().is_some_and(|w| w.to_lowercase().starts_with(m)))? as i64 + 1;
+        p.next();
+        let d: i64 = p.next()?.parse().ok()?;
+        let mut w = p.next()?;
+        let mut y = None;
+        if let Some(n) = w.parse::<i64>().ok().filter(|n| *n > 1970) {
+            (y, w) = (Some(n), p.next()?);
+        }
+        let w = w.to_lowercase();
+        let (clock, late) = (w.trim_end_matches(['a', 'p', 'm']), w.ends_with("pm"));
+        let (h, min) = clock.split_once(':').unwrap_or((clock, "0"));
+        let (h, min): (i64, i64) = (h.parse().ok()?, min.parse().ok()?);
+        let h = if w.ends_with('m') { h % 12 + if late { 12 } else { 0 } } else { h };
+        let zone = ZONE.load(Relaxed);
+        let at = |y: i64| days(y, m, d) * 86400 + h * 3600 + min * 60 - zone;
+        let here = year(now + zone);
+        // Without a year it is the next such day, so in December "Jan 2" belongs to the year after.
+        Some(y.map_or_else(|| if at(here) < now - 86400 { at(here + 1) } else { at(here) }, at))
+    };
+    read().map_or_else(|| When::Text(t.into()), When::At)
+}
+
+impl When {
+    /// "2h10" within a day, "Sat 01:00" after that.
+    pub fn show(&self, now: i64, german: bool) -> String {
+        let at = match self {
+            When::Unknown => return String::new(),
+            When::Text(t) => return t.clone(),
+            When::At(t) => *t,
+        };
+        let left = at - now;
+        if left <= 0 {
+            return String::new();
+        }
+        if left < 86400 {
+            return format!("{}h{:02}", left / 3600, left / 60 % 60);
+        }
+        // Rounded up to the minute, because some clocks say 00:59:59.
+        let here = (at + 30).div_euclid(60) * 60 + ZONE.load(Relaxed);
+        let names = if german { ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"] } else { ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"] };
+        format!("{} {:02}:{:02}", names[here.div_euclid(86400).rem_euclid(7) as usize], here.div_euclid(3600).rem_euclid(24), here.div_euclid(60).rem_euclid(60))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn text(t: &str) -> When {
+        When::Text(t.into())
+    }
+
     #[test]
     fn lines() {
-        let l = super::parse("Claude 5h 17% (3h02) · Woche 16% (Sa 01:00)\nOpenRouter $18.82 · heute $0.10\nnothing here");
+        let l = parse("Claude 5h 17% (3h02) · Woche 16% (Sa 01:00)\nOpenRouter $18.82 · heute $0.10\nnothing here");
         assert_eq!(l.len(), 2);
-        assert_eq!(l[0].bars, [("5h".into(), 17, "3h02".into()), ("Woche".into(), 16, "Sa 01:00".into())]);
+        assert_eq!(l[0].bars, [bar("5h", 17.0, text("3h02")), bar("Woche", 16.0, text("Sa 01:00"))]);
         assert_eq!(l[1].money.as_deref(), Some("$18.82"));
+    }
+
+    #[test]
+    fn own_command() {
+        assert_eq!(own("GLM", "GLM 5h 12% (1h00) · Week 40%").bars, [bar("5h", 12.0, text("1h00")), bar("Week", 40.0, When::Unknown)]);
+        assert_eq!(own("Amp", "Free tier: 80% left").bars, [bar("Free tier", 20.0, When::Unknown)]);
+        assert_eq!(own("Größe", "gr").bars, []);
+        assert_eq!(own("X", "Balance: $4.20").money.as_deref(), Some("$4.20"));
+    }
+
+    #[test]
+    fn claude_prints_sentences() {
+        let l = claude("You are using your subscription\n\nCurrent session: 43% used · 4h 45m of 5h · resets Dec 27, 2:40am (Europe/Berlin)\nCurrent week (all models): 20% used · day 2 of 7 · resets Jan 2, 2027, 1am (Europe/Berlin)\nCurrent week (Fable): 0% used · resets Jan 2, 2027, 1am (Europe/Berlin)\n\n  82%  Start fresh when you switch tasks");
+        assert_eq!(l.bars.iter().map(|b| (b.label.as_str(), b.used)).collect::<Vec<_>>(), [("5h", 43), ("Week", 20)]);
+        assert_eq!(l.bars[1].again, When::At(days(2027, 1, 2) * 86400 + 3600));
+    }
+
+    #[test]
+    fn dates() {
+        let now = days(2026, 12, 27) * 86400 + 3600;
+        assert_eq!(date("Dec 27, 2:40am (Europe/Berlin)", now), When::At(days(2026, 12, 27) * 86400 + 2 * 3600 + 40 * 60));
+        assert_eq!(date("Jan 2, 12pm", now), When::At(days(2027, 1, 2) * 86400 + 12 * 3600));
+        assert_eq!(date("soon", now), text("soon"));
+        assert_eq!(iso(&json!("2027-01-02T21:52:13Z")), When::At(days(2027, 1, 2) * 86400 + 21 * 3600 + 52 * 60 + 13));
+        assert_eq!(iso(&json!("2027-01-02T01:00:00.5+01:00")), When::At(days(2027, 1, 2) * 86400));
+        assert_eq!(When::At(now + 7800).show(now, false), "2h10");
+        assert_eq!(When::At(days(2027, 1, 2) * 86400 - 1).show(now, true), "Sa 00:00");
+        assert_eq!(When::At(now - 5).show(now, false), "");
+    }
+
+    #[test]
+    fn services() {
+        let c = codex(&json!({"rateLimits": {"primary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": 1798352703}, "secondary": {"usedPercent": 31, "windowDurationMins": 10080, "resetsAt": 1798939503}}}));
+        assert_eq!(c.bars, [bar("5h", 7.0, When::At(1798352703)), bar("Week", 31.0, When::At(1798939503))]);
+        assert_eq!(codex(&json!({"rateLimits": {"primary": null}})).bars, []);
+
+        let g = gemini(&json!({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.9, "reset_time": "2027-01-02T00:00:00Z"}, {"window": "5h", "remaining_fraction": 0.98, "reset_time": ""}]},
+            {"name": "Claude and GPT models", "buckets": [{"window": "5h", "remaining_fraction": 0.1}]}]}}}));
+        assert_eq!(g.bars, [bar("5h", 2.0, When::Unknown), bar("Week", 10.0, When::At(days(2027, 1, 2) * 86400))]);
+
+        assert_eq!(openrouter(&json!({"data": {"total_credits": 50.0, "total_usage": 31.24}})).money.as_deref(), Some("$18.76"));
+
+        let z = zai(&json!({"data": {"limits": [{"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 42}, {"type": "TOKENS_LIMIT", "unit": 6, "number": 1, "percentage": 9, "nextResetTime": 1779792169974i64}, {"type": "TIME_LIMIT", "unit": 5, "number": 1, "percentage": 0}]}}));
+        assert_eq!(z.bars, [bar("5h", 42.0, When::Unknown), bar("Week", 9.0, When::At(1779792169))]);
+
+        let k = kimi(&json!({"usages": {"limit_5h": {"used_ratio": 0.25, "reset_time": "2027-01-02T00:00:00Z"}, "limit_7d": {"used_ratio": 0.5}}}));
+        assert_eq!(k.bars, [bar("5h", 25.0, When::At(days(2027, 1, 2) * 86400)), bar("Week", 50.0, When::Unknown)]);
+        assert_eq!(kimi(&json!({"usage": {"limit": "200", "remaining": "150"}})).bars, [bar("Week", 25.0, When::Unknown)]);
     }
 }

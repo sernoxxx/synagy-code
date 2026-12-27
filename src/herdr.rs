@@ -36,7 +36,23 @@ pub struct Pane {
     pub title: Option<String>,
     pub terminal_title_stripped: Option<String>,
     pub agent_status: Status,
+    pub tokens: HashMap<String, String>,
 }
+
+/// The mark that a session runs an agent of the user's own. herdr keeps it when this window is closed.
+pub const OWN: &str = "synagy_agent";
+const US: &str = "synagy-code";
+
+/// What a new session starts with.
+pub enum Start {
+    Shell,
+    /// An agent that herdr knows.
+    Kind(&'static str),
+    Own { name: String, command: String },
+}
+
+/// Sessions with own agents: id, name of the agent, and whether herdr recognised the program itself.
+pub type Owned = Arc<Mutex<Vec<(String, String, bool)>>>;
 
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(default)]
@@ -68,7 +84,7 @@ pub enum Msg {
     /// A frame of a live terminal: pane, generation, size, whole screen, bytes.
     Frame(String, u64, usize, usize, bool, Vec<u8>),
     Ended(String, u64),
-    Limits(Vec<crate::limits::Limit>),
+    Limits(crate::limits::Source, Result<Vec<crate::limits::Limit>, crate::limits::Problem>),
     Picture(PathBuf, u32, u32, Vec<u8>),
     NoPicture(PathBuf),
     Attach(PathBuf),
@@ -228,7 +244,7 @@ impl Herdr {
     }
 
     /// Opens a new session: beside others in the same folder if there are any, otherwise in a workspace of its own.
-    pub fn create(&self, send: &Send, cwd: String, workspace: Option<String>, kind: Option<&'static str>) {
+    pub fn create(&self, send: &Send, cwd: String, workspace: Option<String>, what: Start) {
         let (h, send) = (self.clone(), send.clone());
         std::thread::spawn(move || {
             let made = match workspace {
@@ -241,11 +257,71 @@ impl Herdr {
                 Err(e) => return send(Msg::Note(e.clone())),
             };
             send(Msg::Created(id.clone()));
-            if let Some(k) = kind {
-                let stamp = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() % 100_000);
-                std::thread::sleep(Duration::from_millis(350));
-                if let Err(e) = h.ask_for("agent.start", json!({"name": format!("{k}-{stamp}"), "kind": k, "pane_id": id}), 40) {
-                    send(Msg::Note(e));
+            // The shell needs a moment before it takes a command.
+            let wait = || std::thread::sleep(Duration::from_millis(350));
+            let r = match what {
+                Start::Shell => return,
+                Start::Kind(k) => {
+                    let stamp = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() % 100_000);
+                    wait();
+                    h.ask_for("agent.start", json!({"name": format!("{k}-{stamp}"), "kind": k, "pane_id": id}), 40)
+                }
+                Start::Own { name, command } => {
+                    wait();
+                    h.ask("pane.send_input", json!({"pane_id": id, "text": command, "keys": ["enter"]})).and_then(|_| h.ask("pane.report_metadata", json!({"pane_id": id, "source": US, "tokens": {OWN: name}})))
+                }
+            };
+            if let Err(e) = r {
+                send(Msg::Note(e));
+            }
+        });
+    }
+
+    /// Tells herdr what own agents do, as far as it does not see that itself: an agent works while its screen
+    /// changes, and it is gone when only the shell is left.
+    pub fn tend(&self, list: Owned) {
+        struct One {
+            since: Instant,
+            screen: String,
+            changed: Option<Instant>,
+            told: Option<&'static str>,
+        }
+        let h = self.clone();
+        std::thread::spawn(move || {
+            let mut known: HashMap<String, One> = HashMap::new();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = list.lock().unwrap().clone();
+                known.retain(|id, _| now.iter().any(|n| n.0 == *id));
+                for (id, name, seen) in now {
+                    let one = known.entry(id.clone()).or_insert_with(|| One { since: Instant::now(), screen: String::new(), changed: None, told: None });
+                    let Ok(v) = h.ask("pane.process_info", json!({"pane_id": id})) else { continue };
+                    let p = &v["process_info"];
+                    if p["shell_pid"].is_null() || p["foreground_process_group_id"].is_null() {
+                        continue;
+                    }
+                    if p["foreground_process_group_id"] == p["shell_pid"] {
+                        if one.since.elapsed() > Duration::from_secs(6) {
+                            let _ = h.ask("pane.release_agent", json!({"pane_id": id, "source": US, "agent": name}));
+                            let _ = h.ask("pane.report_metadata", json!({"pane_id": id, "source": US, "tokens": {OWN: null}}));
+                        }
+                        continue;
+                    }
+                    // herdr gets a moment to recognise the program: then it knows more than its screen tells.
+                    if seen || one.since.elapsed() < Duration::from_secs(3) {
+                        continue;
+                    }
+                    let Ok(v) = h.ask("pane.read", json!({"pane_id": id, "source": "visible"})) else { continue };
+                    let text = v["read"]["text"].as_str().unwrap_or("");
+                    if text != one.screen {
+                        // What stands there at the first look is not work.
+                        one.changed = one.told.map(|_| Instant::now());
+                        one.screen = text.into();
+                    }
+                    let state = if one.changed.is_some_and(|c| c.elapsed() < Duration::from_millis(2500)) { "working" } else { "idle" };
+                    if one.told != Some(state) && h.ask("pane.report_agent", json!({"pane_id": id, "source": US, "agent": name, "state": state})).is_ok() {
+                        one.told = Some(state);
+                    }
                 }
             }
         });

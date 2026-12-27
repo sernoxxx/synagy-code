@@ -39,14 +39,10 @@ pub struct Screen {
     pub links: Vec<String>,
 }
 
-/// The sixteen base colours, tuned for text on black.
-const BASE: [u32; 16] = [
-    0x3a3a42, 0xff6b63, 0x86d79a, 0xf0c674, 0x5b9dff, 0xc79bff, 0x6fd3e6, 0xd2d2d8, 0x7f7f88, 0xff8a83, 0xa5e6b4, 0xffdc9a, 0x8cbcff, 0xdbbcff, 0x9be6f5, 0xffffff,
-];
-
 fn indexed(i: u32) -> u32 {
     match i {
-        0..=15 => BASE[i as usize],
+        // The sixteen base colours depend on the settings, so only their number is kept.
+        0..=15 => crate::theme::NAMED | i,
         16..=231 => {
             let i = i - 16;
             let l = |v: u32| if v == 0 { 0 } else { 55 + v * 40 };
@@ -314,6 +310,9 @@ fn pale(c: &Cell) -> bool {
     }
     if c.fg == DEFAULT {
         return false;
+    }
+    if c.fg & 0xff00_0000 == crate::theme::NAMED {
+        return matches!(c.fg & 255, 0 | 8);
     }
     let (r, g, b) = ((c.fg >> 16) & 255, (c.fg >> 8) & 255, c.fg & 255);
     let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));

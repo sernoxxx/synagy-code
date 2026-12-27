@@ -1,8 +1,71 @@
 //! Settings in ~/.config/synagy-code/config.toml, and the last arrangement in the state folder.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// Colours as "#rrggbb". An empty one means the standard.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Colors {
+    pub accent: String,
+    pub background: String,
+    pub text: String,
+    /// Body of the small sessions.
+    pub cards: String,
+    /// Name of a set of terminal colours, see theme.rs.
+    pub terminal: String,
+    /// Every agent has a colour of its own.
+    pub agents: bool,
+    pub agent: BTreeMap<String, String>,
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Self { accent: String::new(), background: String::new(), text: String::new(), cards: String::new(), terminal: "Synagy".into(), agents: true, agent: BTreeMap::new() }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Motion {
+    /// 1 is normal, 2 twice as fast.
+    pub speed: f32,
+    /// How far things swing and flare: 0 nothing moves, 1 normal, 2 twice as much.
+    pub strength: f32,
+    /// Sessions, cards and the text field glide to their place.
+    pub windows: bool,
+    /// The light of the text field follows the writing.
+    pub field: bool,
+    /// Buttons light up softly.
+    pub hover: bool,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self { speed: 1.0, strength: 1.0, windows: true, field: true, hover: true }
+    }
+}
+
+impl Motion {
+    /// The time step for something that moves; without end when it is to jump.
+    pub fn step(&self, dt: f32, on: bool) -> f32 {
+        if on && self.strength > 0.01 { dt * self.speed.clamp(0.25, 4.0) } else { f32::INFINITY }
+    }
+}
+
+/// An agent that the user added.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Own {
+    pub name: String,
+    /// What is typed into the terminal to start it.
+    pub command: String,
+    /// The plan whose limits are shown: an id of limits.rs, "command", or "" for none.
+    pub limits: String,
+    pub limits_command: String,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -13,17 +76,26 @@ pub struct Config {
     pub glow: f32,
     /// New words of an agent light up for a moment.
     pub words: bool,
-    /// Size of the terminal text in points: 13, 14 or 16.
+    /// Size of the terminal text in points.
     pub text: f32,
+    /// Text that is selected with the mouse is copied right away.
+    pub copy_on_select: bool,
     /// A shell command that prints one limit per line, see the README.
     pub limits_command: String,
     pub hidden_limits: Vec<String>,
+    /// Plans to show the limits of: "claude", "codex", "gemini", "openrouter", "zai", "kimi".
+    pub subscriptions: Vec<String>,
     /// Who makes pictures: "chatgpt", "gemini" or "openrouter".
     pub pictures: String,
     pub openrouter_model: String,
     /// Who writes down speech: "local", "openrouter", "openai", "groq", "deepgram", or "" for not chosen yet.
     pub voice: String,
     pub openrouter_voice_model: String,
+    /// Agents that are installed but not offered for new sessions, by herdr's name.
+    pub hidden_agents: Vec<String>,
+    pub colors: Colors,
+    pub motion: Motion,
+    pub agents: Vec<Own>,
 }
 
 impl Default for Config {
@@ -33,12 +105,18 @@ impl Default for Config {
             glow: 1.0,
             words: true,
             text: 14.0,
+            copy_on_select: true,
             limits_command: String::new(),
             hidden_limits: vec![],
+            subscriptions: vec![],
             pictures: "chatgpt".into(),
             openrouter_model: "google/gemini-nano-banana-3".into(),
             voice: String::new(),
             openrouter_voice_model: "openai/gpt-transcribe".into(),
+            colors: Colors::default(),
+            motion: Motion::default(),
+            agents: vec![],
+            hidden_agents: vec![],
         }
     }
 }
@@ -123,7 +201,17 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::as_key;
+    use super::*;
+
+    #[test]
+    fn an_older_file_still_works_and_everything_comes_back() {
+        let mut c: Config = toml::from_str("language = \"\"\nglow = 0.55\ntext = 13.0\nhidden_limits = [\"Codex\"]").unwrap();
+        assert!(c.copy_on_select && c.motion.windows && c.colors.agents && c.agents.is_empty());
+        c.colors.agent.insert("claude".into(), "#112233".into());
+        c.agents.push(Own { name: "GLM \"5\"".into(), command: "A=1 claude --x 'y'".into(), ..Default::default() });
+        let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert!(back.agents == c.agents && back.colors.agent == c.colors.agent && back.hidden_limits == c.hidden_limits && back.glow == c.glow);
+    }
 
     #[test]
     fn keys() {

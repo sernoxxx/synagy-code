@@ -1,5 +1,13 @@
 //! Critically tuned springs. Everything that moves in the window is one of these.
 
+thread_local! {
+    static SWING: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+/// How much things swing past their goal: 0 not at all, 1 as designed, 2 clearly.
+pub fn set_swing(s: f32) {
+    SWING.set(s.clamp(0.0, 2.0));
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Spring {
     pub x: f32,
@@ -24,12 +32,19 @@ impl Spring {
         self.t = x;
         self.v = 0.0;
     }
-    /// Moves on by `dt` seconds. Returns true while it is still moving.
+    /// Moves on by `dt` seconds, or straight to the goal if `dt` has no end. Returns true while it is still moving.
     pub fn step(&mut self, dt: f32) -> bool {
         if self.x == self.t && self.v == 0.0 {
             return false;
         }
-        let c = 2.0 * self.d * self.k.sqrt();
+        if dt.is_infinite() {
+            self.snap(self.t);
+            return true;
+        }
+        // Only what was designed to swing a little may swing more.
+        let s = SWING.get();
+        let d = if self.d >= 1.0 { self.d } else if s < 1.0 { 1.0 - (1.0 - self.d) * s } else { self.d * (1.0 - 0.32 * (s - 1.0)) };
+        let c = 2.0 * d * self.k.sqrt();
         let n = (dt / 0.004).ceil().max(1.0);
         let h = dt / n;
         for _ in 0..n as usize {
@@ -112,5 +127,31 @@ impl Rect {
         let x = self.x.max(o.x);
         let y = self.y.max(o.y);
         Rect::new(x, y, (self.right().min(o.right()) - x).max(0.0), (self.bottom().min(o.bottom()) - y).max(0.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How far it goes past its goal of 100, and after how many steps it rests.
+    fn run(swing: f32, dt: f32) -> (f32, usize) {
+        set_swing(swing);
+        let mut s = Spring::px(0.0, 260.0, 0.95);
+        s.t = 100.0;
+        let (mut far, mut n) = (0f32, 0);
+        while s.step(dt) {
+            far = far.max(s.x);
+            n += 1;
+        }
+        set_swing(1.0);
+        (far - 100.0, n)
+    }
+
+    #[test]
+    fn strength_swings_and_speed_shortens() {
+        assert!(run(0.0, 0.016).0 < 0.1 && run(1.0, 0.016).0 < 1.0 && run(2.0, 0.016).0 > 4.0);
+        assert!(run(1.0, 0.032).1 * 2 <= run(1.0, 0.016).1 + 4);
+        assert_eq!(run(1.0, f32::INFINITY), (0.0 - 0.0, 1));
     }
 }

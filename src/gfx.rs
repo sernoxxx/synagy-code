@@ -65,7 +65,7 @@ void main(){
   else if(kind==6){ float d=box(a,h,q.y); float g=d<=0.0?0.0:exp(-d/q.z*2.2)*(1.0-smoothstep(q.w*0.7,q.w,d)); float v=smoothstep(u.x,u.y,(p.y-r.y)/r.w); o=vec4(c.rgb,1.0)*c.a*g*v; }
   else if(kind==7){ float l=length(a), R=h.x; float m=clamp(R-l+0.5,0.0,1.0)*clamp(l-(R-q.z)+0.5,0.0,1.0); float w=fract(atan(a.x,-a.y)/6.2831853-u.y+1.0);
     if(q.y<0.5){ vec4 x=w<u.x? c : c2; o=vec4(x.rgb,1.0)*x.a*m; }
-    else { vec3 z=mix(vec3(0.11,0.41,1.0),mix(vec3(0.5,0.71,1.0),vec3(1.0),smoothstep(0.88,0.98,w)),smoothstep(0.6,0.88,w)); float g=mix(0.1,1.0,smoothstep(0.3,0.62,w))*(w>0.99?(1.0-w)*100.0:1.0); o=vec4(z,1.0)*max(g,0.1)*c.a*m; } }
+    else { vec3 z=mix(c.rgb,mix(c2.rgb,vec3(1.0),smoothstep(0.88,0.98,w)),smoothstep(0.6,0.88,w)); float g=mix(0.1,1.0,smoothstep(0.3,0.62,w))*(w>0.99?(1.0-w)*100.0:1.0); o=vec4(z,1.0)*max(g,0.1)*c.a*m; } }
   if(f.y>f.x) o*=smoothstep(f.x,f.y,p.y);
   if(f.w>f.z) o*=1.0-smoothstep(f.z,f.w,p.y);
 }"#;
@@ -161,8 +161,9 @@ impl Batch {
     pub fn ring(&mut self, r: Rect, w: f32, part: f32, c: Rgba, rest: Rgba) {
         self.push(self.px(r), [part, 0.0, 0.0, 0.0], c, rest, [7.0, 0.0, w * self.s, 0.0], 0);
     }
-    pub fn spinner(&mut self, r: Rect, w: f32, turn: f32) {
-        self.push(self.px(r), [0.0, turn, 0.0, 0.0], [1.0; 4], [0.0; 4], [7.0, 1.0, w * self.s, 0.0], 0);
+    /// A ring that turns: `c` at its tail, `c2` towards its white tip.
+    pub fn spinner(&mut self, r: Rect, w: f32, turn: f32, c: Rgba, c2: Rgba) {
+        self.push(self.px(r), [0.0, turn, 0.0, 0.0], c, c2, [7.0, 1.0, w * self.s, 0.0], 0);
     }
 }
 
@@ -245,11 +246,11 @@ impl Gfx {
             self.next
         }
     }
-    pub fn draw(&self, b: &Batch, w: u32, h: u32) {
+    pub fn draw(&self, b: &Batch, w: u32, h: u32, back: Rgba) {
         unsafe {
             let gl = &self.gl;
             gl.viewport(0, 0, w as i32, h as i32);
-            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear_color(back[0], back[1], back[2], 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             if b.quads.is_empty() {
                 return;

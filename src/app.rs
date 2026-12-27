@@ -3,13 +3,14 @@
 use crate::config::{self, Config};
 use crate::edit::Edit;
 use crate::gfx::{Batch, Gfx};
-use crate::herdr::{Herdr, Live, Msg, Pane, Send, Status};
+use crate::herdr::{self, Herdr, Live, Msg, Owned, Pane, Send, Start, Status};
 use crate::keys;
 use crate::lang::{self, Lang, T};
 use crate::light::Light;
-use crate::limits::{self, Limit};
+use crate::limits::{self, Limit, Order, Plan, Problem, Source};
 use crate::pictures;
 use crate::session::{Role, Session, Shot};
+use crate::settings::{Field, Form, Hue, Page, Slide, Tab, Toggle};
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
 use crate::text::Text;
@@ -19,6 +20,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -29,7 +31,7 @@ pub const HEAD: f32 = 54.0;
 pub const FOOT: f32 = 56.0 + G + 22.0;
 pub const SHAPES: [(T, &str, f32); 3] = [(T::wide, "3:2", 1.5), (T::square, "1:1", 1.0), (T::tall, "2:3", 2.0 / 3.0)];
 /// Agents that can be started: (herdr's name, its program, shown name).
-pub const AGENTS: [(&str, &str, &str); 7] = [
+pub const AGENTS: [(&str, &str, &str); 24] = [
     ("claude", "claude", "Claude Code"),
     ("codex", "codex", "Codex"),
     ("agy", "agy", "Antigravity"),
@@ -37,6 +39,23 @@ pub const AGENTS: [(&str, &str, &str); 7] = [
     ("opencode", "opencode", "OpenCode"),
     ("cursor", "cursor-agent", "Cursor"),
     ("copilot", "copilot", "Copilot"),
+    ("amp", "amp", "Amp"),
+    ("cline", "cline", "Cline"),
+    ("devin", "devin", "Devin"),
+    ("droid", "droid", "Droid"),
+    ("grok", "grok", "Grok"),
+    ("hermes", "hermes", "Hermes"),
+    ("kilo", "kilo", "Kilo Code"),
+    ("kimi", "kimi", "Kimi"),
+    ("kiro", "kiro-cli", "Kiro"),
+    ("letta", "letta", "Letta Code"),
+    ("maki", "maki", "Maki"),
+    ("mastracode", "mastracode", "Mastra Code"),
+    ("muse", "muse", "Muse"),
+    ("omp", "omp", "Oh My Pi"),
+    ("pi", "pi", "Pi"),
+    ("qodercli", "qodercli", "Qoder"),
+    ("qwen", "qwen", "Qwen Code"),
 ];
 
 #[derive(Clone, PartialEq, Debug)]
@@ -64,11 +83,28 @@ pub enum Act {
     In(String),
     OtherFolder,
     Start(Option<usize>),
+    StartOwn(usize),
     Settings,
+    Tab(Tab),
+    Page(Option<Page>),
+    /// A colour, or the standard one.
+    Paint(Hue, Option<u32>),
+    Terminal(usize),
+    Plain,
+    /// German or not.
+    Language(bool),
+    Toggle(Toggle),
+    Slide(Slide),
+    Input(Field),
     ShowLimit(String),
-    Glow(u8),
-    Words,
-    Size(u8),
+    Subscribe(&'static str),
+    /// The copied key belongs to this service.
+    KeyFor(&'static str),
+    AddAgent,
+    RemoveAgent(usize),
+    PlanOf(usize, &'static str),
+    /// Whether an agent stands in the list for new sessions.
+    Offer(usize),
     Shot(PathBuf),
     Divider(usize),
     NewAt(String, u8),
@@ -76,7 +112,6 @@ pub enum Act {
     All,
     Direct(String),
     Voice,
-    VoiceCard,
     VoiceUse(&'static str),
     KeyPage(&'static str),
     KeyPaste,
@@ -105,6 +140,8 @@ pub enum Drag {
     Divider { d: Divider, x: f32, y: f32, a: f32, b: f32, sum: f32 },
     Select,
     Field,
+    Slide(Slide),
+    Input,
     Shot { path: PathBuf },
 }
 
@@ -193,6 +230,8 @@ pub struct App {
     pub card: Option<Card>,
     pub card_o: Spring,
     pub card_r: Rect,
+    pub card_scroll: Spring,
+    pub form: Form,
     pub hits: Vec<(Rect, Act)>,
     pub hover: Option<Act>,
     pub warm: HashMap<u64, Spring>,
@@ -207,6 +246,10 @@ pub struct App {
     pub view: Option<View>,
     pub pics: HashMap<PathBuf, Option<Pic>>,
     pub limits: Vec<Limit>,
+    /// What each source of limits said last.
+    pub found: Vec<(Source, Result<Vec<Limit>, Problem>)>,
+    pub limits_to: Sender<Order>,
+    owned: Owned,
     pub note: Option<(String, f64)>,
     pub select: Option<Select>,
     pub agents: Vec<usize>,
@@ -244,10 +287,13 @@ impl App {
         let small_list = Arc::new(Mutex::new(vec![]));
         herdr.watch(send.clone());
         herdr.read_small(small_list.clone(), send.clone());
-        limits::watch(cfg.limits_command.clone(), send.clone());
+        let owned = Owned::default();
+        herdr.tend(owned.clone());
+        let limits_to = limits::watch(send.clone());
+        let _ = limits_to.send(Order::Plan(Plan::of(&cfg)));
         let agents = (0..AGENTS.len()).filter(|&i| config::find(AGENTS[i].1).is_some()).collect();
         let lang = lang::pick(&cfg.language);
-        Self {
+        let mut app = Self {
             g,
             t: Text::new(),
             b: Batch::new(),
@@ -286,6 +332,8 @@ impl App {
             card: None,
             card_o: Spring::unit(0.0, 380.0, 0.85),
             card_r: Rect::default(),
+            card_scroll: Spring::px(0.0, 500.0, 1.0),
+            form: Form::new(),
             hits: vec![],
             hover: None,
             warm: HashMap::new(),
@@ -300,6 +348,9 @@ impl App {
             view: None,
             pics: HashMap::new(),
             limits: vec![],
+            found: vec![],
+            limits_to,
+            owned,
             note: None,
             select: None,
             agents,
@@ -324,7 +375,9 @@ impl App {
             sized: -9.0,
             clicked: (-9.0, 0.0, 0.0, 0),
             slashed: -9.0,
-        }
+        };
+        app.apply();
+        app
     }
 
     // ── Sessions ──
@@ -390,6 +443,7 @@ impl App {
             s.role = Role::Hidden;
             self.sessions.push(s);
         }
+        *self.owned.lock().unwrap() = self.sessions.iter().filter(|s| !s.gone).filter_map(|s| s.pane.tokens.get(herdr::OWN).map(|n| (s.id().to_string(), n.clone(), s.pane.agent.as_ref().is_some_and(|a| a != n)))).collect();
         self.order.retain(|o| ids.contains(o));
         for i in &ids {
             if !self.order.contains(i) {
@@ -457,6 +511,12 @@ impl App {
 
     /// Text from an input method.
     pub fn commit(&mut self, t: &str) {
+        if self.card == Some(Card::Settings) {
+            if self.form.at.is_some() {
+                self.insert_field(t);
+            }
+            return;
+        }
         if self.focused().is_some_and(Session::raw) {
             self.typing(t.as_bytes());
         } else {
@@ -707,6 +767,9 @@ impl App {
     /// The text field flares where it was touched.
     fn flash(&mut self, x: Option<f32>) {
         let w = self.field.goal().w.max(200.0);
+        if self.light.power < 0.01 {
+            return;
+        }
         self.light.gx.snap(x.unwrap_or(w / 2.0).clamp(60.0, w - 60.0));
         self.light.half.snap(70.0);
         self.light.gx.t = w / 2.0;
@@ -717,10 +780,11 @@ impl App {
     /// While typing the light follows the caret.
     fn typed(&mut self) {
         self.fold();
-        let x = self.caret.0.t;
-        self.light.gx.t = 56.0 + x;
-        self.light.half.t = 230.0;
-        self.light.flare(0.92, self.now, 0.62);
+        if self.light.power > 0.01 {
+            self.light.gx.t = 56.0 + self.caret.0.t;
+            self.light.half.t = 230.0;
+            self.light.flare(0.92, self.now, 0.62);
+        }
         self.arrange(false);
     }
 
@@ -891,7 +955,18 @@ impl App {
         }
         self.clip.as_mut()
     }
-    fn copy(&mut self, s: String) {
+    pub fn clip_text(&mut self) -> String {
+        self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default()
+    }
+    /// What was just selected in a terminal, if the settings want it copied right away.
+    fn copy_selected(&mut self) {
+        if self.cfg.copy_on_select {
+            if let Some(t) = self.selected_text() {
+                self.copy(t);
+            }
+        }
+    }
+    pub fn copy(&mut self, s: String) {
         if let Some(c) = self.clipboard() {
             let _ = c.set_text(s);
         }
@@ -921,7 +996,7 @@ impl App {
 
     // ── Voice ──
 
-    fn say(&mut self, t: T, secs: f64) {
+    pub fn say(&mut self, t: T, secs: f64) {
         self.note = Some((self.lang.t(t).into(), self.now + secs));
     }
 
@@ -979,8 +1054,11 @@ impl App {
         }
     }
     fn paste_key(&mut self) {
-        let Some(Card::Key(id)) = self.card else { return };
-        let text = self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default();
+        let id = match (&self.card, &self.form.page) {
+            (Some(Card::Key(id)), _) | (Some(Card::Settings), Some(Page::Key(id))) => *id,
+            _ => return,
+        };
+        let text = self.clip_text();
         let Some(k) = config::as_key(&text) else { return self.say(T::key_none, 4.0) };
         match config::save_key(id, k) {
             Ok(()) => {
@@ -993,7 +1071,7 @@ impl App {
     fn use_voice(&mut self, id: &str) {
         self.cfg.voice = id.into();
         self.cfg.save();
-        self.card = None;
+        if self.card == Some(Card::Settings) { self.form.page = None } else { self.card = None }
     }
 
     // ── What the threads report ──
@@ -1012,7 +1090,7 @@ impl App {
             }
             Msg::Text(id, text) => {
                 let (_, _, ch, _) = self.cell(true);
-                let (now, words) = (self.now as f32, self.cfg.words);
+                let (now, words) = (self.now as f32, self.words());
                 let Some(i) = self.at(&id) else { return };
                 let s = &mut self.sessions[i];
                 let longest = text.lines().map(|l| l.len()).max().unwrap_or(0).clamp(20, 400);
@@ -1047,7 +1125,7 @@ impl App {
                     }
                 }
             }
-            Msg::Limits(l) => self.limits = l,
+            Msg::Limits(s, r) => self.found(s, r),
             Msg::Picture(p, w, h, data) => {
                 let tex = self.g.add_picture(w, h, &data);
                 self.pics.insert(p, Some(Pic { tex, w: w as f32, h: h as f32 }));
@@ -1125,7 +1203,7 @@ impl App {
         let (_, _, ch, _) = self.cell(false);
         let ch = ch / self.scale;
         let calm = self.now - self.scrolled > 0.5 && self.now - self.sized > 0.8;
-        let (now, words) = (self.now, self.cfg.words);
+        let (now, words) = (self.now, self.words());
         let Some(i) = self.at(&id) else { return };
         let s = &mut self.sessions[i];
         if s.gen != gen {
@@ -1228,6 +1306,10 @@ impl App {
     pub fn open(&mut self, c: Card) {
         self.card_o.snap(0.0);
         self.card_o.t = 1.0;
+        self.card_scroll.snap(0.0);
+        if matches!(c, Card::Limits | Card::Settings) {
+            let _ = self.limits_to.send(Order::Look);
+        }
         self.card = Some(c);
         self.wake();
     }
@@ -1301,35 +1383,22 @@ impl App {
                 }
             }
             Act::OtherFolder => pictures::choose_folder(self.lang.t(T::other_folder), self.lang.t(T::no_dialog), self.send.clone()),
-            Act::Start(k) => {
+            Act::Start(_) | Act::StartOwn(_) => {
+                let what = match a {
+                    Act::StartOwn(i) => match self.cfg.agents.get(i) {
+                        Some(o) => Start::Own { name: o.name.trim().into(), command: o.command.trim().into() },
+                        None => return,
+                    },
+                    Act::Start(Some(k)) => Start::Kind(AGENTS[k].0),
+                    _ => Start::Shell,
+                };
                 let Some(Card::New { cwd, at }) = self.card.take() else { return };
                 let space = self.sessions.iter().find(|s| !s.gone && s.pane.cwd.as_deref() == Some(&cwd)).map(|s| s.pane.workspace_id.clone());
                 self.want = Some((String::new(), at));
-                self.herdr.create(&self.send, cwd, space, k.map(|k| AGENTS[k].0));
+                self.herdr.create(&self.send, cwd, space, what);
             }
             Act::Settings => self.toggle(Card::Settings),
-            Act::ShowLimit(n) => {
-                if let Some(i) = self.cfg.hidden_limits.iter().position(|h| *h == n) {
-                    self.cfg.hidden_limits.remove(i);
-                } else {
-                    self.cfg.hidden_limits.push(n);
-                }
-                self.cfg.save();
-            }
-            Act::Glow(n) => {
-                self.cfg.glow = [0.0, 0.55, 1.0][n as usize];
-                self.cfg.save();
-                self.light.flare(1.0, self.now, 0.7);
-            }
-            Act::Words => {
-                self.cfg.words = !self.cfg.words;
-                self.cfg.save();
-            }
-            Act::Size(n) => {
-                self.cfg.text = [13.0, 14.0, 16.0][n as usize];
-                self.cfg.save();
-                self.arrange(false);
-            }
+            Act::ShowLimit(n) => self.show_limit(n),
             Act::Shot(p) => self.show(p),
             Act::NewAt(id, side) => {
                 let cwd = self.session(&id).map_or_else(|| self.folder(), |s| s.cwd().into());
@@ -1354,7 +1423,6 @@ impl App {
                 self.arrange(false);
             }
             Act::Voice => self.talk(),
-            Act::VoiceCard => self.toggle(Card::Voice),
             Act::VoiceUse(id) => {
                 if id == voice::LOCAL && !voice::installed() {
                     if let Some((_, stop)) = &self.loading {
@@ -1365,7 +1433,8 @@ impl App {
                         voice::install(stop, self.send.clone());
                     }
                 } else if id != voice::LOCAL && (self.cfg.voice == id || !voice::ready(id)) {
-                    self.open(Card::Key(id));
+                    // No second window over the settings: the key gets a page there.
+                    if self.card == Some(Card::Settings) { self.set(Act::Page(Some(Page::Key(id)))) } else { self.open(Card::Key(id)) }
                 } else {
                     self.use_voice(id);
                 }
@@ -1384,6 +1453,7 @@ impl App {
                 }
                 self.unshow();
             }
+            a => self.set(a),
         }
         self.wake();
     }
@@ -1509,6 +1579,13 @@ impl App {
                 self.edit.go(at, true);
                 self.fold();
             }
+            Drag::Slide(s) => self.slide_to(*s, x),
+            Drag::Input => {
+                if let Some(f) = self.form.at.clone() {
+                    let at = self.caret_in(&f, x);
+                    self.form.edit.go(at, true);
+                }
+            }
             _ => {}
         }
     }
@@ -1580,11 +1657,27 @@ impl App {
                 self.card = None;
             }
         }
+        if self.form.at.is_some() && !matches!(&act, Some(Act::Input(f)) if self.form.at.as_ref() == Some(f)) {
+            self.leave_field();
+        }
         let Some(act) = act else { return };
         let twice = self.now - self.clicked.0 < 0.35 && (x - self.clicked.1).hypot(y - self.clicked.2) < 5.0;
         self.clicked = (self.now, x, y, if twice { self.clicked.3 + 1 } else { 1 });
         if !right {
             match &act {
+                Act::Slide(s) => {
+                    self.drag = Drag::Slide(*s);
+                    return self.slide_to(*s, x);
+                }
+                Act::Input(f) => {
+                    if self.form.at.as_ref() != Some(f) {
+                        self.edit_field(f.clone());
+                    }
+                    let at = self.caret_in(f, x);
+                    if twice { self.form.edit.all() } else { self.form.edit.go(at, self.mods.shift_key()) }
+                    self.drag = Drag::Input;
+                    return;
+                }
                 Act::Field => {
                     let at = self.caret_at(x, y);
                     if twice { self.edit.all() } else { self.edit.go(at, self.mods.shift_key()) }
@@ -1627,6 +1720,9 @@ impl App {
                         }
                         self.select = Some(s);
                         self.drag = if twice { Drag::None } else { Drag::Select };
+                        if twice {
+                            self.copy_selected();
+                        }
                     }
                     return;
                 }
@@ -1689,7 +1785,9 @@ impl App {
                         self.follow_link(&id, at);
                     }
                 }
+                self.copy_selected();
             }
+            Drag::Slide(_) => self.slid(),
             Drag::Shot { path } => {
                 self.ghost = None;
                 let over = self.sessions.iter().find(|s| s.role != Role::Hidden && s.r.goal().has(x, y)).map(|s| s.id().to_string());
@@ -1739,6 +1837,12 @@ impl App {
 
     pub fn scroll(&mut self, dy: f32, lines: bool) {
         let (x, y) = self.mouse;
+        if self.card.is_some() && self.card_r.has(x, y) {
+            let s = &mut self.card_scroll;
+            // A wheel glides from notch to notch, a touchpad is followed at once.
+            if lines { s.t -= dy * 64.0 } else { s.snap(s.t - dy) }
+            return self.wake();
+        }
         let (_, _, ch, _) = self.cell(false);
         self.wheel += if lines { dy * 3.0 } else { dy / (ch / self.scale) };
         let n = self.wheel.trunc();
@@ -1774,6 +1878,15 @@ impl App {
                 _ => {}
             }
             return;
+        }
+        if self.card == Some(Card::Settings) {
+            return match named {
+                _ if self.form.at.is_some() => self.field_key(key, letter, text),
+                Some(NamedKey::Escape) if self.form.page.is_some() => self.set(Act::Page(None)),
+                Some(NamedKey::Escape) => self.card = None,
+                _ if ctrl && letter == Some('v') => self.paste_key(),
+                _ => {}
+            };
         }
         if named == Some(NamedKey::Escape) && (self.card.is_some() || self.making || !matches!(self.drag, Drag::None)) {
             if matches!(self.drag, Drag::Pane { .. }) {
@@ -2008,6 +2121,11 @@ impl App {
 
     // ── Time ──
 
+    /// Whether new text lights up.
+    fn words(&self) -> bool {
+        self.cfg.words && self.cfg.motion.strength > 0.01
+    }
+
     /// Moves everything on. Returns when the next picture is needed.
     pub fn tick(&mut self) -> Next {
         self.now = self.epoch.elapsed().as_secs_f64();
@@ -2025,9 +2143,17 @@ impl App {
         }
         let dt = ((self.now - self.last) as f32).clamp(0.001, if self.moving { 0.05 } else { 0.012 });
         self.last = self.now;
+        if self.card != Some(Card::Settings) && (self.form.at.is_some() || self.form.page.is_some()) {
+            self.leave_field();
+            self.form.page = None;
+            self.prune();
+        }
+        // The settings decide what moves and how fast. `real` is for what is no decoration.
+        let (real, mo) = (dt, &self.cfg.motion);
+        let (dt, big, soft) = (mo.step(dt, true), mo.step(dt, mo.windows), mo.step(dt, mo.hover));
         let mut m = self.t.tick();
         for s in &mut self.sessions {
-            let c = s.r.step(dt) | s.o.step(dt) | s.m.step(dt) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt);
+            let c = s.r.step(big) | s.o.step(big) | s.m.step(big) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt);
             m |= c;
             for q in &mut s.shots {
                 q.o.t = 1.0;
@@ -2035,7 +2161,8 @@ impl App {
             }
         }
         self.sessions.retain(|s| !s.gone || s.o.x > 0.01);
-        m |= self.tools.step(dt) | self.field.step(dt) | self.field_o.step(dt) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(dt) | self.place.step(dt) | self.place_o.step(dt);
+        m |= self.tools.step(big) | self.field.step(big) | self.field_o.step(big) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(big) | self.place.step(big) | self.place_o.step(big);
+        m |= self.card_scroll.step(dt);
         let (l, sank) = self.light.step(self.now, dt);
         m |= l;
         if sank {
@@ -2050,7 +2177,7 @@ impl App {
         }
         m |= self.ask_r.step(dt) | self.ask.step(self.now, dt).0;
         for s in self.warm.values_mut() {
-            m |= s.step(dt);
+            m |= s.step(soft);
         }
         for s in self.slide.values_mut() {
             m |= s.0.step(dt) | s.1.step(dt);
@@ -2059,7 +2186,7 @@ impl App {
             m |= g.x.step(dt) | g.y.step(dt);
         }
         if let Some(v) = &mut self.view {
-            m |= v.r.step(dt) | v.o.step(dt);
+            m |= v.r.step(big) | v.o.step(big);
             if v.closing && v.o.x < 0.02 {
                 self.view = None;
             }
@@ -2071,10 +2198,10 @@ impl App {
             self.talk();
         }
         self.level.t = if let Voice::Listening(r) = &self.voice { r.level() } else { 0.0 };
-        m |= self.level.step(dt);
+        m |= self.level.step(real);
         let talking = matches!(self.voice, Voice::Listening(_) | Voice::Writing(_));
         let fresh = self.now as f32 - 1.6;
-        let words = self.cfg.words && self.sessions.iter().any(|s| s.screen.cells.iter().chain(&s.small.cells).any(|c| c.born > fresh));
+        let words = self.words() && self.sessions.iter().any(|s| s.screen.cells.iter().chain(&s.small.cells).any(|c| c.born > fresh));
         self.moving = m || words;
         self.awake = false;
         let making = self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()));
@@ -2084,7 +2211,7 @@ impl App {
             Next::In(1.0 / 30.0)
         } else if self.note.is_some() {
             Next::In(0.3)
-        } else if self.window_focus && self.field_o.x > 0.5 {
+        } else if self.window_focus && (self.field_o.x > 0.5 || self.form.at.is_some()) {
             Next::In(0.53)
         } else {
             Next::Rest

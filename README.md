@@ -11,7 +11,9 @@ Your agents keep running in real terminals inside [herdr](https://herdr.dev). Sy
 - **One text field** for every agent. It writes into the real agent, `/` opens the agent's own commands.
 - **Pictures** show up beside the line that mentions them. Click for large, drag into the text field, or make new ones with your ChatGPT or Gemini plan or OpenRouter.
 - **Speak** instead of typing, with a free model on your own computer or with your API key.
-- **Limits** of your plans at a glance.
+- **Limits** of your plans at a glance: Claude, Codex, Gemini, OpenRouter, z.ai, Kimi, or whatever a command of yours prints.
+- **Your agents.** Every agent that herdr knows, and your own by name and command.
+- **Your look.** Accent, background, text, cards, terminal colours and a colour for every agent, plus speed and strength of all motion.
 - **Light.** One small program in Rust with one OpenGL shader. No browser inside, no background service.
 
 ## Install
@@ -48,23 +50,54 @@ It shows your running herdr sessions, and starts the herdr server if there is no
 | `Esc`, `Ctrl` `C` | Go to the agent, for example to interrupt it |
 | `Ctrl` `V` | Paste text or a picture |
 
-Drag with the left button by the name of a session, or anywhere with the right button. A plain right click opens the menu. Select text in a terminal with the mouse and copy it with `Ctrl` `C`.
+Drag with the left button by the name of a session, or anywhere with the right button. A plain right click opens the menu. Text that you select in a terminal with the mouse is copied right away. If you switch that off in the settings, `Ctrl` `C` copies it.
 
 ## Settings
 
-The slider button holds the everyday ones. All of them are in `~/.config/synagy-code/config.toml`:
+The slider button opens them, and every change shows at once. They are kept in `~/.config/synagy-code/config.toml`:
 
 ```toml
 language = "en"        # or "de" for German
-glow = 1.0             # 0 off, 0.55 calm, 1 strong
+glow = 1.0             # the light, 0 to 1
 words = true           # new text lights up for a moment
 text = 14.0            # size of the terminal text
+copy_on_select = true  # text selected with the mouse is copied right away
+subscriptions = ["claude", "codex"]  # limits to show, see below
 limits_command = ""    # see below
 pictures = "chatgpt"   # "chatgpt", "gemini" or "openrouter"
 openrouter_model = "google/gemini-nano-banana-3"
 voice = ""             # "local", "openrouter", "openai", "groq" or "deepgram", see below
 openrouter_voice_model = "openai/gpt-transcribe"
+hidden_agents = []     # installed, but not offered for new sessions
+
+[colors]               # "#rrggbb", empty for the standard
+accent = ""
+background = ""        # a light one gets dark writing by itself
+text = ""
+cards = ""
+terminal = "Synagy"    # or Catppuccin, Dracula, Gruvbox, Nord, Solarized, Tokyo Night
+agents = true          # a colour for every agent
+
+[colors.agent]
+claude = "#d97757"
+
+[motion]
+speed = 1.0            # 0.5 to 2
+strength = 1.0         # 0 nothing moves, 2 twice as much
+windows = true         # sessions and cards glide to their place
+field = true           # the light follows your typing
+hover = true           # buttons light up softly
+
+[[agents]]             # an agent of your own
+name = "Aider"
+command = "aider --model sonnet"
+limits = ""            # "claude", "codex", "gemini", "openrouter", "zai", "kimi" or "command"
+limits_command = ""    # for "command"
 ```
+
+### Your own agents
+
+Under Agents, give it a name and the command that starts it. It then stands in the list for new sessions. If herdr recognises the program, it says what the agent does. If not, Synagy Code goes by the screen: the agent works while its screen changes, and is ready when it rests for a moment. It cannot tell a question from an answer then, so there is no blue **?** for such an agent.
 
 ### Speaking
 
@@ -83,7 +116,16 @@ Keys are kept in `~/.config/synagy-code/`, in files only you can read. `OPENROUT
 
 ### Limits
 
-Synagy Code does not read your accounts. You give it a command that prints one line per service, and it runs every 30 seconds:
+Switch on the plans you have under Limits.
+
+| Plan | How it is asked |
+| --- | --- |
+| Claude, Codex, Gemini | Through the agent's own program (`claude`, `codex`, `agy`), which has to be signed in. Your sign-in stays there, Synagy Code does not read it, and asking uses nothing of your plan |
+| OpenRouter, z.ai, Kimi | With a key. Copy it and click "Paste the copied key", or set `OPENROUTER_API_KEY`, `Z_AI_API_KEY` or `KIMI_CODE_API_KEY` |
+
+z.ai and Kimi are built from public descriptions and not yet tested with a real plan. z.ai does not document its address, so it may stop working one day.
+
+For anything else, `limits_command` runs every 30 seconds and prints one line per service. What it prints wins over the plans above:
 
 ```
 Claude 5h 34% (2h10) · Week 21% (Sat 01:00)
@@ -91,7 +133,7 @@ Codex 5h 12% (4h02) · Week 46% (Mon 09:00)
 OpenRouter $18.20
 ```
 
-Every percentage becomes a bar, the text in brackets says when it starts again.
+Every percentage becomes a bar, the text in brackets says when it starts again. An agent of your own can have such a command for itself. There the name can be left out, and sentences like `Week: 80% left` work as well.
 
 ### Making pictures
 
@@ -117,6 +159,8 @@ Finished pictures are saved in `Synagy Code` inside your pictures folder.
 | `src/term.rs` | reads the frames, finds new words, questions and input boxes |
 | `src/app.rs` | sessions, places, mouse and keys |
 | `src/view.rs`, `src/light.rs` | drawing and light |
+| `src/settings.rs`, `src/theme.rs` | the settings window, colours |
+| `src/limits.rs` | asks for the limits and reads the answers |
 | `src/voice.rs` | the microphone, the local speech model and the providers |
 | `src/gfx.rs`, `src/text.rs` | the shader, glyphs and labels |
 

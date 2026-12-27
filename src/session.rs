@@ -99,6 +99,10 @@ impl Session {
     pub fn id(&self) -> &str {
         &self.pane.pane_id
     }
+    /// The agent in this session: the name of the user's own, or what herdr recognised.
+    pub fn agent(&self) -> Option<&str> {
+        self.pane.tokens.get(crate::herdr::OWN).map(String::as_str).or(self.pane.agent.as_deref())
+    }
     pub fn cwd(&self) -> &str {
         self.pane.foreground_cwd.as_deref().or(self.pane.cwd.as_deref()).unwrap_or("/")
     }
