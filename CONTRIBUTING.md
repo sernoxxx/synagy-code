@@ -4,7 +4,7 @@ Bug reports, ideas and pull requests are welcome.
 
 ## Report a bug
 
-[Open an issue](https://github.com/sernoxxx/synagy-code/issues/new/choose) with your distribution, Wayland or X11, the graphics card, the version of herdr and the agent it happened with. Take keys and private paths out of pictures and logs first.
+[Open an issue](https://github.com/sernoxxx/synagy-code/issues/new/choose) with your system (on Linux the distribution, and Wayland or X11), the graphics card, the version of herdr and the agent it happened with. Take keys and private paths out of pictures and logs first.
 
 ## Build and test
 

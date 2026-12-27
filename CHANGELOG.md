@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+- Synagy Code runs on Windows.
+- One command installs it on Linux and Windows, as a finished program and without Rust. Updates get the finished program too, so they take seconds.
+- Notifications of your desktop when an agent asks something or is done while another window is in front. A click opens the session.
+- Each Claude Code and Codex session shows how full its context is.
+- Quick commands: your own buttons above the text field, by click or with `Ctrl` `1` to `9`.
+- A page with everything in motion: [code.synagy.org](https://code.synagy.org).
+
 ## 0.3.0
 
 - Prompt Boost: a model decides which messages need it, and a second one rewrites them, through a plan or an API key, with any model, effort and style.

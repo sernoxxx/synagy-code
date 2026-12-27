@@ -10,10 +10,21 @@
 | `src/runs.rs` | finds the commands that agents have running |
 | `src/settings.rs`, `src/theme.rs` | the settings window, colours |
 | `src/limits.rs` | asks for the limits and reads the answers |
-| `src/update.rs` | finds and builds a new version, and changes into it |
+| `src/context.rs` | how full the context of a session is |
+| `src/notify.rs` | notifications of the desktop |
+| `src/os.rs` | what Linux and Windows do differently: folders, programs, shells |
+| `src/update.rs` | finds and gets a new version, and changes into it |
 | `src/voice.rs` | the microphone, the local speech model and the providers |
 | `src/boost.rs` | decides which messages are rewritten, and has it done |
 | `src/sounds.rs` | the sounds, and finding errors and limits on the screen |
 | `src/gfx.rs`, `src/text.rs` | the shader, glyphs and labels |
 
 `cargo test` runs the tests.
+
+## Releases
+
+A tag like `v0.4.0` starts [release.yml](../.github/workflows/release.yml). It tests and builds on Linux (x86_64 and aarch64) and Windows, packs each with `scripts/package.sh`, and publishes them with the text from the [changelog](../CHANGELOG.md). The tag has to match the version in `Cargo.toml`.
+
+## The page
+
+`site/` holds [code.synagy.org](https://code.synagy.org) with the two install scripts. `npm install` and `node build.mjs --serve` show it on this computer.
