@@ -73,31 +73,54 @@ pub fn save_clip(w: usize, h: usize, rgba: Vec<u8>, send: Send) {
     });
 }
 
+#[cfg(target_os = "linux")]
+const ANY: &str = "*.png *.jpg *.jpeg *.webp *.gif *.mp4 *.mov *.mkv *.webm *.avi *.m4v";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Picture,
+    /// Pictures and videos.
+    Any,
+    Folder,
+}
+
 #[cfg(windows)]
-fn dialog(folder: bool, title: &str) -> Option<Option<Vec<PathBuf>>> {
+fn dialog(kind: Kind, title: &str) -> Option<Option<Vec<PathBuf>>> {
     let d = rfd::FileDialog::new().set_title(title);
-    Some(if folder { d.pick_folders() } else { d.add_filter("*.png *.jpg *.webp *.gif", &["png", "jpg", "jpeg", "webp", "gif"]).pick_files() })
+    Some(if kind == Kind::Folder { d.pick_folders() } else if kind == Kind::Any { d.pick_files() } else { d.add_filter("*.png *.jpg *.webp *.gif", &["png", "jpg", "jpeg", "webp", "gif"]).pick_files() })
 }
 #[cfg(target_os = "macos")]
-fn dialog(folder: bool, title: &str) -> Option<Option<Vec<PathBuf>>> {
+fn dialog(kind: Kind, title: &str) -> Option<Option<Vec<PathBuf>>> {
     // The title goes in as an argument, so nothing in it can be read as a command.
-    let what = if folder { "{choose folder with prompt (item 1 of a)}" } else { "choose file with prompt (item 1 of a) of type {\"public.image\"} with multiple selections allowed" };
+    let what = match kind {
+        Kind::Folder => "{choose folder with prompt (item 1 of a)}",
+        Kind::Picture => "choose file with prompt (item 1 of a) of type {\"public.image\"} with multiple selections allowed",
+        Kind::Any => "choose file with prompt (item 1 of a) of type {\"public.image\", \"public.movie\"} with multiple selections allowed",
+    };
     let script = format!("on run a\nactivate\nset l to {what}\nset t to \"\"\nrepeat with f in l\nset t to t & POSIX path of f & linefeed\nend repeat\nreturn t\nend run");
     let out = os::command("osascript").args(["-e", &script, title]).output().ok()?;
     let l: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect();
     Some((!l.is_empty()).then_some(l))
 }
 #[cfg(target_os = "linux")]
-fn dialog(folder: bool, title: &str) -> Option<Option<Vec<PathBuf>>> {
+fn dialog(kind: Kind, title: &str) -> Option<Option<Vec<PathBuf>>> {
     let out = if let Some(z) = find("zenity") {
         let mut c = os::command(z);
         c.args(["--file-selection", "--title", title]);
-        if folder { c.arg("--directory") } else { c.args(["--multiple", "--separator", "\n", "--file-filter", "*.png *.jpg *.jpeg *.webp *.gif"]) };
+        match kind {
+            Kind::Folder => c.arg("--directory"),
+            Kind::Picture => c.args(["--multiple", "--separator", "\n", "--file-filter", "*.png *.jpg *.jpeg *.webp *.gif"]),
+            Kind::Any => c.args(["--file-filter", ANY]),
+        };
         c.output()
     } else {
         let mut c = os::command(find("kdialog")?);
         c.args(["--title", title]);
-        if folder { c.args(["--getexistingdirectory", "."]) } else { c.args(["--multiple", "--separate-output", "--getopenfilename", ".", "*.png *.jpg *.jpeg *.webp *.gif"]) };
+        match kind {
+            Kind::Folder => c.args(["--getexistingdirectory", "."]),
+            Kind::Picture => c.args(["--multiple", "--separate-output", "--getopenfilename", ".", "*.png *.jpg *.jpeg *.webp *.gif"]),
+            Kind::Any => c.args(["--getopenfilename", ".", ANY]),
+        };
         c.output()
     };
     let t = String::from_utf8_lossy(&out.ok()?.stdout).to_string();
@@ -106,14 +129,22 @@ fn dialog(folder: bool, title: &str) -> Option<Option<Vec<PathBuf>>> {
 }
 
 pub fn choose(title: &'static str, none: &'static str, send: Send) {
-    std::thread::spawn(move || match dialog(false, title) {
+    std::thread::spawn(move || match dialog(Kind::Picture, title) {
         Some(l) => l.into_iter().flatten().for_each(|p| send(Msg::Attach(p))),
         None => send(Msg::Note(none.into())),
     });
 }
 
+/// One picture or video.
+pub fn choose_any(title: &'static str, none: &'static str, send: Send, to: impl Fn(PathBuf) -> Msg + std::marker::Send + 'static) {
+    std::thread::spawn(move || match dialog(Kind::Any, title) {
+        Some(l) => l.into_iter().flatten().take(1).for_each(|p| send(to(p))),
+        None => send(Msg::Note(none.into())),
+    });
+}
+
 pub fn choose_folder(title: &'static str, none: &'static str, send: Send) {
-    std::thread::spawn(move || match dialog(true, title) {
+    std::thread::spawn(move || match dialog(Kind::Folder, title) {
         Some(l) => l.into_iter().flatten().for_each(|p| send(Msg::Folder(p.to_string_lossy().into()))),
         None => send(Msg::Note(none.into())),
     });

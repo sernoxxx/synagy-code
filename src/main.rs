@@ -7,6 +7,7 @@ mod app;
 mod config;
 mod context;
 mod edit;
+mod film;
 mod gfx;
 mod host;
 mod icons;
@@ -16,9 +17,11 @@ mod lever;
 mod light;
 mod sounds;
 mod boost;
+mod check;
 mod limits;
 mod pictures;
 mod procs;
+mod measure;
 mod models;
 mod notify;
 mod os;
@@ -293,6 +296,7 @@ impl ApplicationHandler<host::Msg> for Main {
                 MouseScrollDelta::LineDelta(_, y) => app.scroll(y, true),
                 MouseScrollDelta::PixelDelta(p) => app.scroll(p.y as f32 / scale, false),
             },
+            WindowEvent::DroppedFile(p) if app.check.is_some() => app.check_drop(p),
             WindowEvent::DroppedFile(p) => app.message(host::Msg::Attach(p)),
             _ => {}
         }

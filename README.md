@@ -87,6 +87,7 @@ Every light and surface, the text, all sixteen terminal colours and a colour for
 - **One text field** for every agent. It writes into the real agent, and `/` opens the agent's own commands.
 - **24 agents it knows by itself**, and your own by [name and command](docs/agents.md).
 - **Sounds** when an agent is done, asks something, or runs into an error or a limit. [Each one can be switched](docs/settings.md#sounds).
+- **A visual check.** Lay a screenshot or a video over the one it should look like. It marks what differs, finds stutter and flicker, and [hands it to the agent](docs/check.md).
 - **A dopamine break.** While the agents work: YouTube Shorts, TikTok and Instagram [in a session of their own](docs/break.md), with sound and one click to mute.
 - **Updates in place.** A button shows up, one click, and the window changes into the new version while the agents keep running.
 - **One small program** in Rust with one OpenGL shader. No browser inside, and nothing else to install.
@@ -101,6 +102,7 @@ Every light and surface, the text, all sixteen terminal colours and a colour for
 | [Prompt Boost](docs/prompt-boost.md) | Which messages, rewritten by what, and how |
 | [Speaking](docs/speaking.md) | The local model and the services |
 | [Limits](docs/limits.md) | Which plans, and a command of your own |
+| [The visual check](docs/check.md) | Comparing pictures and videos, and what it measures |
 | [The dopamine break](docs/break.md) | Which sites, signing in, and how it works |
 | [Making pictures](docs/pictures.md) | ChatGPT, Gemini or OpenRouter |
 | [Updates](docs/updates.md) | How the window changes into a new version |
