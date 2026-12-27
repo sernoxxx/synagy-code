@@ -60,6 +60,7 @@ async function start() {
 		full = Math.min(devicePixelRatio, 2, Math.sqrt((soft ? 5e5 : 3.7e6) / (w * h)));
 		view = [w, innerHeight];
 		size(full * less);
+		root.style.setProperty('--rust', `${(r.rust() * w).toFixed(1)}px`);
 		tops = sections.map(s => [s.getBoundingClientRect().top + scrollY, s.offsetHeight]);
 	}
 	measure();

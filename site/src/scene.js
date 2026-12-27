@@ -433,7 +433,7 @@ export async function room(canvas, { still = false } = {}) {
 	const pre = pass('uniform sampler2D t; void main(){ vec3 c=texture2D(t,u).rgb; float l=max(c.r,max(c.g,c.b)); gl_FragColor=vec4(c*smoothstep(.42,.92,l),1.); }', { t: { value: null } });
 	const gauss = pass('uniform sampler2D t; uniform vec2 d; void main(){ vec3 c=texture2D(t,u).rgb*.227027; c+=(texture2D(t,u+d*1.384615).rgb+texture2D(t,u-d*1.384615).rgb)*.316216; c+=(texture2D(t,u+d*3.230769).rgb+texture2D(t,u-d*3.230769).rgb)*.070270; gl_FragColor=vec4(c,1.); }', { t: { value: null }, d: { value: new THREE.Vector2() } });
 	const fin = pass(`uniform sampler2D t,b0,b1,b2,b3,b4,b5; uniform float g,fade; float h(vec2 p){ vec3 q=fract(vec3(p.xyx)*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
-void main(){ vec3 c=texture2D(t,u).rgb; vec3 b=texture2D(b0,u).rgb*.30+texture2D(b1,u).rgb*.24+texture2D(b2,u).rgb*.18+texture2D(b3,u).rgb*.13+texture2D(b4,u).rgb*.09+texture2D(b5,u).rgb*.06; c+=b*g; vec2 p=u-.5; c*=1.-.67*dot(p,p); c*=fade; c=mix(c,1.-exp(-(c-.62)/.38)*.38,step(.62,c)); c=pow(max(c,0.),vec3(1./2.2)); float n=h(gl_FragCoord.xy)+h(gl_FragCoord.xy*1.7+9.)-1.; c+=n*1.25/255.; gl_FragColor=vec4(c,1.); }`,
+void main(){ vec3 c=texture2D(t,u).rgb; float y=dot(c,vec3(.2126,.7152,.0722)); c=mix(vec3(y),c,smoothstep(.004,.03,max(c.r,max(c.g,c.b)))); vec3 b=texture2D(b0,u).rgb*.30+texture2D(b1,u).rgb*.24+texture2D(b2,u).rgb*.18+texture2D(b3,u).rgb*.13+texture2D(b4,u).rgb*.09+texture2D(b5,u).rgb*.06; c+=b*g; vec2 p=u-.5; c*=1.-.67*dot(p,p); c*=fade; c=mix(c,1.-exp(-(c-.62)/.38)*.38,step(.62,c)); c=pow(max(c,0.),vec3(1./2.2)); float n=h(gl_FragCoord.xy)+h(gl_FragCoord.xy*1.7+9.)-1.; c+=n*1.25/255.; gl_FragColor=vec4(c,1.); }`,
 		{ t: { value: rtA.texture }, ...Object.fromEntries(lv.map((l, i) => ['b' + i, { value: l.a.texture }])), g: { value: .55 }, fade: { value: 1 } });
 	const lens = [];
 	for (let i = 0; i < 32; i++) lens.push([Math.sqrt(((i * 7 + 3) % 32 + .5) / 32), i * 2.399963]);
@@ -510,6 +510,16 @@ void main(){ vec3 c=texture2D(t,u).rgb; vec3 b=texture2D(b0,u).rgb*.30+texture2D
 	await Promise.all([document.fonts.load('700 90px "Archivo Wide"'), document.fonts.load('600 90px Archivo'), load('ask')]);
 	return {
 		set, expose, size, over, mouse, hover, cards,
+		/// Where the word Rust begins on the screen, as a share of the width, so that the text below stands under it.
+		rust() {
+			const was = { ...mouse };
+			mouse.x = mouse.y = mouse.on = 0;
+			set(10, 0, 9);
+			cam.updateMatrixWorld();
+			T.rust.updateMatrixWorld();
+			Object.assign(mouse, was);
+			return T.rust.localToWorld(new V3(-T.rust.adv / 2 + .05, -.25, 0)).project(cam).x / 2 + .5;
+		},
 		/// Whether something came in since the last picture.
 		news() { const d = dirty; dirty = false; return d; },
 		async rest() {
