@@ -70,7 +70,7 @@ When an agent asks something or is done while you are in another window, your de
 
 ## Your own buttons
 
-Put the messages you send every day above the text field. One click sends them, or `Ctrl` `1` to `9`. You find them under Quick commands, with a few to start from.
+Put the messages you send every day above the text field. One click sends them, or `Ctrl` `1` to `9`. Drag them into your order, let `{}` stand for what you have just written, and save any message as a new one. You find them under Quick commands, with a few to start from.
 
 ## Make it yours
 

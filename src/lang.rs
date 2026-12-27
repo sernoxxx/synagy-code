@@ -54,6 +54,9 @@ words! {
     open: "Open", "Öffnen";
     quick: "Quick commands", "Schnellbefehle";
     quick_none: "Buttons above the text field that send a message with one click, or with Ctrl 1 to 9.", "Buttons über dem Textfeld, die mit einem Klick oder Strg 1 bis 9 eine Nachricht senden.";
+    quick_how: "Hover shows what a button sends, Shift and a click puts it into the text field, a right click changes it. Drag the buttons to sort them.", "Drüberfahren zeigt, was ein Button sendet, Umschalt und Klick legt es ins Textfeld, ein Rechtsklick ändert ihn. Zum Sortieren die Buttons ziehen.";
+    quick_slot: "Write {} where the text from the text field belongs, for example: Explain {} in simple words.", "Schreib {} dorthin, wo der Text aus dem Textfeld hingehört, zum Beispiel: Erklär {} in einfachen Worten.";
+    quick_keep: "Save as quick command", "Als Schnellbefehl merken";
     quick_yours: "Yours", "Deine";
     quick_new: "New quick command", "Neuer Schnellbefehl";
     quick_add: "Add a quick command", "Schnellbefehl hinzufügen";
@@ -69,6 +72,14 @@ words! {
     q_simple_2: "Explain in simple words what you just did and what I should look at.", "Erklär in einfachen Worten, was du gerade gemacht hast und was ich mir ansehen soll.";
     q_go: "Go on", "Mach weiter";
     q_go_2: "Go on until it is finished.", "Mach weiter, bis es fertig ist.";
+    q_plan: "Plan first", "Erst planen";
+    q_plan_2: "Make a short plan for this and wait for my yes before you change anything: {}", "Mach dafür einen kurzen Plan und warte auf mein Ja, bevor du etwas änderst: {}";
+    q_open: "What is left?", "Was ist offen?";
+    q_open_2: "What is still open? List it briefly, the most important first.", "Was ist noch offen? Liste es kurz auf, das Wichtigste zuerst.";
+    q_commit: "Commit", "Commit";
+    q_commit_2: "Commit this with a short, clear message.", "Committe das mit einer kurzen, klaren Nachricht.";
+    q_compact: "Free up context", "Kontext freimachen";
+    q_compact_2: "/compact", "/compact";
     looks: "Appearance", "Aussehen";
     general: "General", "Allgemein";
     motion: "Motion", "Animation";

@@ -1,7 +1,7 @@
 //! The window's state: which session is where, what the mouse and keys do. Drawing lives in view.rs.
 
 use crate::boost;
-use crate::config::{self, Config};
+use crate::config::{self, Config, Quick};
 use crate::edit::Edit;
 use crate::gfx::{Batch, Gfx};
 use crate::herdr::{self, Herdr, Live, Msg, Owned, Pane, Send, Start, Status};
@@ -15,7 +15,7 @@ use crate::notify;
 use crate::os::browse;
 use crate::pictures;
 use crate::runs;
-use crate::session::{Boosted, Role, Session, Shot};
+use crate::session::{without_notes, Boosted, Given, Role, Session, Shot};
 use crate::settings::{Field, Form, Hue, Page, Pick, Slide, Tab, Toggle};
 use crate::sounds::{Player, Sound};
 use crate::spring::{Rect, RectSpring, Spring};
@@ -124,6 +124,8 @@ pub enum Act {
     RemoveAgent(usize),
     /// Sends a quick command.
     Quick(usize),
+    /// Makes one from what stands in the text field.
+    KeepQuick,
     /// Adds an empty one, or one of the suggestions.
     AddQuick(Option<usize>),
     RemoveQuick(usize),
@@ -186,6 +188,8 @@ pub enum Drag {
     Lever,
     Input,
     Shot { path: PathBuf },
+    /// The button of a quick command, and how far left of the mouse it begins.
+    Quick { i: usize, by: f32 },
 }
 
 pub struct Ghost {
@@ -290,6 +294,7 @@ pub struct App {
     pub field_h: f32,
     /// The quick commands that find room in the text field: x, width, text.
     pub pills: Vec<(f32, f32, String)>,
+    pub pill_x: Vec<Spring>,
     pub edit: Edit,
     pub lines: Vec<(usize, usize)>,
     pub first_line: usize,
@@ -309,6 +314,8 @@ pub struct App {
     pub form: Form,
     pub hits: Vec<(Rect, Act)>,
     pub hover: Option<Act>,
+    /// Whether the text field shows what the button under the mouse sends. Not any more once it is sent.
+    pub peek: bool,
     pub warm: HashMap<u64, Spring>,
     pub slide: HashMap<u64, (Spring, Spring)>,
     pub lever: Lever,
@@ -432,6 +439,7 @@ impl App {
             field_o: Spring::unit(0.0, 200.0, 1.0),
             field_h: 56.0,
             pills: vec![],
+            pill_x: vec![],
             edit: Edit::default(),
             lines: vec![(0, 0)],
             first_line: 0,
@@ -451,6 +459,7 @@ impl App {
             form: Form::new(),
             hits: vec![],
             hover: None,
+            peek: true,
             warm: HashMap::new(),
             slide: HashMap::new(),
             lever: Lever::new(),
@@ -1039,7 +1048,7 @@ impl App {
                     s.fresh = true;
                     if s.screen.rows == 0 {
                         s.screen = s.source.clone();
-                        s.end = s.screen.input_box().map_or(s.screen.last_row(), |b| b.0);
+                        s.end = s.end_of(&s.screen).unwrap_or(s.screen.last_row());
                     }
                     s.live = Live::open(&self.herdr, &id, s.gen, (cols, rows), self.send.clone()).ok();
                 }
@@ -1172,6 +1181,13 @@ impl App {
         h += self.boosted_lines(ask).map_or(0.0, |l| 20.0 * l.0.len() as f32 + 18.0);
         h += self.answer_rows();
         self.pills = self.quick_row();
+        self.pill_x.truncate(self.pills.len());
+        for (i, p) in self.pills.iter().enumerate() {
+            match self.pill_x.get_mut(i) {
+                Some(x) => x.t = p.0,
+                None => self.pill_x.push(Spring::px(p.0, 260.0, 0.9)),
+            }
+        }
         if !self.pills.is_empty() {
             h += 42.0;
         }
@@ -1258,7 +1274,7 @@ impl App {
                 return self.start_boost(id, text);
             }
             let hold = self.hold.clone();
-            self.deliver(&id, &text, &text, &hold);
+            self.deliver(&id, &text, &text, &hold, false);
         }
         self.play(Sound::Sent);
         self.edit.set("");
@@ -1269,18 +1285,31 @@ impl App {
         self.arrange(false);
     }
 
-    /// Gives a message to a session. `typed` is what the user wrote, `text` what the agent gets.
-    fn deliver(&mut self, id: &str, typed: &str, text: &str, hold: &[PathBuf]) {
+    /// Gives a message to a session. `typed` is what the user wrote, `text` what the agent gets, and `quick` says
+    /// that it comes from a button.
+    fn deliver(&mut self, id: &str, typed: &str, text: &str, hold: &[PathBuf], quick: bool) {
         let mut msg = text.to_string();
         for p in hold {
             let p = p.to_string_lossy();
             let p = if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
             msg = if msg.is_empty() { p } else { format!("{msg} {p}") };
         }
-        let (h, send, way) = (self.herdr.clone(), self.send.clone(), self.herdr.way());
+        let (h, send, way, now) = (self.herdr.clone(), self.send.clone(), self.herdr.way(), self.now);
         let Some(i) = self.at(id) else { return };
         let s = &mut self.sessions[i];
         let (id, asks) = (id.to_string(), s.asks());
+        // What still stands in the agent's own box would be sent along, in front of this message.
+        let wipe = match s.left.take_if(|l| !l.stuck()) {
+            Some(l) if s.given.as_ref().is_none_or(|g| now - g.at > 1.0 || s.stopped > g.at) => {
+                let (n, ours) = s.length(&l.text);
+                if !ours && s.past.last() != Some(&l.text) {
+                    s.past.push(l.text);
+                }
+                n
+            }
+            _ => 0,
+        };
+        s.given = Some(Given { sent: msg.clone(), typed: typed.into(), hold: hold.into(), quick, at: now });
         if !typed.is_empty() {
             s.past.push(typed.into());
         }
@@ -1288,6 +1317,9 @@ impl App {
         s.boosted = None;
         std::thread::spawn(move || {
             let _way = way;
+            if wipe > 0 && h.ask("pane.send_input", json!({"pane_id": id, "text": "", "keys": vec!["backspace"; wipe]})).is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
             // herdr waits until the agent has taken a pasted text before it presses Enter.
             let ok = !asks && h.ask("agent.prompt", json!({"target": id, "text": msg})).is_ok();
             if !ok {
@@ -1296,6 +1328,49 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Moves a message from the agent's own box into ours. Agents put it back there when they are interrupted,
+    /// and the next message would be added to it.
+    fn fetch(&mut self) {
+        let (now, front) = (self.now, self.window_focus);
+        let Some(s) = self.focused_mut().filter(|s| front && s.live.is_some() && !s.raw() && !s.asks()) else { return };
+        let Some(text) = s.left.as_ref().filter(|l| !l.stuck() && now - l.since > s.patience(now)).map(|l| l.text.clone()) else { return };
+        let (n, ours) = s.length(&text);
+        let Some(l) = &mut s.left else { return };
+        l.since = now;
+        // Only the agent knows what its notes for a long text stand for.
+        l.tries = if !ours && without_notes(&text) != text { u8::MAX } else { l.tries + 1 };
+        if l.stuck() {
+            s.end = s.end_of(&s.screen).unwrap_or(s.screen.last_row());
+        } else if let Some(live) = &mut s.live {
+            live.keys(&vec![0x7f; n]);
+        }
+    }
+    /// The agent's box is empty now, so the message can come back into the text field.
+    fn fetched(&mut self, id: &str, text: String) {
+        let Some(i) = self.at(id) else { return };
+        let s = &mut self.sessions[i];
+        let given = if s.is_given(&text) { s.given.take() } else { None };
+        let (typed, hold, quick) = given.map_or((text, vec![], false), |g| (g.typed, g.hold, g.quick));
+        // The button is still there.
+        if quick {
+            return;
+        }
+        if !typed.is_empty() && s.past.last() != Some(&typed) {
+            s.past.push(typed.clone());
+        }
+        if self.focus.as_deref() != Some(id) {
+            if s.draft.is_empty() {
+                s.draft = typed;
+            }
+        } else if self.edit.is_empty() && self.hold.is_empty() && !self.making {
+            self.edit.set(&typed);
+            self.hold = hold;
+            self.fold();
+            self.flash(None);
+            self.arrange(false);
+        }
     }
 
     // ── Quick commands ──
@@ -1317,20 +1392,36 @@ impl App {
         }
         out
     }
-    fn quick(&mut self, i: usize) {
+    /// Sends it, or only puts it into the text field to change it first.
+    fn quick(&mut self, i: usize, put: bool) {
         let (Some(q), Some(id)) = (self.cfg.quick.get(i).cloned(), self.focus.clone()) else { return };
         let Some(s) = self.focused().filter(|s| !s.raw() && !q.text.trim().is_empty()) else { return };
+        let written = self.edit.text.trim().to_string();
         if s.asks() {
             return self.say(T::answer_first, 4.0);
         }
         self.card = None;
         let text = q.text.trim();
-        if !q.send {
+        if let Some((a, b)) = text.split_once(config::SLOT) {
+            if !q.send || put || written.is_empty() {
+                // The caret waits where the own words belong.
+                self.edit.set(&format!("{a}{written}{b}"));
+                self.edit.go(a.len() + written.len(), false);
+                return self.typed();
+            }
+            let (text, hold) = (format!("{a}{written}{b}"), std::mem::take(&mut self.hold));
+            self.going.retain(|g| g.id != id);
+            self.deliver(&id, &text, &text, &hold, false);
+            self.edit.set("");
+            self.fold();
+            self.arrange(false);
+        } else if !q.send || put {
             let gap = self.edit.text[..self.edit.at].chars().next_back().is_some_and(|c| !c.is_whitespace());
             self.edit.insert(&if gap { format!(" {text}") } else { text.into() });
             return self.typed();
+        } else {
+            self.deliver(&id, text, text, &[], true);
         }
-        self.deliver(&id, text, text, &[]);
         self.play(Sound::Sent);
         self.flash(None);
         self.light.flare(1.1, self.now, 0.8);
@@ -1393,7 +1484,7 @@ impl App {
                 g.text.clone()
             }
         };
-        self.deliver(&g.id, &g.text, &new, &g.hold);
+        self.deliver(&g.id, &g.text, &new, &g.hold, false);
         self.play(Sound::Sent);
         if !here {
             return self.sessions[i].draft.clear();
@@ -1752,7 +1843,7 @@ impl App {
         let same = s.screen.cols == w && s.screen.rows == h && !s.fresh;
         let mut n = if same { s.screen.clone() } else { Screen::new(w, h) };
         n.feed(&bytes, false);
-        if s.slash > 0 && now - self.slashed > 0.5 && n.input_box().is_some() {
+        if s.slash > 0 && now - self.slashed > 0.5 && n.input_box().is_some_and(|b| b.text.is_empty()) {
             s.slash = 0;
         }
         let raw = s.raw();
@@ -1760,12 +1851,8 @@ impl App {
         if same {
             shift = n.follow(&s.screen, now as f32, words && calm && !raw);
         }
-        let found = if raw { None } else { n.input_box() };
-        let end = match found {
-            _ if raw => h,
-            Some(b) => b.0,
-            None => n.last_row(),
-        };
+        let back = s.look(&n, now);
+        let end = if raw { h } else { s.end_of(&n).unwrap_or(n.last_row()) };
         // One or two blank lines above the hidden box are only air. More of them belong to the layout of the
         // agent: cutting those would make everything jump whenever its status line comes and goes.
         let blank = |r: usize| n.row(r).iter().all(|c| c.c == ' ');
@@ -1785,14 +1872,17 @@ impl App {
         let asked = s.question.clone();
         s.read();
         let mut again = asked != s.question;
-        if let Some((a, b)) = found {
-            if b - a != s.hide && calm {
-                s.hide = b - a;
+        if let Some(b) = s.screen.input_box().filter(|b| !raw && b.text.is_empty()) {
+            if b.to - b.from != s.hide && calm {
+                s.hide = b.to - b.from;
                 again = true;
             }
         }
         again |= raw != (self.field_o.t < 0.5) && self.focus.as_deref() == Some(s.id());
         let had = !s.shots.is_empty();
+        if let Some(t) = back {
+            self.fetched(&id, t);
+        }
         let new = self.find_shots(i);
         for p in new {
             self.want_picture(&p);
@@ -1865,10 +1955,25 @@ impl App {
     pub fn act(&mut self, a: Act, x: f32, y: f32) {
         match a {
             Act::Nothing | Act::Field | Act::Divider(_) | Act::Lever(_) | Act::Side | Act::Shade(_) | Act::Full(_) => {}
-            Act::Quick(i) => self.quick(i),
+            // The second click of a double click would send it twice.
+            Act::Quick(_) if self.clicked.3 > 1 => {}
+            Act::Quick(i) => {
+                self.peek = false;
+                self.quick(i, self.mods.shift_key())
+            }
             Act::QuickPage => {
                 self.open(Card::Settings);
                 self.set(Act::Tab(Tab::Quick));
+            }
+            Act::KeepQuick => {
+                let text = self.edit.text.trim().to_string();
+                let i = self.cfg.quick.iter().position(|q| q.text.trim() == text).unwrap_or_else(|| {
+                    self.cfg.quick.push(Quick { text, ..Default::default() });
+                    self.cfg.quick.len() - 1
+                });
+                self.quick_changed();
+                self.quick_page_of(i);
+                self.edit_field(Field::Button);
             }
             Act::OwnWords => self.own_words(),
             Act::Body(id) | Act::Head(id) => self.focus_on_and_place(&id),
@@ -1980,7 +2085,7 @@ impl App {
                     self.sessions[i].direct = !self.sessions[i].direct;
                     self.sessions[i].fresh = true;
                     let s = &mut self.sessions[i];
-                    s.end = if s.direct { s.screen.rows } else { s.screen.input_box().map_or(s.screen.last_row(), |b| b.0) };
+                    s.end = if s.direct { s.screen.rows } else { s.end_of(&s.screen).unwrap_or(s.screen.last_row()) };
                 }
                 self.arrange(false);
             }
@@ -2148,6 +2253,29 @@ impl App {
                 self.edit.go(at, true);
                 self.fold();
             }
+            Drag::Quick { i, by } => {
+                let (mut i, by) = (*i, *by);
+                let left = (x - by).max(0.0);
+                // It takes the place of a neighbour once it covers half of it.
+                loop {
+                    let half = |j: usize| self.pills.get(j).map(|p| p.0 + p.1 * 0.5);
+                    let to = match (half(i + 1), i.checked_sub(1).and_then(half)) {
+                        (Some(m), _) if left + self.pills[i].1 > m => i + 1,
+                        (_, Some(m)) if left < m => i - 1,
+                        _ => break,
+                    };
+                    self.cfg.quick.swap(i, to);
+                    self.pill_x.swap(i, to);
+                    self.fold();
+                    i = to;
+                    if i >= self.pills.len() {
+                        self.drag = Drag::None;
+                        return;
+                    }
+                }
+                self.pill_x[i].snap(left);
+                self.drag = Drag::Quick { i, by };
+            }
             Drag::Slide(s) => self.slide_to(*s, x),
             Drag::Lever => self.lever.pull(x),
             Drag::Input => {
@@ -2165,6 +2293,9 @@ impl App {
             Act::Small(id) => self.lift(id, true, x, y),
             Act::Head(id) => self.lift(id, false, x, y),
             Act::Body(id) if right => self.lift(id, false, x, y),
+            Act::Quick(i) if !right && i < self.pills.len() => {
+                self.drag = Drag::Quick { i, by: x - self.pills[i].0 };
+            }
             Act::Shot(path) if !right => {
                 let k = |v| Spring::px(v, 420.0, 0.9);
                 self.ghost = Some(Ghost { id: None, path: Some(path.clone()), x: k(x), y: k(y) });
@@ -2329,6 +2460,7 @@ impl App {
                     let id = match act {
                         Act::Small(id) | Act::Head(id) | Act::Body(id) | Act::Mark(id) => id,
                         Act::Voice => return self.open(Card::Voice),
+                        Act::Quick(i) => return self.quick_page_of(i),
                         _ => return,
                     };
                     self.open(Card::Menu { id, x, y });
@@ -2378,6 +2510,10 @@ impl App {
                     }
                 }
                 self.copy_selected();
+            }
+            Drag::Quick { .. } => {
+                self.fold();
+                self.cfg.save();
             }
             Drag::Slide(s) => self.slid(s),
             Drag::Shade(_) => self.cfg.save(),
@@ -2572,7 +2708,7 @@ impl App {
             }
         }
         let Some(f) = self.focused() else { return };
-        let (raw, asks, menu) = (f.raw(), f.asks(), f.screen.input_box().is_none() && f.pane.agent_status != Status::Working);
+        let (raw, asks, menu) = (f.raw(), f.asks(), f.end_of(&f.screen).is_none() && f.pane.agent_status != Status::Working);
         if ctrl && letter == Some('v') && (shift || !raw) {
             return self.paste();
         }
@@ -2603,6 +2739,10 @@ impl App {
 
     fn typing(&mut self, b: &[u8]) {
         self.revive();
+        let now = self.now;
+        if let Some(s) = self.focused_mut().filter(|_| b == [0x1b] || b == [3]) {
+            s.stopped = now;
+        }
         if let Some(l) = self.focused_mut().and_then(|s| s.live.as_mut()) {
             l.keys(b);
         }
@@ -2621,7 +2761,7 @@ impl App {
         let Key::Named(n) = key else {
             if ctrl {
                 if let Some(d) = digit.filter(|d| *d > 0 && !shift && (*d as usize) <= self.cfg.quick.len()) {
-                    return self.quick(d as usize - 1);
+                    return self.quick(d as usize - 1, false);
                 }
                 match letter {
                     Some('a') => self.edit.all(),
@@ -2643,7 +2783,7 @@ impl App {
                     return self.answer(&id, d);
                 }
             }
-            if empty && text == Some("/") && self.focused().is_some_and(|s| s.screen.input_box().is_some() && s.live.is_some()) {
+            if empty && text == Some("/") && self.focused().is_some_and(|s| s.screen.input_box().is_some_and(|b| b.text.is_empty()) && s.live.is_some()) {
                 self.slashed = self.now;
                 if let Some(s) = self.focused_mut() {
                     s.slash = 1;
@@ -2768,7 +2908,11 @@ impl App {
         if self.now > 9000.0 {
             // The birth times of words are short numbers, so the clock starts over now and then.
             self.epoch = Instant::now();
+            let gone = self.now;
             for s in &mut self.sessions {
+                s.stopped -= gone;
+                s.left.iter_mut().for_each(|l| l.since -= gone);
+                s.given.iter_mut().for_each(|g| g.at -= gone);
                 s.screen.cells.iter_mut().chain(&mut s.small.cells).for_each(|c| c.born = term::OLD);
             }
             let gone = std::mem::replace(&mut self.now, 0.0);
@@ -2800,6 +2944,10 @@ impl App {
         self.sessions.retain(|s| !s.gone || s.o.x > 0.01);
         m |= self.tools.step(big) | self.field.step(big) | self.field_o.step(big) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(big) | self.place.step(big) | self.place_o.step(big);
         m |= self.card_scroll.step(dt);
+        let held = if let Drag::Quick { i, .. } = self.drag { Some(i) } else { None };
+        for (_, x) in self.pill_x.iter_mut().enumerate().filter(|p| Some(p.0) != held) {
+            m |= x.step(big);
+        }
         self.rest_light();
         m |= self.light.step(self.now, dt);
         let asking = self.ask_id.as_ref().and_then(|i| self.session(i)).map(|s| s.r.goal());
@@ -2846,6 +2994,7 @@ impl App {
         if self.note.as_ref().is_some_and(|n| n.1 < self.now) {
             self.note = None;
         }
+        self.fetch();
         let now = self.now;
         let sure: Vec<String> = self.ended.iter().filter(|e| e.1 <= now).map(|e| e.0.clone()).collect();
         self.ended.retain(|e| e.1 > now);
@@ -2890,6 +3039,8 @@ impl App {
             Next::Now
         } else if wanders || (open && (self.lever.alive() || self.lever.waits())) || making || talking || !self.going.is_empty() || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
             Next::In(1.0 / 30.0)
+        } else if self.window_focus && self.focused().is_some_and(|s| s.left.as_ref().is_some_and(|l| !l.stuck())) {
+            Next::In(0.1)
         } else if self.note.is_some() || self.ready || !self.ended.is_empty() || !self.asked.is_empty() {
             Next::In(0.3)
         } else if self.window_focus && (self.field_o.x > 0.5 || self.form.at.is_some()) {
