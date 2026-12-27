@@ -86,9 +86,11 @@ footer a:hover { color: var(--bright); }
 .noscript { padding: 0 var(--side) 48px; position: relative; }
 
 /* Without the room: a plain page with a still picture. */
-html:not(.room) main { background: url(/img/still.webp) center top / cover no-repeat; }
 html:not(.room) .pin { max-width: 760px; margin: auto; padding: 72px 24px; }
-html:not(.room) .hero .pin { padding-top: 58vh; }
+html:not(.room) .hero { position: relative; }
+html:not(.room) .hero::before { content: ""; position: absolute; inset: 0; background: url(/img/still.webp) center top / cover no-repeat; -webkit-mask: linear-gradient(#000 50%, rgba(0, 0, 0, .12) 78%, transparent); mask: linear-gradient(#000 50%, rgba(0, 0, 0, .12) 78%, transparent); }
+html:not(.room) .hero .pin { position: relative; min-height: 100svh; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; text-align: center; padding-bottom: 6svh; }
+html:not(.room) .hero .words { width: 100%; }
 
 /* Upright: the window stands above, the words below it. */
 @media (max-aspect-ratio: 1/1) {
@@ -106,4 +108,5 @@ html:not(.room) .hero .pin { padding-top: 58vh; }
 	li .command code { font-size: 14px; }
 	.copy { min-width: 84px; padding: 0 18px; }
 }
+@media (max-aspect-ratio: 1/1) { html:not(.room) .hero::before { inset: 96px 0 auto; height: 72vw; background-size: 118% auto; -webkit-mask: linear-gradient(transparent, #000 14%, #000 50%, transparent 92%); mask: linear-gradient(transparent, #000 14%, #000 50%, transparent 92%); } }
 @media (prefers-reduced-motion: reduce) { #room, .copy { transition: none; } }
