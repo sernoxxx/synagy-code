@@ -1,7 +1,7 @@
 //! Drawing. Everything is painted anew for each frame, and every painted button notes where it can be hit.
 
 use crate::app::*;
-use crate::gfx::{fade, mix, rgb, Rgba};
+use crate::gfx::{fade, mix, rgb, Rgba, Shine};
 use crate::herdr::Status;
 use crate::icons;
 use crate::lang::{Lang, T};
@@ -77,6 +77,30 @@ impl App {
     pub fn icon(&mut self, cx: f32, cy: f32, path: &'static str, size: f32, line: f32, c: Rgba) {
         self.t.icon(&self.g, &mut self.b, cx, cy, path, size, line, c);
     }
+    /// How far the glass is there: 1 on, 0 off, and in between while it is switched.
+    pub fn glassy(&self) -> f32 {
+        self.glass_o.x.clamp(0.0, 1.0)
+    }
+    /// A plate of glass, darker for what has to be read well. `over` is how far the mouse lights it up.
+    pub fn plate(&mut self, r: Rect, radius: f32, dark: f32, over: f32) {
+        let (g, k, alpha) = (&self.cfg.glass, self.glassy(), self.b.alpha);
+        if k == 0.0 {
+            return;
+        }
+        self.b.alpha = alpha * k;
+        let tint = theme::smoke((dark + 0.7 * g.tint).min(0.97) * (1.0 - 0.1 * over));
+        let shine = mix(rgb(0xffffff, 1.0), theme::glow(0xbfd8ff, 1.0), 0.5);
+        self.b.halo(r, radius, 18.0, theme::shade(0.5), -1.0, 0.0);
+        self.b.glass(r, radius, tint, shine, 60.0 * g.bend, 1.0 + 0.6 * over);
+        self.b.alpha = alpha;
+    }
+    /// The body of something: glass, or a plain surface with a line around it.
+    pub fn body(&mut self, r: Rect, radius: f32, dark: f32, plain: Rgba, line: f32) {
+        if self.glassy() < 1.0 {
+            self.b.framed(r, radius, plain, veil(line), 1.0);
+        }
+        self.plate(r, radius, dark, 0.0);
+    }
     pub fn hot(&mut self, r: Rect, act: Act) {
         let r = r.cut(&self.b.clip);
         if r.w > 0.0 && r.h > 0.0 {
@@ -106,6 +130,11 @@ impl App {
     pub fn paint(&mut self) {
         self.b.start(self.w, self.h, self.scale);
         self.hits.clear();
+        let (glass, there) = (self.cfg.glass.clone(), self.glassy());
+        if there > 0.0 {
+            self.b.backdrop(Rect::new(0.0, 0.0, self.w, self.h), theme::back(), theme::glow(0x1e62ff, glass.backdrop * there), theme::glow(0x7fb0ff, 1.0), self.flow);
+            self.b.cut(glass.blur);
+        }
         self.numbers = self.sessions.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
         self.place_model();
         let mut ss = std::mem::take(&mut self.sessions);
@@ -134,6 +163,10 @@ impl App {
         if self.sessions.is_empty() {
             self.nothing();
         }
+        if there > 0.0 && (self.card.is_some() || self.view.is_some() || self.ghost.is_some() || self.note.is_some()) {
+            // Text lies behind what comes now, so it is blurred at least enough to read on top of it.
+            self.b.cut(glass.blur.max(0.5));
+        }
         self.paint_card();
         self.paint_view();
         self.paint_ghost();
@@ -141,7 +174,7 @@ impl App {
             let n = self.t.fit(&self.b, &n, self.w - 80.0, 15.0, 600);
             let w = self.t.width(&self.b, &n, 15.0, 600) + 36.0;
             let r = Rect::new((self.stage.w - w).max(24.0) / 2.0, 16.0, w, 40.0);
-            self.b.framed(r, 20.0, ground(0x16181f, 0.97), veil(0.12), 1.0);
+            self.body(r, 20.0, 0.4, ground(0x16181f, 0.97), 0.12);
             self.txt(r.x + 18.0, r.cy(), &n, 15.0, 600, t1());
         }
         let (x, y) = self.mouse;
@@ -150,7 +183,8 @@ impl App {
             self.hover = h;
             self.awake = true;
         }
-        self.g.draw(&self.b, (self.w * self.scale).round() as u32, (self.h * self.scale).round() as u32, theme::back());
+        let shine = Shine { lamp: (self.lamp.0.x, self.lamp.1.x), light: glass.shine };
+        self.g.draw(&self.b, (self.w * self.scale).round() as u32, (self.h * self.scale).round() as u32, theme::back(), shine);
     }
 
     fn nothing(&mut self) {
@@ -178,7 +212,8 @@ impl App {
             let k = if held { 1.0 } else { self.warm(&act) };
             let line = mix(ground(0x1f1f24, 1.0), theme::glow(0x4d97ff, 1.0), k);
             let r = if d.across { Rect::new(d.at.x - 0.5, d.at.y, 1.0 + k, d.at.h) } else { Rect::new(d.at.x, d.at.y - 0.5, d.at.w, 1.0 + k) };
-            self.b.boxed(r, 0.0, line);
+            // Between plates of glass the gap is enough until the mouse is there.
+            self.b.boxed(r, 0.0, fade(line, 1.0 - self.glassy() * (1.0 - k)));
             let hit = if d.across { Rect::new(d.at.x - 6.0, d.at.y, 13.0, d.at.h) } else { Rect::new(d.at.x, d.at.y - 6.0, d.at.w, 13.0) };
             self.hot(hit, act);
         }
@@ -240,8 +275,20 @@ impl App {
         let head = if s.role == Role::Small { Act::Small(id.clone()) } else { Act::Head(id.clone()) };
         let over = self.warm(&body).max(self.warm(&head));
         let asking = self.ask_id.as_deref() == Some(&id);
-        if m > 0.01 {
-            self.b.alpha = o * m;
+        let glassy = self.glassy();
+        if glassy > 0.0 {
+            // The large sessions are plates as well, only darker.
+            self.b.alpha = o;
+            if asking {
+                self.ask.behind(&mut self.b, r, 24.0, self.cfg.glow * m * glassy);
+            }
+            self.plate(r, 24.0, 0.22 + 0.22 * (1.0 - m), over * m);
+            if asking {
+                self.ask.inside(&mut self.b, r, 24.0, self.cfg.glow * m * glassy);
+            }
+        }
+        if glassy < 1.0 && m > 0.01 {
+            self.b.alpha = o * m * (1.0 - glassy);
             if asking {
                 self.ask.behind(&mut self.b, r, 24.0, self.cfg.glow);
                 self.b.boxed(r, 24.0, ground(0x050507, 1.0));
@@ -650,9 +697,15 @@ impl App {
         let glow = self.cfg.glow;
         self.b.alpha = o;
         self.light.behind(&mut self.b, f, 28.0, glow);
-        self.b.boxed(f, 28.0, ground(0x08090d, 0.94));
+        let glassy = self.glassy();
+        if glassy < 1.0 {
+            self.b.boxed(f, 28.0, ground(0x08090d, 0.94));
+        }
+        self.plate(f, 28.0, 0.3, 0.0);
         self.light.inside(&mut self.b, f, 28.0, glow);
-        self.b.framed(f, 28.0, CLEAR, veil(0.09), 1.0);
+        if glassy < 1.0 {
+            self.b.framed(f, 28.0, CLEAR, veil(0.09 * (1.0 - glassy)), 1.0);
+        }
         self.hot(f, Act::Field);
         self.b.clip = f;
         let (x, w) = (f.x, f.w);
@@ -889,7 +942,8 @@ impl App {
             return;
         }
         let round = r.h / 2.0;
-        self.b.boxed(r, round, veil(0.042));
+        self.b.boxed(r, round, veil(0.042 * (1.0 - self.glassy())));
+        self.plate(r, round, 0.22, 0.0);
         self.round(r.right() - 28.0, r.cy(), 44.0, icons::TUNE, 19.0, Act::Settings);
         self.round(r.right() - 72.0, r.cy(), 44.0, icons::PLUS, 19.0, Act::New);
         let tight = r.w < 480.0;
@@ -1125,7 +1179,7 @@ impl App {
         self.b.free(self.w, self.h);
         self.b.alpha = o.clamp(0.0, 1.0);
         self.b.halo(r, 22.0, 34.0, theme::shade(0.8), -1.0, 0.0);
-        self.b.framed(r, 22.0, ground(0x0f1016, 1.0), veil(0.11), 1.0);
+        self.body(r, 22.0, 0.36, ground(0x0f1016, 1.0), 0.11);
         self.b.lit(r, 22.0, r.w / 2.0, r.w * 0.5, 8.0, 1.0, theme::glow(0x78b0ff, 0.6 * self.cfg.glow), theme::glow(0x78b0ff, 0.3 * self.cfg.glow), 0.5, 0.8);
         self.hot(r, Act::Nothing);
         self.b.clip = r.inset(1.0);
@@ -1315,7 +1369,7 @@ impl App {
         let (nw, aw, bw) = (self.t.width(&self.b, &name, 15.0, 420), self.t.width(&self.b, a, 15.0, 600) + 28.0, self.t.width(&self.b, b, 15.0, 600) + 28.0);
         let w = 20.0 + nw + 14.0 + aw + bw + 44.0;
         let bar = Rect::new((self.w - w) / 2.0, self.h - 72.0, w, 48.0);
-        self.b.framed(bar, 24.0, ground(0x18181c, 0.94), veil(0.09), 1.0);
+        self.body(bar, 24.0, 0.3, ground(0x18181c, 0.94), 0.09);
         self.hot(bar, Act::Nothing);
         self.txt(bar.x + 20.0, bar.cy(), &name, 15.0, 420, t2());
         let mut x = bar.x + 34.0 + nw;
@@ -1344,7 +1398,7 @@ impl App {
             let w = self.t.width(&self.b, &name, 15.0, 650) + if logo.is_some() { 61.0 } else { 36.0 };
             let r = Rect::new(x - w / 2.0, y - 22.0, w, 44.0);
             self.b.halo(r, 22.0, 20.0, theme::shade(0.7), -1.0, 0.0);
-            self.b.framed(r, 22.0, ground(0x24242a, 0.96), veil(0.12), 1.0);
+            self.body(r, 22.0, 0.3, ground(0x24242a, 0.96), 0.12);
             let mut tx = r.x + 18.0;
             if let Some(l) = logo {
                 self.icon(tx + 7.5, r.cy(), l, 15.0, 0.0, t1());

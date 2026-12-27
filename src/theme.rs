@@ -121,6 +121,13 @@ pub fn card(over: f32) -> Rgba {
         None => veil(0.042 + 0.03 * over),
     }
 }
+/// What glass is tinted with: smoke, or the colour that was picked for cards.
+pub fn smoke(a: f32) -> Rgba {
+    match THEME.with_borrow(|t| t.card) {
+        Some(c) => rgb(c, a),
+        None => ground(0x06070a, a),
+    }
+}
 /// A tone of the light: `c` is the blue of the design.
 pub fn glow(c: u32, a: f32) -> Rgba {
     THEME.with_borrow_mut(|t| {

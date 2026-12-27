@@ -104,6 +104,7 @@ pub enum Act {
     Paint(Hue, Option<u32>),
     Terminal(usize),
     Plain,
+    PlainGlass,
     /// German or not.
     Language(bool),
     Toggle(Toggle),
@@ -271,6 +272,10 @@ pub struct App {
     pub warm: HashMap<u64, Spring>,
     pub slide: HashMap<u64, (Spring, Spring)>,
     pub lever: Lever,
+    /// The light over the glass follows the mouse, and the one behind it wanders by itself.
+    pub lamp: (Spring, Spring),
+    pub glass_o: Spring,
+    pub flow: f32,
     /// When a card was last scrolled.
     rolled: f64,
     pub mouse: (f32, f32),
@@ -351,6 +356,7 @@ impl App {
         update::watch(send.clone());
         let agents = (0..AGENTS.len()).filter(|&i| config::find(AGENTS[i].1).is_some()).collect();
         let lang = lang::pick(&cfg.language);
+        let glass_o = Spring::unit(cfg.glass.on as u8 as f32, 150.0, 1.0);
         let mut app = Self {
             g,
             t: Text::new(),
@@ -397,6 +403,9 @@ impl App {
             warm: HashMap::new(),
             slide: HashMap::new(),
             lever: Lever::new(),
+            lamp: (Spring::px(400.0, 90.0, 0.9), Spring::px(-60.0, 90.0, 0.9)),
+            flow: 0.0,
+            glass_o,
             rolled: 0.0,
             mouse: (-1.0, -1.0),
             mods: ModifiersState::empty(),
@@ -840,6 +849,10 @@ impl App {
         if w >= 1000.0 { (w * 0.3).min(420.0).round() } else if w >= 560.0 { 150.0 } else { 84.0 }
     }
 
+    /// Where a large session lies in its share of the stage.
+    fn on_stage(&self, r: Rect) -> Rect {
+        if self.cfg.glass.on { r.inset(G / 2.0) } else { r }
+    }
     pub fn arrange(&mut self, snap: bool) {
         let (w, h) = (self.w, self.h);
         let small = self.small();
@@ -852,16 +865,21 @@ impl App {
         } else {
             Rect::new(0.0, 0.0, w - self.side - G, h)
         };
+        if self.cfg.glass.on && !narrow {
+            // Plates of glass keep the same gap everywhere, so half of it goes around the stage and half around each.
+            let s = self.stage;
+            self.stage = Rect::new(G / 2.0, G / 2.0, s.w - G, if small.is_empty() { s.h } else { s.h - G });
+        }
         let mut place: HashMap<String, (Rect, Role)> = HashMap::new();
         self.dividers.clear();
         if narrow {
             if let Some(f) = &self.focus {
-                place.insert(f.clone(), (self.stage, Role::Big));
+                place.insert(f.clone(), (self.on_stage(self.stage), Role::Big));
             }
         } else if let Some(t) = &self.tree {
             let mut o = HashMap::new();
             t.place(self.stage, &mut o, &mut self.dividers, &mut vec![]);
-            place.extend(o.into_iter().map(|(k, r)| (k, (r, Role::Big))));
+            place.extend(o.into_iter().map(|(k, r)| (k, (self.on_stage(r), Role::Big))));
         }
         if !narrow && !small.is_empty() {
             let n = small.len();
@@ -873,7 +891,7 @@ impl App {
             let cw = (self.side - (cols - 1) as f32 * G) / cols as f32;
             for (k, id) in small.iter().enumerate() {
                 let alone = cols > 1 && k == n - 1 && n % 2 == 1;
-                let r = Rect::new(self.stage.w + (k % cols) as f32 * (cw + G), G + (k / cols) as f32 * (ch + G), if alone { self.side } else { cw }, ch);
+                let r = Rect::new(w - self.side - G + (k % cols) as f32 * (cw + G), G + (k / cols) as f32 * (ch + G), if alone { self.side } else { cw }, ch);
                 place.insert(id.clone(), (r, Role::Small));
             }
         }
@@ -1809,7 +1827,7 @@ impl App {
                     let tree = self.tree.clone().map_or(tree::leaf(&id), |n| n.dropped(&id, t.0.as_deref(), t.1));
                     tree.place(self.stage, &mut o, &mut vec![], &mut vec![]);
                     if let Some(r) = o.get(&id) {
-                        let r = Rect::new(r.x + 8.0, r.y + G, r.w - 16.0, r.h - 2.0 * G);
+                        let r = if self.cfg.glass.on { self.on_stage(*r) } else { Rect::new(r.x + 8.0, r.y + G, r.w - 16.0, r.h - 2.0 * G) };
                         if self.place_o.x < 0.03 { self.place.snap(r) } else { self.place.to(r) }
                     }
                 }
@@ -2035,7 +2053,7 @@ impl App {
                         self.arrange(false);
                         self.save();
                     }
-                    None if !small && x > self.stage.w => {
+                    None if !small && x > self.stage.right() => {
                         self.away(&id);
                         self.arrange(false);
                     }
@@ -2477,6 +2495,17 @@ impl App {
             self.use_model(&id, None, Some(effort));
         }
         m |= self.lever.step(dt, self.cfg.motion.strength);
+        let wanders = self.cfg.glass.on && self.cfg.glass.wander && self.cfg.glass.backdrop > 0.0 && self.window_focus && dt.is_finite();
+        self.glass_o.t = self.cfg.glass.on as u8 as f32;
+        m |= self.glass_o.step(dt);
+        if self.cfg.glass.on {
+            // Without a mouse the light hangs over the upper edge.
+            (self.lamp.0.t, self.lamp.1.t) = if self.mouse.0 < 0.0 { (self.w * 0.3, -60.0) } else { self.mouse };
+            m |= self.lamp.0.step(dt) | self.lamp.1.step(dt);
+            if wanders {
+                self.flow += dt;
+            }
+        }
         for s in self.slide.values_mut() {
             m |= s.0.step(dt) | s.1.step(dt);
         }
@@ -2517,7 +2546,7 @@ impl App {
         let making = self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()));
         if self.moving {
             Next::Now
-        } else if (open && (self.lever.alive() || self.lever.waits())) || making || talking || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
+        } else if wanders || (open && (self.lever.alive() || self.lever.waits())) || making || talking || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
             Next::In(1.0 / 30.0)
         } else if self.note.is_some() || self.ready {
             Next::In(0.3)

@@ -55,6 +55,30 @@ impl Motion {
     }
 }
 
+/// All values run from 0 to 1.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glass {
+    pub on: bool,
+    /// How blurred things are behind it.
+    pub blur: f32,
+    /// How far its edge bends them.
+    pub bend: f32,
+    /// How dark it is.
+    pub tint: f32,
+    /// How strongly it shines where the mouse is.
+    pub shine: f32,
+    /// The light behind it: how bright, and whether it wanders.
+    pub backdrop: f32,
+    pub wander: bool,
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Self { on: true, blur: 0.15, bend: 0.6, tint: 0.5, shine: 0.7, backdrop: 0.5, wander: true }
+    }
+}
+
 /// An agent that the user added.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,6 +119,7 @@ pub struct Config {
     pub hidden_agents: Vec<String>,
     pub colors: Colors,
     pub motion: Motion,
+    pub glass: Glass,
     pub agents: Vec<Own>,
 }
 
@@ -115,6 +140,7 @@ impl Default for Config {
             openrouter_voice_model: "openai/gpt-transcribe".into(),
             colors: Colors::default(),
             motion: Motion::default(),
+            glass: Glass::default(),
             agents: vec![],
             hidden_agents: vec![],
         }
@@ -206,11 +232,12 @@ mod tests {
     #[test]
     fn an_older_file_still_works_and_everything_comes_back() {
         let mut c: Config = toml::from_str("language = \"\"\nglow = 0.55\ntext = 13.0\nhidden_limits = [\"Codex\"]").unwrap();
-        assert!(c.copy_on_select && c.motion.windows && c.colors.agents && c.agents.is_empty());
+        assert!(c.copy_on_select && c.motion.windows && c.colors.agents && c.agents.is_empty() && c.glass == Glass::default());
+        c.glass.bend = 0.9;
         c.colors.agent.insert("claude".into(), "#112233".into());
         c.agents.push(Own { name: "GLM \"5\"".into(), command: "A=1 claude --x 'y'".into(), ..Default::default() });
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
-        assert!(back.agents == c.agents && back.colors.agent == c.colors.agent && back.hidden_limits == c.hidden_limits && back.glow == c.glow);
+        assert!(back.agents == c.agents && back.colors.agent == c.colors.agent && back.hidden_limits == c.hidden_limits && back.glow == c.glow && back.glass == c.glass);
     }
 
     #[test]

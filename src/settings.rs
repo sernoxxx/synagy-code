@@ -17,14 +17,16 @@ use winit::keyboard::{Key, NamedKey};
 pub enum Tab {
     General,
     Look,
+    Glass,
     Motion,
     Agents,
     Limits,
     Voice,
 }
-const TABS: [(Tab, T, &str); 6] = [
+const TABS: [(Tab, T, &str); 7] = [
     (Tab::General, T::general, icons::TUNE),
     (Tab::Look, T::looks, icons::DROP),
+    (Tab::Glass, T::glass, icons::GLASS),
     (Tab::Motion, T::motion, icons::WAVE),
     (Tab::Agents, T::agents, icons::TERMINAL),
     (Tab::Limits, T::limits_tab, icons::GAUGE),
@@ -64,6 +66,11 @@ pub enum Slide {
     Size,
     Speed,
     Strength,
+    Blur,
+    Bend,
+    Tint,
+    Shine,
+    Backdrop,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -74,6 +81,8 @@ pub enum Toggle {
     Field,
     Hover,
     AgentColors,
+    Glass,
+    Wander,
 }
 
 pub struct Form {
@@ -269,6 +278,10 @@ impl App {
                 self.cfg.colors = config::Colors { agents, agent, ..Default::default() };
                 self.changed();
             }
+            Act::PlainGlass => {
+                self.cfg.glass = config::Glass::default();
+                self.changed();
+            }
             Act::Language(de) => {
                 self.cfg.language = if de { "de" } else { "en" }.into();
                 self.changed();
@@ -283,9 +296,15 @@ impl App {
                     Toggle::Field => &mut m.field,
                     Toggle::Hover => &mut m.hover,
                     Toggle::AgentColors => &mut self.cfg.colors.agents,
+                    Toggle::Glass => &mut self.cfg.glass.on,
+                    Toggle::Wander => &mut self.cfg.glass.wander,
                 };
                 *b = !*b;
                 self.changed();
+                if t == Toggle::Glass {
+                    // Plates need a gap around them.
+                    self.arrange(false);
+                }
             }
             Act::Subscribe(id) => self.subscribe(id),
             Act::Offer(i) => {
@@ -355,12 +374,17 @@ impl App {
     pub fn slide_to(&mut self, s: Slide, x: f32) {
         let Some(r) = self.form.tracks.iter().find(|t| t.0 == s).map(|t| t.1) else { return };
         let t = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
-        let m = &mut self.cfg.motion;
+        let (m, g) = (&mut self.cfg.motion, &mut self.cfg.glass);
         let (v, to) = match s {
             Slide::Glow => (&mut self.cfg.glow, step(t, 0.05)),
             Slide::Size => (&mut self.cfg.text, (10.0 + t * 10.0).round()),
             Slide::Speed => (&mut m.speed, speed_at(t)),
             Slide::Strength => (&mut m.strength, step(t * 2.0, 0.05)),
+            Slide::Blur => (&mut g.blur, step(t, 0.05)),
+            Slide::Bend => (&mut g.bend, step(t, 0.05)),
+            Slide::Tint => (&mut g.tint, step(t, 0.05)),
+            Slide::Shine => (&mut g.shine, step(t, 0.05)),
+            Slide::Backdrop => (&mut g.backdrop, step(t, 0.05)),
         };
         if *v != to {
             *v = to;
@@ -377,12 +401,17 @@ impl App {
     }
     fn slide_value(&self, s: Slide) -> (f32, String) {
         let percent = |v: f32| format!("{} %", (v * 100.0).round());
-        let m = &self.cfg.motion;
+        let (m, g) = (&self.cfg.motion, &self.cfg.glass);
         match s {
             Slide::Glow => (self.cfg.glow, percent(self.cfg.glow)),
             Slide::Size => ((self.cfg.text - 10.0) / 10.0, format!("{}", self.cfg.text)),
             Slide::Speed => ((m.speed / 0.5).max(1.0).log(4.0), percent(m.speed)),
             Slide::Strength => (m.strength / 2.0, percent(m.strength)),
+            Slide::Blur => (g.blur, percent(g.blur)),
+            Slide::Bend => (g.bend, percent(g.bend)),
+            Slide::Tint => (g.tint, percent(g.tint)),
+            Slide::Shine => (g.shine, percent(g.shine)),
+            Slide::Backdrop => (g.backdrop, percent(g.backdrop)),
         }
     }
 
@@ -555,6 +584,14 @@ impl App {
                 v.push(item(icons::RESET, l.t(T::plain), Act::Plain));
                 v
             }
+            (None, Tab::Glass) => {
+                let mut v = vec![self.toggle_row(T::glass_on, self.cfg.glass.on, Toggle::Glass)];
+                if self.cfg.glass.on {
+                    v.extend([(T::glass_bend, Slide::Bend), (T::glass_blur, Slide::Blur), (T::glass_tint, Slide::Tint), (T::glass_shine, Slide::Shine)].map(|(t, s)| self.slider(t, s)));
+                    v.extend([Row::Title(String::new()), self.slider(T::glass_back, Slide::Backdrop), self.toggle_row(T::glass_wander, self.cfg.glass.wander, Toggle::Wander), Row::Title(String::new()), item(icons::RESET, l.t(T::glass_plain), Act::PlainGlass)]);
+                }
+                v
+            }
             (None, Tab::Motion) => vec![
                 self.slider(T::speed, Slide::Speed),
                 self.slider(T::strength, Slide::Strength),
@@ -660,7 +697,7 @@ impl App {
         // It opens out of its middle.
         let body = r.inset((1.0 - o) * 22.0 * self.cfg.motion.strength.min(1.5));
         self.b.halo(body, 24.0, 44.0, theme::shade(0.85), -1.0, 0.0);
-        self.b.framed(body, 24.0, ground(0x0f1016, 1.0), veil(0.11), 1.0);
+        self.body(body, 24.0, 0.36, ground(0x0f1016, 1.0), 0.11);
         self.hot(r, Act::Nothing);
 
         let nav = if tight { 60.0 } else { 196.0 };

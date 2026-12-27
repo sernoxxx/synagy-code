@@ -89,6 +89,15 @@ cards = ""
 terminal = "Synagy"    # or Catppuccin, Dracula, Gruvbox, Nord, Solarized, Tokyo Night
 agents = true          # a colour for every agent
 
+[glass]                # liquid glass, all values 0 to 1
+on = true              # off gives plain black surfaces
+bend = 0.6             # how far the edges bend what lies behind them
+blur = 0.15
+tint = 0.5             # how dark it is
+shine = 0.7            # the light on the edges that follows the mouse
+backdrop = 0.5         # the light behind the glass, in your accent colour
+wander = true          # that light moves slowly
+
 [colors.agent]
 claude = "#d97757"
 

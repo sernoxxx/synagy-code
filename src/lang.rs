@@ -87,6 +87,15 @@ words! {
     month: "Month", "Monat";
     tools: "Tools", "Tools";
     glow: "Light", "Leuchten";
+    glass: "Glass", "Glas";
+    glass_on: "Liquid glass", "Liquid Glass";
+    glass_blur: "Blur", "Unschärfe";
+    glass_bend: "Refraction", "Lichtbrechung";
+    glass_tint: "Tint", "Tönung";
+    glass_shine: "Shine", "Glanz";
+    glass_back: "Light behind it", "Licht dahinter";
+    glass_wander: "The light moves slowly", "Das Licht zieht langsam";
+    glass_plain: "Reset the glass", "Glas zurücksetzen";
     glow_words: "New text lights up", "Neuer Text leuchtet";
     size: "Text size", "Schrift";
     new_in: "New session in", "Neue Session in";
