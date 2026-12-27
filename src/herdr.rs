@@ -84,6 +84,8 @@ pub enum Msg {
     /// A frame of a live terminal: pane, generation, size, whole screen, bytes.
     Frame(String, u64, usize, usize, bool, Vec<u8>),
     Ended(String, u64),
+    /// Everything that agents have running, by session.
+    Runs(Vec<(String, Vec<crate::runs::Run>)>),
     Limits(crate::limits::Source, Result<Vec<crate::limits::Limit>, crate::limits::Problem>),
     Picture(PathBuf, u32, u32, Vec<u8>),
     NoPicture(PathBuf),

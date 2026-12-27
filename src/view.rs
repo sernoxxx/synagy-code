@@ -50,6 +50,8 @@ pub enum Row {
     Switch { logo: Option<&'static str>, text: String, on: bool, act: Act },
     Choice { text: String, options: Vec<(String, Act, bool)> },
     Service(crate::limits::Limit),
+    /// A command that runs, and since when.
+    Run(String, i64),
     Slider { text: String, s: Slide },
     Paint { text: String, h: Hue },
     Input { text: String, f: Field, hint: String },
@@ -257,6 +259,13 @@ impl App {
         if m > 0.5 || (s.role == Role::Big && !mine) {
             foot = self.answers(s, r, if m > 0.5 { 14.0 } else { self.pad(&r) }, o);
         }
+        let shown = s.runs_o.x.clamp(0.0, 1.0);
+        let line = m > 0.5 && r.h >= 110.0;
+        if line && shown > 0.01 {
+            self.b.alpha = o * m * shown;
+            self.runs(s, r.x + 20.0, r.right() - 20.0, r.bottom() - foot - 4.0, true);
+            foot += 28.0 * shown;
+        }
         if m > 0.02 {
             self.small_text(s, r, foot, o * m);
         }
@@ -280,6 +289,15 @@ impl App {
         let c = if m > 0.5 { tx() } else if mine { t1() } else { t3() };
         let w = self.txt(left + 24.0, cy, &name, 15.0, 650, c);
         let st = s.state(self.lang);
+        // What runs stands at the right, and always leaves room for the buttons there, so that nothing jumps.
+        let mut room = room;
+        if !line && !s.runs.is_empty() {
+            let from = left + 24.0 + w + 10.0 + self.t.width(&self.b, &st, 14.0, 420).min(130.0) + 26.0;
+            self.b.alpha = o * shown;
+            let x = self.runs(s, from, r.right() - 20.0 - buttons, cy, false);
+            self.b.alpha = o;
+            room = room.min(x - 14.0 - left - 24.0);
+        }
         let st = self.t.fit(&self.b, &st, (room - w - 10.0).max(0.0), 14.0, 420);
         if st.chars().count() > 1 {
             self.txt(left + 24.0 + w + 10.0, cy + 0.5, &st, 14.0, 420, if s.asks() { sky(0x7db4ff) } else { t3() });
@@ -305,6 +323,57 @@ impl App {
     }
     fn sessions_known(&self) -> usize {
         self.numbers.len()
+    }
+
+    /// The commands that an agent has running, each with its time, between `from` and `to`. Those that find no room
+    /// are counted. With `whole` they take the whole width, otherwise they stand at the right. Returns their left edge.
+    fn runs(&mut self, s: &Session, from: f32, to: f32, cy: f32, whole: bool) -> f32 {
+        const TIME: f32 = 54.0;
+        const REST: f32 = 21.0 + 8.0 + TIME;
+        let now = crate::limits::now();
+        let act = Act::Runs(s.id().into());
+        let k = if whole { 0.0 } else { self.warm(&act) };
+        let n = s.runs.len();
+        let more = |left: usize| if left > 0 { 30.0 } else { 0.0 };
+        // First the widths, then the place.
+        let mut ws: Vec<f32> = vec![];
+        for (i, q) in s.runs.iter().enumerate() {
+            let used: f32 = ws.iter().map(|w| w + REST + 20.0).sum();
+            let free = to - from - used - REST - more(n - i - 1);
+            let want = self.t.width(&self.b, &q.label, 13.5, 420);
+            let w = if whole { free } else { want.min(250.0) };
+            if i > 0 && (whole || w > free) {
+                break;
+            }
+            ws.push(w.min(free).max(0.0));
+        }
+        let rest = n - ws.len();
+        let all = ws.iter().map(|w| w + REST).sum::<f32>() + 20.0 * ws.len().saturating_sub(1) as f32 + more(rest);
+        let start = (to - all).max(from.min(to - all));
+        if !whole {
+            let q = Rect::new(start - 13.0, cy - 16.0, all + 26.0, 32.0);
+            self.b.boxed(q, 16.0, veil(0.055 + 0.06 * k));
+            self.hot(q, act);
+        }
+        let mut x = start;
+        for (q, w) in s.runs.iter().zip(&ws) {
+            self.icon(x + 6.5, cy, icons::TERMINAL, 13.0, 2.0, t3());
+            if *w > 24.0 {
+                let l = self.t.fit(&self.b, &q.label, *w, 13.5, 420);
+                self.txt(x + 21.0, cy, &l, 13.5, 420, mix(t2(), t1(), k));
+            }
+            let t = crate::runs::long(now - q.since);
+            x += w + REST;
+            let tw = self.t.width(&self.b, &t, 13.5, 600);
+            self.txt(x - tw, cy, &t, 13.5, 600, t1());
+            x += 20.0;
+        }
+        if rest > 0 {
+            let t = format!("+{rest}");
+            let w = self.t.width(&self.b, &t, 13.5, 600);
+            self.txt(start + all - w, cy, &t, 13.5, 600, t3());
+        }
+        start - if whole { 0.0 } else { 13.0 }
     }
 
     /// Answer buttons at the foot of a session. Returns the height they take.
@@ -896,6 +965,12 @@ impl App {
                 v.push(item(icons::X, l.t(T::close), Act::AskClose(id.clone())));
                 v
             }
+            Card::Runs { id, .. } => {
+                let Some(s) = self.session(id).filter(|s| !s.runs.is_empty()) else { return vec![] };
+                let mut v = vec![Row::Title(l.t(T::runs).into())];
+                v.extend(s.runs.iter().map(|q| Row::Run(q.text.chars().take(700).collect(), q.since)));
+                v
+            }
             Card::Sure { id, .. } => vec![Row::Title(l.t(T::close_sure).into()), item(icons::X, l.t(T::close), Act::Close(id.clone()))],
         }
     }
@@ -910,7 +985,7 @@ impl App {
             self.card = None;
             return;
         }
-        let w = if matches!(card, Card::Limits | Card::Voice | Card::Key(_) | Card::New { .. }) { 380f32 } else { 316.0 }.min(self.w - 24.0);
+        let w = if matches!(card, Card::Limits | Card::Voice | Card::Key(_) | Card::New { .. }) { 380f32 } else if matches!(card, Card::Runs { .. }) { 520.0 } else { 316.0 }.min(self.w - 24.0);
         let inner = w - 44.0;
         let hs: Vec<f32> = rows.iter().map(|r| self.row_height(r, inner)).collect();
         let all = hs.iter().sum::<f32>() + 16.0;
@@ -926,7 +1001,7 @@ impl App {
             }
             Card::Limits | Card::Settings | Card::New { .. } if self.narrow() => (tools.right() - w, tools.bottom() + 10.0, false),
             Card::Limits | Card::Settings | Card::New { .. } => (tools.right() - w, tools.y - 10.0 - h, true),
-            Card::Menu { x, y, .. } | Card::Sure { x, y, .. } => (*x, *y, false),
+            Card::Menu { x, y, .. } | Card::Sure { x, y, .. } | Card::Runs { x, y, .. } => (*x, *y, false),
         };
         let r = Rect::new(x.clamp(12.0, (self.w - w - 12.0).max(12.0)), y.clamp(12.0, (self.h - h - 12.0).max(12.0)), w, h);
         self.card_r = r;
@@ -954,6 +1029,7 @@ impl App {
             Row::Title(_) => 38.0,
             Row::Note(t) => 12.0 + 19.0 * self.t.wrap(&self.b, t, inner, 13.0, 420).len() as f32,
             Row::Item { sub, .. } if !sub.is_empty() => 52.0,
+            Row::Run(t, _) => 14.0 + 20.0 * self.t.wrap(&self.b, t, inner - 78.0, 14.0, 420).len().min(6) as f32,
             Row::Service(l) => 44.0 + 24.0 * l.bars.len() as f32,
             _ => self.own_row_height(row, inner),
         }
@@ -1076,6 +1152,16 @@ impl App {
                     let w = self.t.width(&self.b, &when, 14.0, 420);
                     self.txt(r.right() - 14.0 - w, y, &when, 14.0, 420, t3());
                 }
+            }
+            Row::Run(t, since) => {
+                let room = r.w - 28.0 - 78.0;
+                for (i, l) in self.t.wrap(&self.b, &t, room, 14.0, 420).iter().take(6).enumerate() {
+                    let l = self.t.fit(&self.b, l, room, 14.0, 420);
+                    self.txt(left, r.y + 17.0 + 20.0 * i as f32, &l, 14.0, 420, tx());
+                }
+                let t = crate::runs::long(crate::limits::now() - since);
+                let w = self.t.width(&self.b, &t, 14.0, 600);
+                self.txt(r.right() - 14.0 - w, r.y + 17.0, &t, 14.0, 600, t1());
             }
             row => self.own_row(row, r),
         }

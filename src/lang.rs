@@ -90,6 +90,7 @@ words! {
     glow_words: "New text lights up", "Neuer Text leuchtet";
     size: "Text size", "Schrift";
     new_in: "New session in", "Neue Session in";
+    runs: "Running now", "Läuft gerade";
     other_folder: "Another folder…", "Anderer Ordner …";
     home: "Home", "Persönlicher Ordner";
     beside: "New session beside it", "Neue Session daneben";

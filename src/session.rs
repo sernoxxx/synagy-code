@@ -2,6 +2,7 @@
 
 use crate::herdr::{Live, Pane, Status};
 use crate::lang::{Lang, T};
+use crate::runs::Run;
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
 use std::path::PathBuf;
@@ -44,6 +45,9 @@ pub struct Session {
     pub doing: Option<(String, String)>,
     pub question: Option<term::Question>,
     pub shots: Vec<Shot>,
+    /// Commands of the agent that have not ended yet, and how far their line is there.
+    pub runs: Vec<Run>,
+    pub runs_o: Spring,
     pub direct: bool,
     /// The user began with "/": the agent's own box is shown with its suggestions until it is empty again.
     /// 1 while the command is being typed, 2 after Enter.
@@ -81,6 +85,8 @@ impl Session {
             doing: None,
             question: None,
             shots: vec![],
+            runs: vec![],
+            runs_o: Spring::unit(0.0, 190.0, 1.0),
             direct: false,
             slash: 0,
             draft: String::new(),
@@ -161,6 +167,8 @@ impl Session {
                         "Read" => format!("{} {file}", l.t(T::reads)),
                         "Update" | "Edit" | "Write" | "MultiEdit" | "Edited" | "Added" => format!("{} {file}", l.t(T::edits)),
                         "Grep" | "Glob" | "Search" | "Explored" | "WebSearch" | "Web Search" => format!("{} {what}", l.t(T::searches)),
+                        // The command stands beside it already, with its time.
+                        "Bash" | "Shell" | "Ran" | "Running" if !self.runs.is_empty() => l.t(T::working).into(),
                         "Bash" | "Shell" | "Ran" | "Running" => what.clone(),
                         _ => l.t(T::working).into(),
                     }

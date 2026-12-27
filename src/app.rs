@@ -9,6 +9,7 @@ use crate::lang::{self, Lang, T};
 use crate::light::Light;
 use crate::limits::{self, Limit, Order, Plan, Problem, Source};
 use crate::pictures;
+use crate::runs;
 use crate::session::{Role, Session, Shot};
 use crate::settings::{Field, Form, Hue, Page, Slide, Tab, Toggle};
 use crate::spring::{Rect, RectSpring, Spring};
@@ -67,6 +68,8 @@ pub enum Act {
     Mark(String),
     Away(String),
     AskClose(String),
+    /// Shows what runs in this session.
+    Runs(String),
     Close(String),
     Answer(String, u8),
     Field,
@@ -131,6 +134,7 @@ pub enum Card {
     Key(&'static str),
     Menu { id: String, x: f32, y: f32 },
     Sure { id: String, x: f32, y: f32 },
+    Runs { id: String, x: f32, y: f32 },
 }
 
 pub enum Drag {
@@ -250,6 +254,7 @@ pub struct App {
     pub found: Vec<(Source, Result<Vec<Limit>, Problem>)>,
     pub limits_to: Sender<Order>,
     owned: Owned,
+    running: runs::Agents,
     pub note: Option<(String, f64)>,
     pub select: Option<Select>,
     pub agents: Vec<usize>,
@@ -289,6 +294,8 @@ impl App {
         herdr.read_small(small_list.clone(), send.clone());
         let owned = Owned::default();
         herdr.tend(owned.clone());
+        let running = runs::Agents::default();
+        runs::watch(herdr.clone(), running.clone(), send.clone());
         let limits_to = limits::watch(send.clone());
         let _ = limits_to.send(Order::Plan(Plan::of(&cfg)));
         let agents = (0..AGENTS.len()).filter(|&i| config::find(AGENTS[i].1).is_some()).collect();
@@ -351,6 +358,7 @@ impl App {
             found: vec![],
             limits_to,
             owned,
+            running,
             note: None,
             select: None,
             agents,
@@ -443,6 +451,7 @@ impl App {
             s.role = Role::Hidden;
             self.sessions.push(s);
         }
+        *self.running.lock().unwrap() = self.sessions.iter().filter(|s| !s.gone).filter_map(|s| Some((s.id().to_string(), s.pane.agent.clone()?))).collect();
         *self.owned.lock().unwrap() = self.sessions.iter().filter(|s| !s.gone).filter_map(|s| s.pane.tokens.get(herdr::OWN).map(|n| (s.id().to_string(), n.clone(), s.pane.agent.as_ref().is_some_and(|a| a != n)))).collect();
         self.order.retain(|o| ids.contains(o));
         for i in &ids {
@@ -1125,6 +1134,12 @@ impl App {
                     }
                 }
             }
+            Msg::Runs(l) => {
+                for s in &mut self.sessions {
+                    s.runs = l.iter().find(|r| r.0 == s.id()).map_or(vec![], |r| r.1.clone());
+                    s.runs_o.t = !s.runs.is_empty() as u8 as f32;
+                }
+            }
             Msg::Limits(s, r) => self.found(s, r),
             Msg::Picture(p, w, h, data) => {
                 let tex = self.g.add_picture(w, h, &data);
@@ -1331,6 +1346,7 @@ impl App {
                 self.away(&id)
             }
             Act::AskClose(id) => self.open(Card::Sure { id, x, y }),
+            Act::Runs(id) => self.toggle(Card::Runs { id, x, y }),
             Act::Close(id) => {
                 self.card = None;
                 self.herdr.tell(&self.send, "pane.close", json!({"pane_id": id}));
@@ -2153,7 +2169,7 @@ impl App {
         let (dt, big, soft) = (mo.step(dt, true), mo.step(dt, mo.windows), mo.step(dt, mo.hover));
         let mut m = self.t.tick();
         for s in &mut self.sessions {
-            let c = s.r.step(big) | s.o.step(big) | s.m.step(big) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt);
+            let c = s.r.step(big) | s.o.step(big) | s.m.step(big) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt) | s.runs_o.step(big);
             m |= c;
             for q in &mut s.shots {
                 q.o.t = 1.0;
@@ -2213,6 +2229,9 @@ impl App {
             Next::In(0.3)
         } else if self.window_focus && (self.field_o.x > 0.5 || self.form.at.is_some()) {
             Next::In(0.53)
+        } else if self.sessions.iter().any(|s| !s.runs.is_empty()) {
+            // Their time goes on.
+            Next::In(1.0)
         } else {
             Next::Rest
         }
