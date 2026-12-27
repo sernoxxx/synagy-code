@@ -68,7 +68,7 @@ void main(){
   else if(kind==4){ vec4 x=light(length(a/h),q.y,q.z,u.x); o=vec4(x.rgb,1.0)*x.a; }
   else if(kind==5){ float d=box(a,h,q.y); float m=clamp(0.5-d,0.0,1.0); if(u.w>0.0) m*=clamp(0.5+d+u.w,0.0,1.0);
     vec2 e=(p-vec2(r.x+u.x,r.y+r.w))/u.yz; vec4 x=light(length(e),q.z,q.w,c2.a*0.3); o=vec4(x.rgb,1.0)*x.a*m; }
-  else if(kind==6){ float d=box(a,h,q.y); float g=d<=0.0?0.0:exp(-d/q.z*2.2)*(1.0-smoothstep(q.w*0.7,q.w,d)); float v=smoothstep(u.x,u.y,(p.y-r.y)/r.w); o=vec4(c.rgb,1.0)*c.a*g*v; }
+  else if(kind==6){ float d=box(a,h,q.y); float g=d<=-0.5?0.0:exp(-max(d,0.0)/q.z*2.2)*(1.0-smoothstep(q.w*0.7,q.w,d)); float v=smoothstep(u.x,u.y,(p.y-r.y)/r.w); o=vec4(c.rgb,1.0)*c.a*g*v; }
   else if(kind==7){ float l=length(a), R=h.x; float m=clamp(R-l+0.5,0.0,1.0)*clamp(l-(R-q.z)+0.5,0.0,1.0); float w=fract(atan(a.x,-a.y)/6.2831853-u.y+1.0);
     if(q.y<0.5){ vec4 x=w<u.x? c : c2; o=vec4(x.rgb,1.0)*x.a*m; }
     else { vec3 z=mix(c.rgb,mix(c2.rgb,vec3(1.0),smoothstep(0.88,0.98,w)),smoothstep(0.6,0.88,w)); float g=mix(0.1,1.0,smoothstep(0.3,0.62,w))*(w>0.99?(1.0-w)*100.0:1.0); o=vec4(z,1.0)*max(g,0.1)*c.a*m; } }
