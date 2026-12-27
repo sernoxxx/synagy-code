@@ -179,6 +179,9 @@ impl Default for Notify {
     }
 }
 
+/// In a quick command it stands for what the user has written.
+pub const SLOT: &str = "{}";
+
 /// A message that is sent with one click.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

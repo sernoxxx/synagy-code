@@ -191,6 +191,7 @@ impl App {
         let h = if matches!(self.drag, Drag::None | Drag::Press { .. }) { self.hit(x, y) } else { None };
         if h != self.hover {
             self.hover = h;
+            self.peek = true;
             self.awake = true;
         }
         let shine = Shine { lamp: (self.lamp.0.x, self.lamp.1.x), light: glass.shine };
@@ -813,10 +814,15 @@ impl App {
             self.mid(r.cx(), r.cy(), self.lang.t(T::boost_undo), 14.0, 600, mix(t2(), t1(), k));
             self.hot(r, act);
         }
-        for (i, (bx, bw, text)) in self.pills.clone().into_iter().enumerate() {
+        // The one in the hand lies on top.
+        let held = if let Drag::Quick { i, .. } = self.drag { Some(i) } else { None };
+        let mut pills: Vec<_> = self.pills.clone().into_iter().enumerate().collect();
+        pills.sort_by_key(|p| Some(p.0) == held);
+        for (i, (bx, bw, text)) in pills {
             let act = Act::Quick(i);
             let k = self.warm(&act);
-            let r = Rect::new(x + 12.0 + bx, y + 11.0, bw, 32.0);
+            let k = if held == Some(i) { 1.0 } else { k };
+            let r = Rect::new(x + 12.0 + self.pill_x.get(i).map_or(bx, |s| s.x), y + 11.0, bw, 32.0);
             self.b.boxed(r, 16.0, veil(0.07 + 0.08 * k));
             self.mid(r.cx(), r.cy(), &text, 14.0, 420, mix(t2(), t1(), k));
             self.hot(r, act);
@@ -857,7 +863,21 @@ impl App {
                 Voice::Writing(_) => self.lang.t(T::writes).into(),
                 _ => p.to_string(),
             };
-            self.txt(left, top + 12.0, &p, 16.0, 420, t3());
+            // What the button under the mouse sends.
+            let over = match &self.hover {
+                Some(Act::Quick(i)) if self.peek && matches!(self.drag, Drag::None | Drag::Press { .. }) && *i < self.pills.len() => self.cfg.quick.get(*i).map(|q| (*i, q.text.split_whitespace().collect::<Vec<_>>().join(" "))),
+                _ => None,
+            };
+            if let Some((i, text)) = over {
+                let keys = if i < 9 { format!("{} {}", self.lang.t(T::ctrl), i + 1) } else { String::new() };
+                let kw = self.t.width(&self.b, &keys, 14.0, 420) + 20.0;
+                let room = (self.b.clip.w - 8.0 - kw).max(40.0);
+                let text = self.t.fit(&self.b, &text, room, 16.0, 420);
+                let tw = self.txt(left, top + 12.0, &text, 16.0, 420, t2());
+                self.txt(left + tw + 14.0, top + 12.0, &keys, 14.0, 420, t3());
+            } else {
+                self.txt(left, top + 12.0, &p, 16.0, 420, t3());
+            }
         }
         let picked = self.edit.picked();
         for i in self.first_line..(self.first_line + show).min(self.lines.len()) {
@@ -1084,6 +1104,9 @@ impl App {
                     v.push(Row::Title(String::new()));
                     v.extend(self.cfg.quick.iter().enumerate().skip(shown).filter(|q| !q.1.label().is_empty()).map(|(i, q)| item(icons::BOLT, q.label(), Act::Quick(i))));
                     v.push(Row::Title(String::new()));
+                }
+                if !self.making && !self.edit.text.trim().is_empty() {
+                    v.push(item(icons::PLUS, l.t(T::quick_keep), Act::KeepQuick));
                 }
                 v.push(item(icons::BOLT, l.t(T::quick), Act::QuickPage));
                 v
@@ -1497,7 +1520,7 @@ impl App {
     pub fn pointer(&self) -> winit::window::CursorIcon {
         use winit::window::CursorIcon as C;
         match (&self.drag, &self.hover) {
-            (Drag::Pane { .. } | Drag::Shot { .. }, _) => C::Grabbing,
+            (Drag::Pane { .. } | Drag::Shot { .. } | Drag::Quick { .. }, _) => C::Grabbing,
             (Drag::Side { .. }, _) | (_, Some(Act::Side)) => C::ColResize,
             (Drag::Shade(_), _) | (_, Some(Act::Shade(_))) => C::Crosshair,
             (Drag::Divider { d, .. }, _) => if d.across { C::ColResize } else { C::RowResize },

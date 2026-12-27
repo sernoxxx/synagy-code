@@ -83,6 +83,12 @@ pub struct Session {
     pub alarm: Option<Sound>,
     pub past: Vec<String>,
     pub back: usize,
+    /// The last message it got from here.
+    pub given: Option<Given>,
+    /// When the user last interrupted it.
+    pub stopped: f64,
+    /// A message that stands in the agent's own box. It moves over into ours.
+    pub left: Option<Left>,
     pub role: Role,
     pub r: RectSpring,
     pub o: Spring,
@@ -90,6 +96,40 @@ pub struct Session {
     pub m: Spring,
     pub pop: Spring,
     pub gone: bool,
+}
+
+/// A message as the agent got it and as the user wrote it.
+pub struct Given {
+    pub sent: String,
+    pub typed: String,
+    pub hold: Vec<PathBuf>,
+    /// It came from a button.
+    pub quick: bool,
+    pub at: f64,
+}
+
+pub struct Left {
+    pub text: String,
+    /// When it was seen first, or when it was last wiped.
+    pub since: f64,
+    pub tries: u8,
+}
+impl Left {
+    /// The agent did not let go of it, so its box stays in sight.
+    pub fn stuck(&self) -> bool {
+        self.tries > 3
+    }
+}
+
+/// A message without the notes that stand for a long text or a picture, like `[Pasted text #2 +9 lines]`.
+pub fn without_notes(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(a) = ["[Pasted ", "[Image #"].iter().filter_map(|n| rest.find(n)).min() {
+        let Some(b) = rest[a..].find(']') else { break };
+        out.push_str(&rest[..a]);
+        rest = &rest[a + b + 1..];
+    }
+    out + rest
 }
 
 impl Session {
@@ -130,6 +170,9 @@ impl Session {
             alarm: None,
             past: vec![],
             back: 0,
+            given: None,
+            stopped: -99.0,
+            left: None,
             role: Role::Hidden,
             r: RectSpring::new(Rect::default(), 150.0, 1.0),
             o: Spring::unit(0.0, 150.0, 1.0),
@@ -216,6 +259,50 @@ impl Session {
     pub fn failed(&self) -> bool {
         self.trouble.flatten().is_some()
     }
+    /// Where the agent's own input box begins: there the terminal ends, because our text field stands in for it.
+    pub fn end_of(&self, s: &Screen) -> Option<usize> {
+        s.input_box().filter(|b| b.text.is_empty() || !self.left.as_ref().is_some_and(Left::stuck)).map(|b| b.from)
+    }
+    /// Notes what stands in the agent's own box. Returns the message that was wiped there just now.
+    pub fn look(&mut self, s: &Screen, now: f64) -> Option<String> {
+        if self.raw() {
+            self.left = None;
+            return None;
+        }
+        match (s.input_box().filter(|_| !self.asks()), &mut self.left) {
+            (Some(b), l) if b.text.is_empty() => return l.take().filter(|l| l.tries > 0).map(|l| l.text),
+            // While it is being wiped, parts of it may still be there.
+            (Some(b), Some(l)) if l.tries == 0 && l.text != b.text => *l = Left { text: b.text, since: now, tries: 0 },
+            (Some(b), l @ None) => *l = Some(Left { text: b.text, since: now, tries: 0 }),
+            _ => {}
+        }
+        None
+    }
+    /// Whether the message in its box is the last one that it got from here. Agents show a long one only as a note.
+    pub fn is_given(&self, text: &str) -> bool {
+        let bare = |t: &str| t.split_whitespace().collect::<String>();
+        self.given.as_ref().is_some_and(|g| {
+            let (sent, rest) = (bare(&g.sent), bare(&without_notes(text)));
+            sent == rest || self.stopped > g.at && sent.contains(&rest)
+        })
+    }
+    /// How many characters may stand in its box, some more to be sure, and whether it is the message from here.
+    pub fn length(&self, text: &str) -> (usize, bool) {
+        let ours = self.is_given(text);
+        let sent = self.given.as_ref().filter(|_| ours).map_or(0, |g| g.sent.chars().count());
+        (sent.max(text.chars().count()) + 8, ours)
+    }
+    /// How long the message in its box has to stand there before it moves: at once after an interruption, and
+    /// otherwise long enough that nobody is still typing or sending it.
+    pub fn patience(&self, now: f64) -> f64 {
+        let given = self.given.as_ref().map_or(-99.0, |g| g.at);
+        match &self.left {
+            Some(l) if l.tries > 0 => 0.7,
+            Some(_) if self.stopped > given && now - self.stopped < 6.0 => 0.1,
+            Some(l) if self.is_given(&l.text) => 4.0,
+            _ => 1.2,
+        }
+    }
     pub fn asks(&self) -> bool {
         self.switch || self.pane.agent_status == Status::Blocked
     }
@@ -230,7 +317,7 @@ impl Session {
         self.question = if self.asks() { term::question(s) } else { None };
         self.doing = if self.busy() { term::doing(s) } else { None };
         // While it works it may still try again by itself.
-        let trouble = if self.pane.agent.is_some() && !self.busy() { sounds::trouble(s, s.input_box().map_or(s.last_row(), |b| b.0)) } else { None };
+        let trouble = if self.pane.agent.is_some() && !self.busy() { sounds::trouble(s, s.input_box().map_or(s.last_row(), |b| b.from)) } else { None };
         if self.trouble == Some(None) {
             self.alarm = trouble.or(self.alarm);
         }
@@ -267,5 +354,68 @@ impl Session {
             _ if self.pane.agent.is_none() => l.t(T::shell).into(),
             _ => l.t(T::ready).into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(text: &str) -> Screen {
+        let rule = "────────────────────";
+        let mut s = Screen::new(40, 0);
+        s.feed(format!("● Done\n\n{rule}\n❯ {text}\n{rule}\n  status").as_bytes(), true);
+        s
+    }
+    fn session(sent: &str) -> Session {
+        let mut s = Session::new(Pane { agent: Some("claude".into()), ..Default::default() });
+        s.given = Some(Given { sent: sent.into(), typed: sent.into(), hold: vec![], quick: true, at: 10.0 });
+        s
+    }
+
+    #[test]
+    fn a_message_comes_back_after_an_interruption() {
+        let mut s = session("Go on until it is finished.");
+        s.stopped = 12.0;
+        assert_eq!(s.look(&agent("Go on until it is finished."), 12.1), None);
+        assert!(s.is_given("Go on until it is finished.") && s.patience(12.2) < 0.2);
+        // The box of the agent never comes into sight, and what is half wiped does not count.
+        assert_eq!(s.end_of(&agent("Go on until it is finished.")), Some(2));
+        s.left.as_mut().unwrap().tries = 1;
+        assert_eq!(s.look(&agent("Go on"), 12.3), None);
+        assert_eq!(s.look(&agent(""), 12.4), Some("Go on until it is finished.".into()));
+        assert!(s.left.is_none());
+    }
+
+    #[test]
+    fn a_message_on_its_way_is_left_alone() {
+        let mut s = session("Go on");
+        s.look(&agent("Go on"), 10.1);
+        assert!(s.patience(10.2) > 3.0);
+        // The agent took it by itself.
+        assert_eq!(s.look(&agent(""), 10.4), None);
+        // Text from elsewhere waits until nobody types any more.
+        s.look(&agent("typed over there"), 20.0);
+        assert!(!s.is_given("typed over there") && s.patience(20.1) > 1.0);
+    }
+
+    #[test]
+    fn shows_the_box_if_its_text_does_not_leave() {
+        let mut s = session("a");
+        s.look(&agent("b"), 20.0);
+        s.left.as_mut().unwrap().tries = 4;
+        assert_eq!(s.end_of(&agent("b")), None);
+        assert_eq!(s.end_of(&agent("")), Some(2));
+    }
+
+    #[test]
+    fn knows_a_message_behind_the_notes_of_the_agent() {
+        assert_eq!(without_notes("look [Image #1] here [Pasted text #2 +9 lines]"), "look  here ");
+        assert_eq!(without_notes("[Pasted broken"), "[Pasted broken");
+        let mut s = session("one\ntwo\nthree\nfour");
+        assert!(!s.is_given("[Pasted text #1 +3 lines]"));
+        s.stopped = 11.0;
+        assert!(s.is_given("[Pasted text #1 +3 lines]") && !s.is_given("[Pasted text #1 +3 lines] and more"));
+        assert!(s.length("[Pasted text #1 +3 lines]").0 > 25);
     }
 }

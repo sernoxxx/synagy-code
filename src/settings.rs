@@ -43,7 +43,16 @@ const TABS: [(Tab, T, &str); 10] = [
 ];
 
 /// Quick commands to start with: what the button says, and what is sent.
-pub const SUGGESTED: [(T, T); 4] = [(T::q_check, T::q_check_2), (T::q_tests, T::q_tests_2), (T::q_simple, T::q_simple_2), (T::q_go, T::q_go_2)];
+pub const SUGGESTED: [(T, T); 8] = [
+    (T::q_go, T::q_go_2),
+    (T::q_check, T::q_check_2),
+    (T::q_tests, T::q_tests_2),
+    (T::q_simple, T::q_simple_2),
+    (T::q_plan, T::q_plan_2),
+    (T::q_open, T::q_open_2),
+    (T::q_commit, T::q_commit_2),
+    (T::q_compact, T::q_compact_2),
+];
 
 /// A page below a section: one agent, or a key.
 #[derive(Clone, PartialEq, Debug)]
@@ -555,8 +564,14 @@ impl App {
         }
     }
 
+    /// Opens the settings at one quick command.
+    pub fn quick_page_of(&mut self, i: usize) {
+        self.open(Card::Settings);
+        self.set(Act::Tab(Tab::Quick));
+        self.set(Act::Page(Some(Page::Quick(i))));
+    }
     /// Their buttons take room in the text field.
-    fn quick_changed(&mut self) {
+    pub fn quick_changed(&mut self) {
         self.cfg.save();
         self.fold();
         self.arrange(false);
@@ -869,6 +884,7 @@ impl App {
                     Row::Input { text: l.t(T::quick_text).into(), f: Field::Message, hint: l.t(T::q_check_2).into() },
                     Row::Input { text: l.t(T::quick_name).into(), f: Field::Button, hint: if q.text.trim().is_empty() { l.t(T::q_check).into() } else { q.text.trim().into() } },
                     Row::Switch { logo: None, text: l.t(T::quick_send).into(), on: q.send, act: Act::QuickSend(*i) },
+                    Row::Note(l.t(T::quick_slot).into()),
                     Row::Title(String::new()),
                     item(icons::X, l.t(if self.form.sure { T::remove_sure } else { T::quick_remove }), Act::RemoveQuick(*i)),
                 ]
@@ -945,7 +961,7 @@ impl App {
             }
             (None, Tab::Boost) => self.boost_rows(),
             (None, Tab::Quick) => {
-                let mut v = vec![Row::Note(l.t(T::quick_none).into())];
+                let mut v = vec![Row::Note(l.t(if self.cfg.quick.is_empty() { T::quick_none } else { T::quick_how }).into())];
                 if !self.cfg.quick.is_empty() {
                     v.push(Row::Title(l.t(T::quick_yours).into()));
                     v.extend(self.cfg.quick.iter().enumerate().map(|(i, q)| Row::Item {

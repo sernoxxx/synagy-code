@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1
+
+- The agent's own input box stays out of sight. An agent that is interrupted puts the message back there: it now comes back into the text field, and is no longer sent along with the next message.
+- Quick commands: hover shows what a button sends, `Shift` and a click puts it into the text field, a right click changes it, and dragging sorts them.
+- `{}` in a quick command stands for what you have written.
+- Save the message you are writing as a quick command, from the plus. Four more to start from.
+- A double click sends a quick command only once.
+
 ## 0.4.0
 
 - Synagy Code runs on Windows.

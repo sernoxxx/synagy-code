@@ -257,12 +257,12 @@ impl Screen {
         if fresh { 0 } else { shift }
     }
 
-    /// Row where the agent's own input box begins and the row after its last line, if it is there and empty.
-    pub fn input_box(&self) -> Option<(usize, usize)> {
+    /// The agent's own input box, if it is there.
+    pub fn input_box(&self) -> Option<Input> {
         let last = (0..self.rows).rev().find(|&r| self.row(r).iter().any(|c| c.c != ' '))?;
         let low = last.saturating_sub(14);
         let first = |r: usize| self.row(r).iter().find(|c| !c.c.is_whitespace()).map(|c| c.c);
-        // Text the user typed there would be lost from sight, so only an empty box (or a pale hint) is hidden.
+        // A pale hint is no text.
         let empty = |r: usize, marks: &[char]| {
             let row = self.row(r);
             let Some(i) = row.iter().position(|c| marks.contains(&c.c)) else { return false };
@@ -270,9 +270,11 @@ impl Screen {
         };
         // Two rules with a prompt between them.
         if let Some(b) = (low..=last).rev().find(|&r| rule(self.row(r))) {
-            if let Some(a) = (low.saturating_sub(6)..b).rev().find(|&r| rule(self.row(r))) {
-                if (2..9).contains(&(b - a)) && matches!(first(a + 1), Some('❯' | '>' | '│')) {
-                    return empty(a + 1, &['❯', '>']).then_some((a, last + 1));
+            if let Some(a) = (b.saturating_sub(TALL)..b).rev().find(|&r| rule(self.row(r))) {
+                if b - a > 1 && matches!(first(a + 1), Some('❯' | '>' | '›' | '│')) {
+                    let marks = ['❯', '>', '›'];
+                    let text = if b - a < 9 && empty(a + 1, &marks) { String::new() } else { self.typed(a + 1, b, &marks)? };
+                    return Some(Input { from: a, to: last + 1, text });
                 }
             }
         }
@@ -282,7 +284,7 @@ impl Screen {
             let numbered = text.trim_start_matches(['›', ' ']).starts_with(|c: char| c.is_ascii_digit());
             if !numbered && empty(r, &['›']) {
                 let ruled = r > 0 && rule(self.row(r - 1));
-                return Some((r - ruled as usize, last + 1));
+                return Some(Input { from: r - ruled as usize, to: last + 1, text: String::new() });
             }
         }
         // A bar on the left that ends in a corner.
@@ -293,15 +295,52 @@ impl Screen {
             }
             let quiet = |r: usize| self.row(r).iter().skip_while(|c| c.c != '┃').skip(1).all(|c| c.c == ' ' || pale(c));
             if b > a + 1 && quiet(a) && quiet(a + 1) {
-                return Some((a, last + 1));
+                return Some(Input { from: a, to: last + 1, text: String::new() });
             }
         }
         None
     }
 
+    /// What stands in an input box, with its folded lines joined. None if it is a list to choose from.
+    fn typed(&self, from: usize, to: usize, marks: &[char]) -> Option<String> {
+        let at = self.row(from).iter().position(|c| marks.contains(&c.c))? + 2;
+        let line = |r: usize| {
+            let row = self.row(r);
+            // A hint behind the text is not part of it.
+            let end = row.iter().rposition(|c| !matches!(c.c, ' ' | '\u{a0}' | '│' | '┃' | '█') && !pale(c)).map_or(at, |i| i + 1).max(at.min(row.len()));
+            row.get(at..end).unwrap_or(&[]).iter().map(|c| c.c).collect::<String>()
+        };
+        let mut out = line(from);
+        if out.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(". ") && !out.starts_with('.') {
+            return None;
+        }
+        let mut len = out.chars().count();
+        for r in from + 1..to {
+            let next = line(r);
+            // It was folded if its next word had no room any more.
+            let word = next.split(' ').next().map_or(0, |w| w.chars().count());
+            let folded = word > 0 && len > 0 && at + len + word + 4 > self.cols;
+            out.push(if folded { ' ' } else { '\n' });
+            out.push_str(&next);
+            len = next.chars().count();
+        }
+        Some(out.trim().into())
+    }
+
     pub fn last_row(&self) -> usize {
         (0..self.rows).rev().find(|&r| self.row(r).iter().any(|c| c.c != ' ')).map_or(0, |r| r + 1)
     }
+}
+
+/// The most rows that belong to one input box.
+const TALL: usize = 30;
+
+/// The input box of an agent: the rows it takes, and what stands in it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Input {
+    pub from: usize,
+    pub to: usize,
+    pub text: String,
 }
 
 fn pale(c: &Cell) -> bool {
@@ -404,7 +443,7 @@ impl Pen {
 
 /// The text of a session for its small card: no input box, no rules, lines folded to `cols`.
 pub fn small(s: &Screen, cols: usize, keep_options: bool) -> Screen {
-    let end = s.input_box().map_or(s.last_row(), |b| b.0);
+    let end = s.input_box().map_or(s.last_row(), |b| b.from);
     // With answer buttons in the card, the options and the hints below them only take room.
     let end = if keep_options { end } else { question(s).map_or(end, |q| q.row) };
     let mut out = Screen::new(cols.max(8), 0);
@@ -598,14 +637,18 @@ mod tests {
     }
 
     #[test]
-    fn hides_only_an_empty_input_box() {
+    fn finds_the_input_box_and_what_stands_in_it() {
         let rules = "────────────";
         let s = screen(20, &format!("● Done\n\n{rules}\n❯\u{a0}\n{rules}\n  status"));
-        assert_eq!(s.input_box(), Some((2, 6)));
-        let typed = screen(20, &format!("● Done\n\n{rules}\n❯ hello\n{rules}\n  status"));
-        assert_eq!(typed.input_box(), None);
+        assert_eq!(s.input_box(), Some(Input { from: 2, to: 6, text: String::new() }));
+        let typed = |cols, mark: &str, text: &str| screen(cols, &format!("● Done\n\n{rules}\n{mark} {text}\n{rules}\n  status")).input_box().map(|b| (b.from, b.text));
+        assert_eq!(typed(20, "❯", "hello"), Some((2, "hello".into())));
+        assert_eq!(typed(40, "›", "hello\x1b[2m there"), Some((2, "hello".into())));
+        // Folded lines are one line again, others stay apart.
+        assert_eq!(typed(20, "❯", "please go on until\n  it is done\n\n  thanks"), Some((2, "please go on until it is done\n\nthanks".into())));
         let menu = screen(30, "Run it?\n› 1. Yes\n  2. No");
         assert_eq!(menu.input_box(), None);
+        assert_eq!(typed(30, "❯", "1. Yes\n  2. No"), None);
     }
 
     #[test]

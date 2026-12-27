@@ -70,7 +70,7 @@ done = true
 [[quick]]              # a quick command, one block for each
 name = "Run the tests" # what the button says
 text = "Run the tests that belong to this change and fix what fails."
-send = true            # false only puts it into the text field
+send = true            # false only puts it into the text field; {} in text is what you have written
 
 [boost]                # see prompt-boost.md
 on = false
@@ -90,7 +90,14 @@ On from the start: an agent is done, an agent asks, message sent, recording star
 
 ## Quick commands
 
-Buttons above the text field with the messages you send again and again. Add them under Quick commands, from the list there or with your own words. The first nine also work with `Ctrl` `1` to `9`.
+Buttons above the text field with the messages you send again and again. Add them under Quick commands, from the list there or with your own words. Or write a message, press the plus and choose Save as quick command. The first nine also work with `Ctrl` `1` to `9`.
+
+- Hover a button to see what it sends.
+- `Shift` and a click puts the message into the text field, so you can change it first.
+- A right click opens the page of the button.
+- Drag a button to change the order.
+- `{}` in a command stands for what you have written. With `Explain {} in simple words.` you type a topic and click the button. Without a text, the command waits in the text field for it.
+- `Esc` takes a command back that the agent has only just begun.
 
 ## Notifications
 
