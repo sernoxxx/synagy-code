@@ -213,8 +213,13 @@ impl ApplicationHandler<herdr::Msg> for Main {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if el.exiting() {
+            return;
+        }
         if let (Some(gl), Some(app)) = (&self.gl, &mut self.app) {
             if app.change {
+                // Windows comes by here once more on the way out.
+                app.change = false;
                 let w = &gl.window;
                 let stood = update::Stood { full: w.fullscreen().is_some(), max: w.is_maximized(), size: w.inner_size().into(), at: w.outer_position().ok().map(Into::into), width: app.w };
                 app.leave();

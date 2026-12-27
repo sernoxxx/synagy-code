@@ -140,15 +140,24 @@ mod sys {
     use super::Notice;
     use crate::herdr::{Msg, Send};
     use crate::os;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::channel;
     use std::time::Duration;
     use tauri_winrt_notification::Toast;
+    use windows::UI::Notifications::ToastNotificationManager;
 
     /// Windows shows the name of a program only if it knows it.
     const ME: &str = "SynagyCode.App";
 
-    /// They stay in the list of Windows until somebody clicks them or clears it.
-    pub fn clear() {}
+    /// Whether there may be one in the list of Windows.
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+
+    /// Takes them out of the list of Windows too.
+    pub fn clear() {
+        if SHOWN.swap(false, Ordering::Relaxed) {
+            let _ = ToastNotificationManager::History().and_then(|h| h.ClearWithId(&ME.into()));
+        }
+    }
 
     pub fn show(n: Notice, send: Send) {
         let key = format!(r"HKCU\Software\Classes\AppUserModelId\{ME}");
@@ -171,6 +180,7 @@ mod sys {
             let _ = gone.send(false);
             Ok(())
         });
+        SHOWN.store(true, Ordering::Relaxed);
         // One that went into the list of notifications can still be clicked later.
         if t.show().is_ok() && rx.recv_timeout(Duration::from_secs(1800)) == Ok(true) {
             send(Msg::Open(n.id, String::new()));
