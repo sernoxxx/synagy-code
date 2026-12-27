@@ -64,26 +64,32 @@ const AWAY = [1.6, 1.85, 2.1, 1.75, 1.6, 1.75, 2.05, 1.8, 1.9, 1.7, 1.6, 2.4, 2.
 
 // ── Shaders of the film ──
 
-const VS = `varying vec2 q; varying vec3 wp; varying vec3 wn; varying float vz;
-void main(){ q=position.xy; vec4 w=modelMatrix*vec4(position,1.); wp=w.xyz; wn=normalize(mat3(modelMatrix)*normal); vec4 v=viewMatrix*w; vz=-v.z; gl_Position=projectionMatrix*v; }`;
-const LIB = `precision highp float; varying vec2 q; varying vec3 wp; varying vec3 wn; varying float vz;
-uniform sampler2D tA,tB,tBehind; uniform float mixv,focus,coc,per,sweep,sweepA; uniform vec2 res; uniform vec3 key;
+const VS = `uniform vec3 plane; varying vec2 q; varying vec3 wp; varying vec3 wn; varying vec2 vb;
+void main(){ q=position.xy; vec4 w=modelMatrix*vec4(position,1.); wp=w.xyz; wn=normalize(mat3(modelMatrix)*normal); vec4 v=viewMatrix*w; vb=vec2(1.-dot(plane,v.xyz),-v.z); gl_Position=projectionMatrix*v; }`;
+const LIB = `precision highp float; varying vec2 q; varying vec3 wp; varying vec3 wn; varying vec2 vb;
+uniform sampler2D tA,tB,tBehind; uniform vec4 words; uniform float hush; uniform float mixv,coc,per,crisp,sweep,sweepA; uniform vec2 res; uniform vec3 key;
 const vec3 SILVER=vec3(.79,.79,.82);
 float box(vec2 p, vec2 b, float r){ vec2 d=abs(p)-b+r; return length(max(d,0.))+min(max(d.x,d.y),0.)-r; }
-float blurpx(){ return coc*abs(1./focus-1./vz)*focus; }
+// How far the points of the lens spread this place, in pixels. Nothing on the plane that is in focus.
+float blurpx(){ return coc*abs(vb.x)/vb.y; }
 vec3 lin(vec3 c){ return pow(c,vec3(2.2)); }
-vec4 look(sampler2D t, vec2 uv, vec2 dx, vec2 dy){ float s=max(1.,blurpx()*per); return textureGrad(t,uv,dx*s,dy*s); }
+vec4 look(sampler2D t, vec2 uv, vec2 dx, vec2 dy){ float s=max(crisp,blurpx()*per); return textureGrad(t,uv,dx*s,dy*s); }
 vec4 look(sampler2D t, vec2 uv){ return look(t,uv,dFdx(uv),dFdy(uv)); }
 float swept(float w){ return exp(-pow((wp.x+.45*wp.y-sweep)/w,2.))*sweepA; }`;
-const FRONT = LIB + `uniform vec4 rect,lit; uniform vec2 half_; uniform float rad,gain,rim,trans,dark,litA; uniform sampler2D tS; uniform float kind,frame;
-vec3 atlas(vec2 k){ vec2 p=k*vec2(682.,632.), dx=dFdx(p)/vec2(4096.,2048.), dy=dFdy(p)/vec2(4096.,2048.);
- if(p.y>231.) return look(tS,(p+vec2(0.,1400.))/vec2(4096.,2048.),dx,dy).rgb;
- float a=floor(frame), b=min(a+1.,35.); vec2 lo=vec2(1.), hi=vec2(681.,231.); vec2 s=clamp(p,lo,hi);
- return mix(look(tS,(s+vec2(mod(a,6.)*682.,floor(a/6.)*232.))/vec2(4096.,2048.),dx,dy).rgb, look(tS,(s+vec2(mod(b,6.)*682.,floor(b/6.)*232.))/vec2(4096.,2048.),dx,dy).rgb, frame-a); }
+const FRONT = LIB + `uniform vec4 rect,lit; uniform vec2 half_; uniform float rad,gain,rim,trans,dark,litA,loud; uniform sampler2D tS; uniform float kind,frame;
+// The sheet of the lever: 36 pictures of its strip, and below them the whole list once.
+vec3 atlas(vec2 k){ vec2 sheet=vec2(4096.,2048.), p=k*vec2(682.,632.), dx=dFdx(p)/sheet, dy=dFdy(p)/sheet;
+ if(p.y>231.) return look(tS,(p+vec2(0.,1400.))/sheet,dx,dy).rgb;
+ float a=floor(frame), b=min(a+1.,35.); vec2 lo=vec2(1.), hi=vec2(681.,231.);
+ // Between two pictures the knob slides, or one would see it twice.
+ float w=smoothstep(66.,32.,abs(p.x-341.-7.948*frame))*smoothstep(46.,34.,abs(p.y-126.))*7.948; vec2 s=clamp(p-vec2((frame-a)*w,0.),lo,hi), e=clamp(p+vec2((b-frame)*w,0.),lo,hi);
+ return mix(look(tS,(s+vec2(mod(a,6.)*682.,floor(a/6.)*232.))/sheet,dx,dy).rgb, look(tS,(e+vec2(mod(b,6.)*682.,floor(b/6.)*232.))/sheet,dx,dy).rgb, frame-a); }
 void main(){ float d=box(q,half_,rad); if(d>0.) discard;
  vec2 k=q/half_*.5+.5; vec2 uv=vec2(mix(rect.x,rect.z,k.x),mix(rect.w,rect.y,k.y)); vec3 c;
  if(kind>1.5) c=lin(atlas(vec2(k.x,1.-k.y))); else if(kind>.5) c=lin(look(tS,uv).rgb); else c=mixv<=0.?lin(look(tA,uv).rgb):mix(lin(look(tA,uv).rgb),lin(look(tB,uv).rgb),mixv);
  float keep=litA*smoothstep(.03,-.03,box(uv*vec2(3.2,2.)-lit.xy*vec2(3.2,2.),lit.zw*vec2(3.2,2.),.07)); c*=mix(gain,1.,keep)*(1.-dark);
+ // Where the words of the page stand, the window keeps quiet.
+ float near=max(0.,1.-length(max(max(words.xy-gl_FragCoord.xy,gl_FragCoord.xy-words.zw),0.))/(.24*res.y)); c*=1.-hush*(1.-loud)*smoothstep(0.,.85,near*near);
  // Thick glass: the edge bends what stands behind it, the face lets a little of it through.
  vec2 e=vec2(.002,0.); vec2 n=normalize(vec2(box(q+e.xy,half_,rad)-box(q-e.xy,half_,rad),box(q+e.yx,half_,rad)-box(q-e.yx,half_,rad))+1e-5); float ed=exp(d/.035);
  if(trans>0.){ vec2 s=gl_FragCoord.xy/res; vec2 off=n*(-.050*pow(ed,1.6)); c+=(texture2D(tBehind,s+off).rgb*.5+textureLod(tBehind,s+off*1.05+vec2(.0015,0.),2.).rgb*.5)*trans*(.35+1.1*ed); }
@@ -112,10 +118,12 @@ export async function room(canvas, { still = false } = {}) {
 		Object.assign(x, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, anisotropy: Math.min(8, R.capabilities.getMaxAnisotropy()), flipY: false, needsUpdate: true });
 		return x;
 	};
+	// On a large screen the camera comes closer than the pictures are fine, so there are finer ones for it.
+	const large = innerWidth * Math.min(devicePixelRatio, 2) > 1900 && R.capabilities.maxTextureSize >= 8192 && matchMedia('(pointer: fine)').matches, FINE = ['ask', 'done', 'messy', 'boosted', 'mic', 'heard', 'quick', 'lever'];
 	const store = {};
 	const load = name => store[name] ||= (async () => {
 		const i = new Image();
-		i.src = `/img/${name}.webp`;
+		i.src = `/img/${large && FINE.includes(name) ? 'fine/' : ''}${name}.webp`;
 		await i.decode();
 		let source = i;
 		if (Math.max(i.width, i.height) > R.capabilities.maxTextureSize) source = await createImageBitmap(i, { resizeWidth: i.width / 2, resizeHeight: i.height / 2 });
@@ -127,7 +135,7 @@ export async function room(canvas, { still = false } = {}) {
 	const now = name => store[name]?.now;
 
 	// ── Light, glass ──
-	const U = { tA: { value: blank }, tB: { value: blank }, mixv: { value: 0 }, focus: { value: 5 }, coc: { value: 0 }, per: { value: .42 }, tBehind: { value: null }, res: { value: new THREE.Vector2() }, sweep: { value: 0 }, sweepA: { value: 0 }, key: { value: new V3(-.55, .72, .42).normalize() } };
+	const U = { tA: { value: blank }, tB: { value: blank }, mixv: { value: 0 }, plane: { value: new V3(0, 0, -.2) }, coc: { value: 0 }, per: { value: .42 }, crisp: { value: 1 }, words: { value: new THREE.Vector4() }, hush: { value: 0 }, tBehind: { value: null }, res: { value: new THREE.Vector2() }, sweep: { value: 0 }, sweepA: { value: 0 }, key: { value: new V3(-.55, .72, .42).normalize() } };
 	const mat = (fs, u, o = {}) => new THREE.ShaderMaterial({ vertexShader: VS, fragmentShader: fs, uniforms: { ...U, ...u }, ...o });
 	const scene = new THREE.Scene(), behind = new THREE.Scene(), cam = new THREE.PerspectiveCamera(28, 1.6, .05, 60);
 	const round = (w, h, r) => {
@@ -141,7 +149,7 @@ export async function room(canvas, { still = false } = {}) {
 			const w = (x1 - x0) / 900, h = (y1 - y0) / 900, hv = new THREE.Vector2(w / 2, h / 2);
 			this.home = px((x0 + x1) / 2, (y0 + y1) / 2);
 			this.g = new THREE.Group();
-			this.u = { rect: { value: new THREE.Vector4(x0 / 2880, y0 / 1800, x1 / 2880, y1 / 1800) }, half_: { value: hv }, rad: { value: r / 900 }, gain: { value: 1 }, rim: { value: 1 }, trans: { value: 0 }, dark: { value: 0 }, tS: { value: tS }, kind: { value: kind }, frame: { value: 0 }, lit: { value: new THREE.Vector4(870 / 2880, 1697 / 1800, 836 / 2880, 66 / 1800) }, litA: { value: 0 } };
+			this.u = { rect: { value: new THREE.Vector4(x0 / 2880, y0 / 1800, x1 / 2880, y1 / 1800) }, half_: { value: hv }, rad: { value: r / 900 }, gain: { value: 1 }, rim: { value: 1 }, trans: { value: 0 }, dark: { value: 0 }, tS: { value: tS }, kind: { value: kind }, frame: { value: 0 }, lit: { value: new THREE.Vector4(870 / 2880, 1697 / 1800, 836 / 2880, 66 / 1800) }, litA: { value: 0 }, loud: { value: 0 } };
 			this.face = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat(FRONT, this.u));
 			const body = new THREE.ExtrudeGeometry(round(w, h, r / 900), { depth: T, bevelEnabled: false, curveSegments: 16 });
 			body.translate(0, 0, -T - .0006);
@@ -156,6 +164,7 @@ export async function room(canvas, { still = false } = {}) {
 	const P = { back: new Slab([0, 0, 2880, 1800], 44, { T: .03 }) };
 	for (const k in CARDS) P[k] = new Slab(CARDS[k], k === 'bar' ? 57 : 40);
 	P.pop = new Slab(POP, 36, { kind: 2 });
+	for (const k of ['bar', 'pop']) P[k].u.loud.value = 1;
 	for (const k in P) win.add(P[k].g);
 	const cards = Object.keys(CARDS);
 	const fan = [2, 1, 4, 5, 6, 7, 8].map(i => {
@@ -257,6 +266,29 @@ export async function room(canvas, { still = false } = {}) {
 	// ── Everything at one place of the page ──
 	const mouse = { x: 0, y: 0 }, hover = Object.fromEntries(cards.map(k => [k, 0]));
 	let focus = 5, blur = .5, away = 1;
+	// What is in focus where on the way.
+	const plane = new V3(0, 0, -.2), lean = new THREE.Matrix4(), AIM = [[0, () => win], [1, () => P.site.g], [2, () => note.g], [3, () => win, .30], [4, () => P.stage.g, .03], [5, () => P.pop.g], [6, () => [P.bar.g, T.l0, T.l2]], [6.42, () => P.stage.g], [7, () => P.stage.g], [8, () => win], [9, () => P.stage.g], [10, () => T.rust], [11, () => win]];
+	const level = new V3(), n = new V3(), x = new V3(), straight = new V3();
+	function planeOf([, what, z = 0], out) {
+		const g = what(), m = (g[0] || g).matrixWorld;
+		n.setFromMatrixColumn(m, 2).normalize().transformDirection(cam.matrixWorldInverse);
+		x.set(0, 0, z).applyMatrix4(m).applyMatrix4(cam.matrixWorldInverse);
+		// Three things at once: the plane goes through all of them.
+		if (g[0]) { const [a, b] = [g[1], g[2]].map(o => new V3().setFromMatrixPosition(o.matrixWorld).applyMatrix4(cam.matrixWorldInverse).sub(x)); n.crossVectors(a, b).normalize(); }
+		// A surface that stands edge on cannot be in focus as a whole.
+		const c = n.dot(x), k = sm(.25, .5, Math.abs(c) / x.length());
+		return out.copy(straight).lerp(n.multiplyScalar(1 / (Math.abs(c) < 1e-3 ? 1e-3 : c)), k);
+	}
+	function aim(p) {
+		cam.updateMatrixWorld();
+		scene.updateMatrixWorld();
+		straight.set(0, 0, -1 / focus);
+		let i = 0;
+		while (i < AIM.length - 2 && p >= AIM[i + 1][0]) i++;
+		const a = AIM[i], b = AIM[i + 1], k = sm(.35, .75, (p - a[0]) / (b[0] - a[0]));
+		planeOf(a, plane);
+		if (k > 0) plane.lerp(planeOf(b, level), k);
+	}
 
 	function set(p, t, intro) {
 		const tall = ratio < 1, c = tr(p, START, tall ? TALL : WIDE), pos = new V3(c[0], c[1], c[2]), to = new V3(c[3], c[4], c[5]);
@@ -275,7 +307,9 @@ export async function room(canvas, { still = false } = {}) {
 		blur = c[8];
 
 		// The pieces: in the dark, then one window; on their own again after it was closed.
-		const shut = heavy((p - 8.3) / .42), again = p > 9.05, alone = p > 8.62 && !again || p >= 9.05 && p < 10;
+		const shut = heavy((p - 8.3) / .42), again = p > 9.05, alone = p > 8.62 && !again || p >= 9.05 && p < 10,
+			// The window goes dark when it closes, and again behind the words of the last section.
+			dim = .85 * Math.max(p < 9 ? sm(.45, .95, shut) : 0, sm(10.45, 10.9, p));
 		const J = i => alone ? fly((p - 9.12 - i * .03) / .42) : fly((intro - .1 - i * .09) / 1.7);
 		const quiet = sm(2.5, 2.85, p) * (1 - sm(4.4, 4.7, p)), bar = tr(p, 0, [[5.42, .36, 1], [6.04, .34, 0]], heavy);
 		const lift = { stage: 0, api: 0, docs: 0, site: tr(p, 0, [[.46, .4, .3], [1.3, .4, 0]], heavy), bar: .62 * bar };
@@ -303,7 +337,7 @@ export async function room(canvas, { still = false } = {}) {
 			g *= mix(.5, 1, sm(.2, .5, p)) * mix(1, .16, sm(10.45, 10.9, p)) * 1.12;
 			s.u.gain.value = g * (alone && k === 'bar' && p < 9.1 ? 0 : 1);
 			s.u.rim.value = alone ? sm(9.1, 9.35, p) : mix(.55, 1, 1 - j) * cl(g * 1.5);
-			s.u.dark.value = alone ? 1 - out((p - 8.62 - i * .05) / .22) : .85 * sm(.45, .95, shut);
+			s.u.dark.value = alone ? 1 - out((p - 8.62 - i * .05) / .22) : dim;
 			s.u.trans.value = .8 * (1 - sm(.35, .7, p)) + .5 * sm(10.4, 10.8, p);
 		});
 		const whole = alone ? sm(9.4, 9.5, p) : sm(-.043, -.008, low) * sm(1.2, 1.8, intro);
@@ -311,7 +345,7 @@ export async function room(canvas, { still = false } = {}) {
 		P.back.g.position.z = -.045;
 		P.back.u.gain.value = .5 * whole * mix(1, .12, Math.max(lift.site * 3, bar, quiet)) * mix(1, .16, sm(10.45, 10.9, p));
 		P.back.u.rim.value = .8 * whole * mix(1, .3, quiet);
-		P.back.u.dark.value = alone ? 0 : .85 * sm(.45, .95, shut);
+		P.back.u.dark.value = alone ? 0 : dim;
 		P.back.u.trans.value = P.stage.u.trans.value * 1.2;
 		P.stage.u.litA.value = quiet;
 		// The text field grows with what stands in it.
@@ -342,6 +376,8 @@ export async function room(canvas, { still = false } = {}) {
 		note.g.rotation.set(-.03 + mouse.y * .05, mix(-.7, -.16, n0) - .4 * n1 + mouse.x * .07, 0);
 		note.g.scale.setScalar(tall ? 1.05 : .98);
 		note.u.gain.value = 1.15;
+		note.u.loud.value = 1;
+		P.site.u.loud.value = p < 2 ? 1 : 0;
 
 		// One window becomes many.
 		const sp = fly((p - 7.42) / .45) - fly((p - 8.16) / .3);
@@ -415,6 +451,7 @@ export async function room(canvas, { still = false } = {}) {
 		U.tB.value = tb || U.tA.value;
 		U.mixv.value = k >= 1 ? 0 : k;
 		glow = .42 + 1.0 * pull * pull * (1 - sm(5.3, 5.45, p));
+		aim(p);
 	}
 	let glow = .42;
 
@@ -432,36 +469,59 @@ export async function room(canvas, { still = false } = {}) {
 	const add = pass('uniform sampler2D t; uniform float k; void main(){ gl_FragColor=vec4(min(texture2D(t,u).rgb,vec3(24.)),k); }', { t: { value: null }, k: { value: 1 } }, { blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor, transparent: true });
 	const pre = pass('uniform sampler2D t; void main(){ vec3 c=texture2D(t,u).rgb; float l=max(c.r,max(c.g,c.b)); gl_FragColor=vec4(c*smoothstep(.42,.92,l),1.); }', { t: { value: null } });
 	const gauss = pass('uniform sampler2D t; uniform vec2 d; void main(){ vec3 c=texture2D(t,u).rgb*.227027; c+=(texture2D(t,u+d*1.384615).rgb+texture2D(t,u-d*1.384615).rgb)*.316216; c+=(texture2D(t,u+d*3.230769).rgb+texture2D(t,u-d*3.230769).rgb)*.070270; gl_FragColor=vec4(c,1.); }', { t: { value: null }, d: { value: new THREE.Vector2() } });
-	const fin = pass(`uniform sampler2D t,b0,b1,b2,b3,b4,b5; uniform float g,fade; float h(vec2 p){ vec3 q=fract(vec3(p.xyx)*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
-void main(){ vec3 c=texture2D(t,u).rgb; float y=dot(c,vec3(.2126,.7152,.0722)); c=mix(vec3(y),c,smoothstep(.004,.03,max(c.r,max(c.g,c.b)))); vec3 b=texture2D(b0,u).rgb*.30+texture2D(b1,u).rgb*.24+texture2D(b2,u).rgb*.18+texture2D(b3,u).rgb*.13+texture2D(b4,u).rgb*.09+texture2D(b5,u).rgb*.06; c+=b*g; vec2 p=u-.5; c*=1.-.67*dot(p,p); c*=fade; c=mix(c,1.-exp(-(c-.62)/.38)*.38,step(.62,c)); c=pow(max(c,0.),vec3(1./2.2)); float n=h(gl_FragCoord.xy)+h(gl_FragCoord.xy*1.7+9.)-1.; c+=n*1.25/255.; gl_FragColor=vec4(c,1.); }`,
-		{ t: { value: rtA.texture }, ...Object.fromEntries(lv.map((l, i) => ['b' + i, { value: l.a.texture }])), g: { value: .55 }, fade: { value: 1 } });
+	const fin = pass(`uniform sampler2D t,b0,b1,b2,b3,b4,b5; uniform vec2 px; uniform float g,fade,crisp; float h(vec2 p){ vec3 q=fract(vec3(p.xyx)*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+void main(){ vec3 c=texture2D(t,u).rgb;
+ // Laying many pictures over each other takes a little of the edge off the letters. This gives it back.
+ vec3 e=(texture2D(t,u+vec2(px.x,0.)).rgb+texture2D(t,u-vec2(px.x,0.)).rgb+texture2D(t,u+vec2(0.,px.y)).rgb+texture2D(t,u-vec2(0.,px.y)).rgb)*.25; c=max(c+clamp((c-e)*crisp,-.25,.25),0.);
+ float y=dot(c,vec3(.2126,.7152,.0722)); c=mix(vec3(y),c,smoothstep(.004,.03,max(c.r,max(c.g,c.b)))); vec3 b=texture2D(b0,u).rgb*.30+texture2D(b1,u).rgb*.24+texture2D(b2,u).rgb*.18+texture2D(b3,u).rgb*.13+texture2D(b4,u).rgb*.09+texture2D(b5,u).rgb*.06; 
+ // Dark letters on a bright button stay dark.
+ c+=b*g*mix(1.,.25,smoothstep(.2,.55,max(b.r,max(b.g,b.b)))); vec2 p=u-.5; c*=1.-.67*dot(p,p); c*=fade; c=mix(c,1.-exp(-(c-.62)/.38)*.38,step(.62,c)); c=pow(max(c,0.),vec3(1./2.2)); float n=h(gl_FragCoord.xy)+h(gl_FragCoord.xy*1.7+9.)-1.; c+=n*1.25/255.; gl_FragColor=vec4(c,1.); }`,
+		{ t: { value: rtA.texture }, ...Object.fromEntries(lv.map((l, i) => ['b' + i, { value: l.a.texture }])), g: { value: .55 }, fade: { value: 1 }, crisp: { value: 0 }, px: { value: new THREE.Vector2() } });
 	const lens = [];
 	for (let i = 0; i < 32; i++) lens.push([Math.sqrt(((i * 7 + 3) % 32 + .5) / 32), i * 2.399963]);
 
-	/// Draws `n` more points of the lens on top of the `had` that are there already.
-	function expose(had, n) {
-		const e = cam.matrixWorld.elements, at = cam.position.clone(), turned = cam.quaternion.clone(), far = away > 1 ? away : 1;
-		const ap = .030 * blur * Math.min(1, focus / 2.2 / far), all = had + n;
-		U.focus.value = focus;
-		U.coc.value = ap * H / Math.tan(cam.fov * Math.PI / 360) / focus * focus;
-		U.per.value = Math.min(1.2, 1.7 / Math.sqrt(Math.max(4, all)));
+	// How far the picture moved since the last one, in pixels: four corners of the window and the cards in front of it.
+	const marks = [() => win, () => P.site.g, () => P.pop.g, () => note.g, () => P.bar.g].flatMap(g => [[-.6, -.4], [.6, .4]].map(([x, y]) => [g, x, y])), then = marks.map(() => new V3());
+	function moved() {
+		let far = 0;
 		cam.updateMatrixWorld();
 		cam.updateProjectionMatrix();
-		const clean = cam.projectionMatrix.clone(), side = new V3(e[0], e[1], e[2]), up = new V3(e[4], e[5], e[6]);
+		scene.updateMatrixWorld();
+		marks.forEach(([g, x, y], i) => {
+			const seen = g().visible;
+			n.set(x, y, 0).applyMatrix4(g().matrixWorld).project(cam);
+			if (seen && Math.abs(n.x) < 1.6 && Math.abs(n.y) < 1.6) far = Math.max(far, Math.hypot((n.x - then[i].x) * W, (n.y - then[i].y) * H) / 2);
+			then[i].copy(n);
+		});
+		return far;
+	}
+
+	/// Draws `n` more points of the lens on top of the `had` that are there already.
+	/// With `part` below 1 the picture before stays in it, and the new points only take that part. `turn` says where in the lens they begin.
+	function expose(had, n, part = 1, turn = 0) {
+		const far = away > 1 ? away : 1;
+		const ap = .030 * blur * Math.min(1, focus / 2.2 / far), all = had + n, deep = part < 1 ? n * (2 - part) / part : all;
+		U.plane.value.copy(plane);
+		U.coc.value = ap * H / Math.tan(cam.fov * Math.PI / 360);
+		// Many points smooth the edges by themselves, so the pictures may be read finer.
+		U.crisp.value = deep >= 8 ? .6 : deep >= 4 ? .75 : 1;
+		U.per.value = Math.min(1.2, 1.7 / Math.sqrt(Math.max(4, Math.min(32, deep))));
+		cam.updateMatrixWorld();
+		cam.updateProjectionMatrix();
+		const clean = cam.projectionMatrix.clone();
 		if (!had) {
 			R.setRenderTarget(rtB);
 			R.clear();
 			R.render(behind, cam);
 		}
-		for (let i = had; i < all; i++) {
+		for (let k = had; k < all; k++) {
+			const i = k + turn;
 			// Few points stand on a ring, many fill the disc.
-			const [r0, an] = lens[i % 32], r = n < 4 && !had ? (n - 1) * .3 : n === 4 && !had ? .72 : r0, dx = r * Math.cos(an) * ap, dy = r * Math.sin(an) * ap;
-			cam.position.copy(at).addScaledVector(side, dx).addScaledVector(up, dy);
-			cam.quaternion.copy(turned);
-			cam.updateMatrixWorld();
-			const m = cam.projectionMatrix.copy(clean).elements;
-			m[8] -= dx * m[0] / focus + ((i * .754877) % 1 - .5) * 2 / W;
-			m[9] -= dy * m[5] / focus + ((i * .569840) % 1 - .5) * 2 / H;
+			const [r0, an] = lens[i % 32], r = had || deep >= 8 ? r0 : n < 4 ? (n - 1) * .3 : n === 4 ? .72 : r0, dx = r * Math.cos(an) * ap, dy = r * Math.sin(an) * ap;
+			// Everything moves with the point of the lens, except the plane that is in focus. That one lies on what is to be read, however it is turned.
+			const m = cam.projectionMatrix.copy(clean).multiply(lean.set(1 + dx * plane.x, dx * plane.y, dx * plane.z, -dx, dy * plane.x, 1 + dy * plane.y, dy * plane.z, -dy, 0, 0, 1, 0, 0, 0, 0, 1)).elements;
+			m[8] -= ((i * .754877) % 1 - .5) * 2 / W;
+			m[9] -= ((i * .569840) % 1 - .5) * 2 / H;
 			cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
 			copy.uniforms.t.value = rtB.texture;
 			run(copy, rtS);
@@ -469,10 +529,9 @@ void main(){ vec3 c=texture2D(t,u).rgb; float y=dot(c,vec3(.2126,.7152,.0722)); 
 			P.back.g.visible = win.visible && (i * .618034 + .5) % 1 < P.back.fade;
 			R.render(scene, cam);
 			add.uniforms.t.value = rtS.texture;
-			add.uniforms.k.value = 1 / (i + 1);
+			add.uniforms.k.value = part < 1 ? part / n / (1 - part + part * (k + 1) / n) : 1 / (k + 1);
 			run(add, rtA);
 		}
-		cam.position.copy(at);
 		cam.projectionMatrix.copy(clean);
 		pre.uniforms.t.value = rtA.texture;
 		run(pre, lv[0].a);
@@ -484,6 +543,8 @@ void main(){ vec3 c=texture2D(t,u).rgb; float y=dot(c,vec3(.2126,.7152,.0722)); 
 			}
 		});
 		fin.uniforms.g.value = glow;
+		fin.uniforms.px.value.set(1 / W, 1 / H);
+		fin.uniforms.crisp.value = deep >= 8 ? .6 : .3;
 		run(fin, null);
 	}
 
@@ -509,7 +570,7 @@ void main(){ vec3 c=texture2D(t,u).rgb; float y=dot(c,vec3(.2126,.7152,.0722)); 
 
 	await Promise.all([document.fonts.load('700 90px "Archivo Wide"'), document.fonts.load('600 90px Archivo'), load('ask')]);
 	return {
-		set, expose, size, over, mouse, hover, cards,
+		set, expose, moved, size, over, mouse, hover, cards,
 		/// Where the word Rust begins on the screen, as a share of the width, so that the text below stands under it.
 		rust() {
 			const was = { ...mouse };
@@ -520,6 +581,8 @@ void main(){ vec3 c=texture2D(t,u).rgb; float y=dot(c,vec3(.2126,.7152,.0722)); 
 			Object.assign(mouse, was);
 			return T.rust.localToWorld(new V3(-T.rust.adv / 2 + .05, -.25, 0)).project(cam).x / 2 + .5;
 		},
+		/// Tells where words of the page stand (left, top, right, bottom in page pixels) and how much of them can be seen.
+		quiet([x0, y0, x1, y1], a) { const k = W / canvas.clientWidth; U.words.value.set(x0 * k, H - y1 * k, x1 * k, H - y0 * k); U.hush.value = .997 * Math.sqrt(a); },
 		/// Whether something came in since the last picture.
 		news() { const d = dirty; dirty = false; return d; },
 		async rest() {
