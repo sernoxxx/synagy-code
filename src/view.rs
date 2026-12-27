@@ -813,7 +813,7 @@ impl App {
             self.mid(r.cx(), r.cy(), self.lang.t(T::boost_undo), 14.0, 600, mix(t2(), t1(), k));
             self.hot(r, act);
         }
-        for (i, (bx, bw, text)) in self.quick_row().into_iter().enumerate() {
+        for (i, (bx, bw, text)) in self.pills.clone().into_iter().enumerate() {
             let act = Act::Quick(i);
             let k = self.warm(&act);
             let r = Rect::new(x + 12.0 + bx, y + 11.0, bw, 32.0);
@@ -1079,7 +1079,7 @@ impl App {
         match c {
             Card::Plus => {
                 let mut v = vec![item(icons::CLIP, l.t(T::attach), Act::Attach), item(icons::PICTURE, l.t(T::make), Act::Make)];
-                let shown = self.quick_row().len();
+                let shown = self.pills.len();
                 if shown < self.cfg.quick.len() && self.focused().is_some_and(|s| !s.raw() && !s.asks()) {
                     v.push(Row::Title(String::new()));
                     v.extend(self.cfg.quick.iter().enumerate().skip(shown).filter(|q| !q.1.label().is_empty()).map(|(i, q)| item(icons::BOLT, q.label(), Act::Quick(i))));

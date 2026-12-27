@@ -288,6 +288,8 @@ pub struct App {
     pub field: RectSpring,
     pub field_o: Spring,
     pub field_h: f32,
+    /// The quick commands that find room in the text field: x, width, text.
+    pub pills: Vec<(f32, f32, String)>,
     pub edit: Edit,
     pub lines: Vec<(usize, usize)>,
     pub first_line: usize,
@@ -429,6 +431,7 @@ impl App {
             field: RectSpring::new(Rect::default(), 260.0, 0.95),
             field_o: Spring::unit(0.0, 200.0, 1.0),
             field_h: 56.0,
+            pills: vec![],
             edit: Edit::default(),
             lines: vec![(0, 0)],
             first_line: 0,
@@ -750,6 +753,9 @@ impl App {
     pub fn focus_changed(&mut self) {
         // Whoever comes back may want to type right away.
         self.pressed = self.now;
+        if self.window_focus {
+            notify::clear();
+        }
         self.look();
         self.wake();
     }
@@ -1165,7 +1171,8 @@ impl App {
         let ask = self.focused().and_then(Session::waiting);
         h += self.boosted_lines(ask).map_or(0.0, |l| 20.0 * l.0.len() as f32 + 18.0);
         h += self.answer_rows();
-        if !self.quick_row().is_empty() {
+        self.pills = self.quick_row();
+        if !self.pills.is_empty() {
             h += 42.0;
         }
         self.field_h = h;
@@ -1294,7 +1301,7 @@ impl App {
     // ── Quick commands ──
 
     /// The buttons above the text, as (left edge, width, text). Those that find no room stand behind the plus.
-    pub fn quick_row(&mut self) -> Vec<(f32, f32, String)> {
+    fn quick_row(&mut self) -> Vec<(f32, f32, String)> {
         if self.cfg.quick.is_empty() || self.making || self.focused().is_none_or(|s| s.raw() || s.asks() || s.waiting().is_some()) {
             return vec![];
         }

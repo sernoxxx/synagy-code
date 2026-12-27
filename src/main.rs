@@ -206,6 +206,7 @@ impl ApplicationHandler<herdr::Msg> for Main {
                 let w = &gl.window;
                 let stood = update::Stood { full: w.fullscreen().is_some(), max: w.is_maximized(), size: w.inner_size().into(), at: w.outer_position().ok().map(Into::into), width: app.w };
                 app.leave();
+                notify::clear();
                 update::change(&self.wire, &stood);
                 return el.exit();
             }
@@ -308,6 +309,7 @@ fn main() {
     let frames = std::env::var_os("SCODE_FRAMES").map(|_| (Instant::now(), 0));
     let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, begun: Instant::now(), shown: false };
     let r = el.run_app(&mut m);
+    notify::clear();
     if let Some(e) = m.failed.or(r.err().map(|e| e.to_string())) {
         eprintln!("scode: {e}");
         std::process::exit(1);

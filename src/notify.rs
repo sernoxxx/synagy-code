@@ -1,6 +1,6 @@
 //! Notifications of the desktop: an agent asks something, or it is done. A click brings its session to the front.
 
-use crate::herdr::{Msg, Send};
+use crate::herdr::Send;
 
 pub struct Notice {
     pub id: String,
@@ -11,52 +11,134 @@ pub struct Notice {
     pub open: &'static str,
 }
 
-/// Shows it, and waits in the background for a click.
+/// Shows it. A click comes back as a message.
 pub fn show(n: Notice, send: Send) {
-    std::thread::spawn(move || {
-        if let Some(token) = sys::show(&n) {
-            send(Msg::Open(n.id, token));
-        }
-    });
+    std::thread::spawn(move || sys::show(n, send));
 }
 
+/// Whoever looks at the window needs none of them any more.
+pub fn clear() {
+    sys::clear();
+}
+
+/// Straight to the notification service: with notify-send, Ubuntu lets nobody hear of a click.
 #[cfg(unix)]
 mod sys {
     use super::Notice;
-    use crate::os;
-    use std::process::Stdio;
-    use std::sync::OnceLock;
+    use crate::herdr::{Msg, Send};
+    use rustbus::connection::{ll_conn::DuplexConn, ll_conn::SendConn, Timeout};
+    use rustbus::message_builder::{MarshalledMessage, MessageBuilder, MessageType};
+    use std::collections::HashMap;
+    use std::os::fd::AsRawFd;
+    use std::sync::Mutex;
 
-    /// Whether this notify-send can wait for a click, and whether it passes on what brings a window to the front.
-    fn can() -> (bool, bool) {
-        static CAN: OnceLock<(bool, bool)> = OnceLock::new();
-        *CAN.get_or_init(|| {
-            let help = os::command("notify-send").arg("--help").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-            (help.contains("--action"), help.contains("--activation-token-fd"))
-        })
+    const NAME: &str = "org.freedesktop.Notifications";
+
+    #[derive(rustbus::Marshal, rustbus::Signature)]
+    enum Hint<'a> {
+        Text(&'a str),
     }
 
-    /// Returns the token of the click, or nothing if there was none.
-    pub fn show(n: &Notice) -> Option<String> {
-        let (action, token) = can();
-        let mut c = os::command("notify-send");
-        c.args(["--app-name=Synagy Code", "--icon=synagy-code", "--category=im.received", "--hint=string:desktop-entry:synagy-code"]);
-        if action {
-            c.arg(format!("--action=default={}", n.open));
+    /// One that is on the screen.
+    struct Shown {
+        /// The number of our call, until the answer brings the number of the notification.
+        call: u32,
+        n: u32,
+        id: String,
+        token: String,
+    }
+    static BUS: Mutex<Option<SendConn>> = Mutex::new(None);
+    static SHOWN: Mutex<Vec<Shown>> = Mutex::new(vec![]);
+
+    fn call(name: &str) -> MarshalledMessage {
+        MessageBuilder::new().call(name).with_interface(NAME).on("/org/freedesktop/Notifications").at(NAME).build()
+    }
+
+    pub fn show(n: Notice, send: Send) {
+        let _ = try_show(n, send);
+    }
+    fn try_show(n: Notice, send: Send) -> Option<()> {
+        let mut bus = BUS.lock().unwrap();
+        if bus.is_none() {
+            *bus = Some(connect(send)?);
         }
-        if token {
-            c.arg("--activation-token-fd=2");
-        }
+        let c = bus.as_mut()?;
+        // A session has only one, so the new one takes the place of the old.
+        let mut shown = SHOWN.lock().unwrap();
+        let old = shown.iter().position(|s| s.id == n.id).map_or(0, |i| shown.remove(i).n);
         // The text may hold what looks like markup.
         let text = n.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        let o = c.arg("--").arg(&n.title).arg(text).stdin(Stdio::null()).output().ok()?;
-        (action && String::from_utf8_lossy(&o.stdout).trim() == "default").then(|| if token { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { String::new() })
+        let hints = HashMap::from([("desktop-entry", Hint::Text("synagy-code")), ("category", Hint::Text("im.received"))]);
+        let mut m = call("Notify");
+        m.body.push_param5("Synagy Code", old, "synagy-code", n.title.as_str(), text.as_str()).ok()?;
+        m.body.push_param3(["default", n.open].as_slice(), hints, -1i32).ok()?;
+        let call = c.send_message_write_all(&m).ok()?;
+        shown.push(Shown { call, n: 0, id: n.id, token: String::new() });
+        Some(())
+    }
+
+    /// Opens the way to the service, and listens for clicks from then on.
+    fn connect(send: Send) -> Option<SendConn> {
+        let mut c = DuplexConn::connect_to_bus(rustbus::get_session_bus_path().ok()?, false).ok()?;
+        // Not for the programs that are started from here.
+        unsafe { libc::fcntl(c.recv.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        c.send_hello(Timeout::Duration(std::time::Duration::from_secs(2))).ok()?;
+        c.send.send_message_write_all(&rustbus::standard_messages::add_match(&format!("type='signal',interface='{NAME}'"))).ok()?;
+        let DuplexConn { send: out, recv: mut heard } = c;
+        std::thread::spawn(move || {
+            while let Ok(m) = heard.get_next_message(Timeout::Infinite) {
+                if let Some(o) = hear(&m) {
+                    send(o);
+                }
+            }
+            // The service of the desktop is gone. The next notification tries it again.
+            SHOWN.lock().unwrap().clear();
+            *BUS.lock().unwrap() = None;
+        });
+        Some(out)
+    }
+    fn hear(m: &MarshalledMessage) -> Option<Msg> {
+        let mut shown = SHOWN.lock().unwrap();
+        let mut body = m.body.parser();
+        if matches!(m.typ, MessageType::Reply | MessageType::Error) {
+            let i = shown.iter().position(|s| s.n == 0 && Some(s.call) == m.dynheader.response_serial)?;
+            match body.get::<u32>() {
+                Ok(n) if m.typ == MessageType::Reply => shown[i].n = n,
+                _ => drop(shown.remove(i)),
+            }
+            return None;
+        }
+        let n = body.get::<u32>().ok().filter(|n| *n > 0 && m.dynheader.interface.as_deref() == Some(NAME))?;
+        let i = shown.iter().position(|s| s.n == n)?;
+        match m.dynheader.member.as_deref()? {
+            // What lets the window come to the front. It is sent before the click itself.
+            "ActivationToken" => shown[i].token = body.get().ok()?,
+            "ActionInvoked" => {
+                let s = shown.remove(i);
+                return Some(Msg::Open(s.id, s.token));
+            }
+            "NotificationClosed" => drop(shown.remove(i)),
+            _ => {}
+        }
+        None
+    }
+
+    pub fn clear() {
+        let mut bus = BUS.lock().unwrap();
+        let Some(c) = bus.as_mut() else { return };
+        for s in SHOWN.lock().unwrap().drain(..).filter(|s| s.n > 0) {
+            let mut m = call("CloseNotification");
+            if m.body.push_param(s.n).is_ok() {
+                let _ = c.send_message_write_all(&m);
+            }
+        }
     }
 }
 
 #[cfg(windows)]
 mod sys {
     use super::Notice;
+    use crate::herdr::{Msg, Send};
     use crate::os;
     use std::sync::mpsc::channel;
     use std::time::Duration;
@@ -65,7 +147,10 @@ mod sys {
     /// Windows shows the name of a program only if it knows it.
     const ME: &str = "SynagyCode.App";
 
-    pub fn show(n: &Notice) -> Option<String> {
+    /// They stay in the list of Windows until somebody clicks them or clears it.
+    pub fn clear() {}
+
+    pub fn show(n: Notice, send: Send) {
         let key = format!(r"HKCU\Software\Classes\AppUserModelId\{ME}");
         let icon = crate::config::cache().join("icon.png");
         if !icon.is_file() {
@@ -86,8 +171,9 @@ mod sys {
             let _ = gone.send(false);
             Ok(())
         });
-        t.show().ok()?;
         // One that went into the list of notifications can still be clicked later.
-        rx.recv_timeout(Duration::from_secs(1800)).ok()?.then(String::new)
+        if t.show().is_ok() && rx.recv_timeout(Duration::from_secs(1800)) == Ok(true) {
+            send(Msg::Open(n.id, String::new()));
+        }
     }
 }

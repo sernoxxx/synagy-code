@@ -34,6 +34,8 @@ unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Notifications.
+rustbus = "0.19"
 # To come to the front after a click on a notification. winit brings all three along anyway.
 wayland-backend = { version = "0.3", default-features = false, features = ["client_system"] }
 wayland-client = "0.31"
