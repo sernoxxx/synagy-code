@@ -16,6 +16,7 @@ Your agents keep running in real terminals inside [herdr](https://herdr.dev). Sy
 - **Limits** of your plans at a glance: Claude, Codex, Gemini, OpenRouter, z.ai, Kimi, or whatever a command of yours prints.
 - **Your agents.** Every agent that herdr knows, and your own by name and command.
 - **Your look.** Accent, background, text, cards, terminal colours and a colour for every agent, plus speed and strength of all motion.
+- **Updates in place.** When there is a new version, a blue button shows up. One click, and the window changes into it while your agents keep running.
 - **Light.** One small program in Rust with one OpenGL shader. No browser inside, no background service.
 
 ## Install
@@ -35,6 +36,14 @@ scode      # or: syc
 ```
 
 It shows your running herdr sessions, and starts the herdr server if there is none. `scode --session work` opens a named herdr session.
+
+## Updates
+
+A blue button next to the plus appears when there is a new version, on GitHub or because you ran `./install.sh` again. Click it: a version from GitHub is built first, which takes about a minute, and the button fills up meanwhile. Then the window changes into the new version as soon as you do not type for a second. Sessions, unsent texts and the place of the window stay as they are. If something goes wrong, the version you have keeps running.
+
+It looks for a new version every half an hour by reading [Cargo.toml](Cargo.toml) here on GitHub and comparing the version number. So whoever publishes one has to raise that number.
+
+The agents run in the herdr server, which Synagy Code starts apart from itself and from the terminal it was started in. Closing either of them stops no agent. Ending `herdr` in a task manager does.
 
 ## Keys
 
@@ -167,6 +176,7 @@ Finished pictures are saved in `Synagy Code` inside your pictures folder.
 | `src/runs.rs` | finds the commands that agents have running |
 | `src/settings.rs`, `src/theme.rs` | the settings window, colours |
 | `src/limits.rs` | asks for the limits and reads the answers |
+| `src/update.rs` | finds and builds a new version, and changes into it |
 | `src/voice.rs` | the microphone, the local speech model and the providers |
 | `src/gfx.rs`, `src/text.rs` | the shader, glyphs and labels |
 

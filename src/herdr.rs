@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -106,6 +107,12 @@ pub enum Msg {
     Installed(Option<Result<(), String>>),
     Folder(String),
     Created(String),
+    /// Whether there is a new version of this program, and where.
+    News(Option<crate::update::News>),
+    /// Percent of the new version that is built.
+    Building(u8),
+    /// The new version is installed and starts, or what went wrong.
+    Built(Result<(), String>),
     Note(String),
 }
 
@@ -116,7 +123,21 @@ pub struct Herdr {
     pub bin: String,
     pub session: Option<String>,
     socket: PathBuf,
+    /// How many orders are on their way to an agent.
+    way: Arc<AtomicUsize>,
 }
+
+/// An order on its way. The program must not change into a new version before it has arrived.
+pub struct Way(Arc<AtomicUsize>);
+impl Drop for Way {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Starts a program so that nothing of ours takes it along: with a session, a parent and, under systemd, a scope of its own.
+const APART: &str = r#"systemd-run --user --scope -q true 2>/dev/null && set -- systemd-run --user --scope --collect -q "$@"
+if command -v setsid >/dev/null; then setsid -f "$@"; else "$@" & fi"#;
 
 impl Herdr {
     pub fn new(session: Option<String>) -> Self {
@@ -126,7 +147,7 @@ impl Herdr {
             _ => std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from).unwrap_or_else(|| base.join("herdr.sock")),
         };
         let bin = std::env::var("HERDR_BIN_PATH").ok().filter(|b| std::path::Path::new(b).is_file()).unwrap_or_else(|| crate::config::find("herdr").map_or("herdr".into(), |p| p.to_string_lossy().into()));
-        Self { bin, session, socket }
+        Self { bin, session, socket, way: Arc::default() }
     }
 
     fn command(&self) -> Command {
@@ -140,13 +161,30 @@ impl Herdr {
         c
     }
 
-    /// Starts the herdr server when none is running.
+    pub fn way(&self) -> Way {
+        self.way.fetch_add(1, Relaxed);
+        Way(self.way.clone())
+    }
+    pub fn quiet(&self) -> bool {
+        self.way.load(Relaxed) == 0
+    }
+
+    /// Starts the herdr server when none is running. The agents live in it, so it must not end together with
+    /// this window or with the terminal that this window was started from.
     pub fn ensure(&self) -> Result<(), String> {
         if UnixStream::connect(&self.socket).is_ok() {
             return Ok(());
         }
-        use std::os::unix::process::CommandExt;
-        self.command().arg("server").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|_| "missing".to_string())?;
+        if !std::path::Path::new(&self.bin).is_file() {
+            return Err("missing".into());
+        }
+        let server = self.command();
+        let mut c = Command::new("sh");
+        c.args(["-c", APART, "sh"]).arg(server.get_program()).args(server.get_args()).arg("server");
+        for (k, _) in server.get_envs() {
+            c.env_remove(k);
+        }
+        let _ = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         for _ in 0..60 {
             std::thread::sleep(Duration::from_millis(80));
             if UnixStream::connect(&self.socket).is_ok() {
@@ -175,8 +213,9 @@ impl Herdr {
 
     /// Runs a request without waiting for it; a failure is reported to the window.
     pub fn tell(&self, send: &Send, method: &'static str, params: Value) {
-        let (h, send) = (self.clone(), send.clone());
+        let (h, send, way) = (self.clone(), send.clone(), self.way());
         std::thread::spawn(move || {
+            let _way = way;
             if let Err(e) = h.ask(method, params) {
                 send(Msg::Note(e));
             }
@@ -253,8 +292,9 @@ impl Herdr {
 
     /// Opens a new session: beside others in the same folder if there are any, otherwise in a workspace of its own.
     pub fn create(&self, send: &Send, cwd: String, workspace: Option<String>, what: Start) {
-        let (h, send) = (self.clone(), send.clone());
+        let (h, send, way) = (self.clone(), send.clone(), self.way());
         std::thread::spawn(move || {
+            let _way = way;
             let made = match workspace {
                 Some(w) => h.ask("tab.create", json!({"workspace_id": w, "cwd": cwd, "focus": false})),
                 None => h.ask("workspace.create", json!({"cwd": cwd, "focus": false})),
@@ -398,20 +438,27 @@ impl Live {
     }
 }
 
-impl Drop for Live {
-    fn drop(&mut self) {
-        // Closing its input lets herdr detach cleanly; the process is collected in the background.
+impl Live {
+    /// Closing its input lets herdr detach cleanly. What it returns waits for the end of the process.
+    pub fn end(&mut self) -> impl FnOnce() + std::marker::Send + 'static {
         self.input.take();
-        let Some(mut c) = self.child.take() else { return };
-        std::thread::spawn(move || {
-            for _ in 0..40 {
+        let c = self.child.take();
+        move || {
+            let Some(mut c) = c else { return };
+            for _ in 0..200 {
                 if matches!(c.try_wait(), Ok(Some(_))) {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(5));
             }
             let _ = c.kill();
             let _ = c.wait();
-        });
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        std::thread::spawn(self.end());
     }
 }

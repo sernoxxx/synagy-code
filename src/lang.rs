@@ -142,5 +142,8 @@ words! {
     writes: "Writing it down", "Schreibt mit";
     heard_nothing: "Nothing heard. Is the microphone on?", "Nichts gehört. Ist das Mikrofon an?";
     not_heard: "Not written down. The microphone tries again", "Nicht mitgeschrieben. Das Mikrofon versucht es nochmal";
+    update: "Update", "Update";
+    updating: "Updating", "Läuft";
+    no_update: "The update did not work", "Das Update hat nicht geklappt";
     no_mic: "No recorder found (parec, pw-record or arecord)", "Kein Aufnahmeprogramm gefunden (parec, pw-record oder arecord)";
 }

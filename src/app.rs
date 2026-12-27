@@ -17,6 +17,7 @@ use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
 use crate::text::Text;
 use crate::tree::{self, Divider, Node, Side};
+use crate::update::{self, News};
 use crate::voice::{self, Fail, Rec, Voice};
 use serde_json::json;
 use std::collections::HashMap;
@@ -80,6 +81,7 @@ pub enum Act {
     Answer(String, u8),
     Field,
     Send,
+    Update,
     Plus,
     Attach,
     Make,
@@ -196,6 +198,24 @@ struct Saved {
     focus: Option<String>,
 }
 
+/// What else the next version needs, so that nothing is lost when this one changes into it.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Kept {
+    sessions: HashMap<String, Memory>,
+    caret: usize,
+    hold: Vec<PathBuf>,
+    clip: Option<String>,
+}
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Memory {
+    draft: String,
+    past: Vec<String>,
+    seen: bool,
+    direct: bool,
+    /// Pictures made here, with their shape.
+    made: Vec<(PathBuf, f32)>,
+}
+
 pub enum Next {
     Now,
     In(f32),
@@ -279,6 +299,16 @@ pub struct App {
     pub level: Spring,
     /// The download of the local speech model: percent, and how to stop it.
     pub loading: Option<(u8, Arc<AtomicBool>)>,
+    /// A new version of this program, and how far it is: percent while it is made ready.
+    pub news: Option<News>,
+    pub news_o: Spring,
+    pub built: Option<u8>,
+    pub bar: f32,
+    /// It is ready, and the main loop may change into it.
+    ready: bool,
+    pub change: bool,
+    pressed: f64,
+    copied: Option<String>,
     heard: u64,
     said: Option<Arc<Vec<u8>>>,
     epoch: Instant,
@@ -312,6 +342,7 @@ impl App {
         models::watch(herdr.clone(), running.clone(), models.clone(), send.clone());
         let limits_to = limits::watch(send.clone());
         let _ = limits_to.send(Order::Plan(Plan::of(&cfg)));
+        update::watch(send.clone());
         let agents = (0..AGENTS.len()).filter(|&i| config::find(AGENTS[i].1).is_some()).collect();
         let lang = lang::pick(&cfg.language);
         let mut app = Self {
@@ -387,6 +418,14 @@ impl App {
             voice: Voice::Off,
             level: Spring::unit(0.0, 420.0, 1.0),
             loading: None,
+            news: None,
+            news_o: Spring::unit(0.0, 190.0, 1.0),
+            built: None,
+            bar: 0.0,
+            ready: false,
+            change: false,
+            pressed: -9.0,
+            copied: None,
             heard: 0,
             said: None,
             epoch: Instant::now(),
@@ -443,6 +482,80 @@ impl App {
         }
     }
 
+    // ── Updates ──
+
+    fn kept_file(&self) -> PathBuf {
+        config::state().join("kept.json")
+    }
+    /// Whether nothing is under way that would be lost with this process.
+    fn quiet(&self) -> bool {
+        // Not while the user is somewhere else: a new window would push itself in front there.
+        self.window_focus
+            && self.now - self.pressed > 1.0
+            && matches!(self.drag, Drag::None)
+            && !matches!(self.voice, Voice::Listening(_) | Voice::Writing(_))
+            && self.loading.is_none()
+            && self.herdr.quiet()
+            && !self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()))
+    }
+    /// The last thing before the next version takes over.
+    pub fn leave(&mut self) {
+        self.save();
+        let text = self.edit.text.clone();
+        if let Some(s) = self.focused_mut() {
+            s.draft = text;
+        }
+        // A copied text ends together with the program it was copied in.
+        let clip = self.copied.take().filter(|c| *c == self.clip_text());
+        let of = |s: &Session| Memory { draft: s.draft.clone(), past: s.past.clone(), seen: s.seen, direct: s.direct, made: s.shots.iter().filter(|q| q.row.is_none()).map(|q| (q.path.clone(), q.shape)).collect() };
+        let k = Kept { sessions: self.sessions.iter().filter(|s| !s.gone).map(|s| (s.id().to_string(), of(s))).collect(), caret: self.edit.at, hold: self.hold.clone(), clip };
+        if let Ok(t) = serde_json::to_vec(&k) {
+            let _ = std::fs::create_dir_all(config::state());
+            let _ = config::write_private(&self.kept_file(), &t);
+        }
+        let ends: Vec<_> = self.sessions.iter_mut().filter_map(|s| s.live.as_mut()).map(Live::end).collect();
+        std::thread::scope(|t| ends.into_iter().for_each(|e| drop(t.spawn(e))));
+    }
+    /// Takes over what the version before has left.
+    fn arrive(&mut self) {
+        let file = self.kept_file();
+        let Some(k) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Kept>(&t).ok()) else { return };
+        let _ = std::fs::remove_file(file);
+        for s in &mut self.sessions {
+            let Some(m) = k.sessions.get(s.id()) else { continue };
+            (s.draft, s.past, s.seen, s.direct) = (m.draft.clone(), m.past.clone(), m.seen, m.direct);
+            s.shots = m.made.iter().map(|(p, shape)| Shot { path: p.clone(), row: None, making: None, shape: *shape, at: None, o: Spring::unit(1.0, 120.0, 1.0) }).collect();
+        }
+        for p in k.sessions.values().flat_map(|m| &m.made).map(|m| &m.0).chain(&k.hold) {
+            self.want_picture(p);
+        }
+        if let Some(s) = self.focused_mut() {
+            let draft = std::mem::take(&mut s.draft);
+            self.edit.set(&draft);
+            self.edit.at = if draft.is_char_boundary(k.caret) { k.caret } else { draft.len() };
+            self.hold = k.hold;
+        }
+        if let Some(t) = k.clip {
+            if self.clipboard().is_some_and(|c| c.set_text(t.clone()).is_ok()) {
+                self.copied = Some(t);
+            }
+        }
+    }
+    /// Everything is where it belongs at once.
+    pub fn settle(&mut self) {
+        for s in &mut self.sessions {
+            s.r.snap(s.r.goal());
+            s.o.snap(s.o.t);
+            s.m.snap(s.m.t);
+        }
+        self.arrange(true);
+        self.field_o.snap(self.field_o.t);
+    }
+    /// Whether the sessions in front stand there with their text.
+    pub fn stands(&self) -> bool {
+        self.known && self.sessions.iter().all(|s| s.role != Role::Big || (!s.fresh && s.screen.rows > 0))
+    }
+
     fn panes(&mut self, list: Vec<Pane>) {
         self.offline = None;
         let ids: Vec<String> = list.iter().map(|p| p.pane_id.clone()).collect();
@@ -488,6 +601,7 @@ impl App {
                 self.order.sort_by_key(|i| saved.order.iter().position(|o| o == i).unwrap_or(usize::MAX));
                 self.tree = saved.tree;
                 self.focus = saved.focus;
+                self.arrive();
             }
         }
         for id in self.big() {
@@ -538,6 +652,8 @@ impl App {
     }
 
     pub fn focus_changed(&mut self) {
+        // Whoever comes back may want to type right away.
+        self.pressed = self.now;
         self.look();
         self.wake();
     }
@@ -667,8 +783,9 @@ impl App {
         }
         s.picked = Some(new);
         s.held = s.busy();
-        let (h, send, id) = (self.herdr.clone(), self.send.clone(), id.to_string());
+        let (h, send, id, way) = (self.herdr.clone(), self.send.clone(), id.to_string(), self.herdr.way());
         std::thread::spawn(move || {
+            let _way = way;
             if let Err(e) = models::change(&h, &id, agent, &m, &e, whole) {
                 send(Msg::Note(e));
             } else {
@@ -751,7 +868,8 @@ impl App {
                 place.insert(id.clone(), (r, Role::Small));
             }
         }
-        let t = if narrow { Rect::new(w - G - 98.0, G, 98.0, 54.0) } else { Rect::new(w - G - self.side, h - G - 56.0, self.side, 56.0) };
+        let wide = if self.news.is_some() || self.built.is_some() { 142.0 } else { 98.0 };
+        let t = if narrow { Rect::new(w - G - wide, G, wide, 54.0) } else { Rect::new(w - G - self.side, h - G - 56.0, self.side, 56.0) };
         if snap { self.tools.snap(t) } else { self.tools.to(t) }
 
         let dragged = match &self.drag {
@@ -989,7 +1107,7 @@ impl App {
                 let p = if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() };
                 msg = if msg.is_empty() { p } else { format!("{msg} {p}") };
             }
-            let (h, send) = (self.herdr.clone(), self.send.clone());
+            let (h, send, way) = (self.herdr.clone(), self.send.clone(), self.herdr.way());
             let Some(s) = self.focused_mut() else { return };
             let (id, asks) = (s.id().to_string(), s.asks());
             if !text.is_empty() {
@@ -997,6 +1115,7 @@ impl App {
             }
             s.back = 0;
             std::thread::spawn(move || {
+                let _way = way;
                 // herdr waits until the agent has taken a pasted text before it presses Enter.
                 let ok = !asks && h.ask("agent.prompt", json!({"target": id, "text": msg})).is_ok();
                 if !ok {
@@ -1048,8 +1167,9 @@ impl App {
     }
     pub fn copy(&mut self, s: String) {
         if let Some(c) = self.clipboard() {
-            let _ = c.set_text(s);
+            let _ = c.set_text(s.clone());
         }
+        self.copied = Some(s);
         self.note = Some((self.lang.t(T::copied).into(), self.now + 1.2));
         self.wake();
     }
@@ -1305,6 +1425,16 @@ impl App {
                 let at = self.want.take().and_then(|w| w.1);
                 self.want = Some((id, at));
             }
+            Msg::News(n) => {
+                self.news = n;
+                self.arrange(false);
+            }
+            Msg::Building(p) => self.built = Some(p),
+            Msg::Built(Ok(())) => (self.built, self.ready) = (Some(100), true),
+            Msg::Built(Err(e)) => {
+                self.built = None;
+                self.note = Some((format!("{}. {e}", self.lang.t(T::no_update)).trim_end_matches(". ").into(), self.now + 8.0));
+            }
             Msg::Note(n) => self.note = Some((n, self.now + 5.0)),
         }
     }
@@ -1457,6 +1587,12 @@ impl App {
             }
             Act::Answer(id, n) => self.answer(&id, n),
             Act::Send => self.submit(),
+            Act::Update => {
+                if let (Some(n), None) = (self.news, self.built) {
+                    self.built = Some(0);
+                    update::prepare(n, self.send.clone());
+                }
+            }
             Act::Plus => {
                 if self.making {
                     self.making = false;
@@ -1986,6 +2122,7 @@ impl App {
 
     pub fn key(&mut self, key: &Key, plain: &Key, digit: Option<u8>, text: Option<&str>) {
         self.wake();
+        self.pressed = self.now;
         let m = self.mods;
         let (ctrl, alt, shift) = (m.control_key(), m.alt_key(), m.shift_key());
         let named = if let Key::Named(n) = key { Some(*n) } else { None };
@@ -2273,7 +2410,7 @@ impl App {
             let gone = std::mem::replace(&mut self.now, 0.0);
             self.last = 0.0;
             self.note = None;
-            (self.scrolled, self.sized, self.slashed) = (self.scrolled - gone, self.sized - gone, self.slashed - gone);
+            (self.scrolled, self.sized, self.slashed, self.pressed) = (self.scrolled - gone, self.sized - gone, self.slashed - gone, self.pressed - gone);
             self.light.flare(self.light.rest, 0.0, 0.01);
         }
         let dt = ((self.now - self.last) as f32).clamp(0.001, if self.moving { 0.05 } else { 0.012 });
@@ -2332,6 +2469,18 @@ impl App {
         if matches!(&self.voice, Voice::Listening(r) if r.over()) {
             self.talk();
         }
+        self.news_o.t = (self.news.is_some() || self.built.is_some()) as u8 as f32;
+        m |= self.news_o.step(big);
+        let near = |pace: f32| 1.0 - (-real * pace).exp();
+        match self.built {
+            None => self.bar = 0.0,
+            Some(p) => {
+                self.bar += (p as f32 / 100.0 - self.bar).max(0.0) * near(4.0);
+                // Nobody knows how long a package takes, so the bar comes slowly closer to its end by itself.
+                self.bar += (0.97 - self.bar).max(0.0) * near(if p >= update::LAST { 0.07 } else { 0.015 });
+            }
+        }
+        self.change = self.ready && self.quiet();
         self.level.t = if let Voice::Listening(r) = &self.voice { r.level() } else { 0.0 };
         m |= self.level.step(real);
         let talking = matches!(self.voice, Voice::Listening(_) | Voice::Writing(_));
@@ -2342,9 +2491,9 @@ impl App {
         let making = self.sessions.iter().any(|s| s.shots.iter().any(|q| q.making.is_some()));
         if self.moving {
             Next::Now
-        } else if making || talking || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
+        } else if making || talking || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
             Next::In(1.0 / 30.0)
-        } else if self.note.is_some() {
+        } else if self.note.is_some() || self.ready {
             Next::In(0.3)
         } else if self.window_focus && (self.field_o.x > 0.5 || self.form.at.is_some()) {
             Next::In(0.53)

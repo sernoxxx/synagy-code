@@ -861,6 +861,28 @@ impl App {
         self.sessions = ss;
     }
 
+    /// The button for a new version, and how much room it takes. It fills up while that is made ready.
+    fn update_button(&mut self, right: f32, cy: f32, tight: bool) -> f32 {
+        if self.news_o.x < 0.01 {
+            return 0.0;
+        }
+        let words = [T::update, T::updating].map(|t| self.lang.t(t));
+        let w = if tight { 38.0 } else { words.iter().map(|t| self.t.width(&self.b, t, 14.0, 600)).fold(0.0, f32::max) + 28.0 };
+        let r = Rect::new(right - w, cy - 19.0, w, 38.0);
+        let k = self.warm(&Act::Update);
+        self.b.alpha = self.news_o.x;
+        let part = if self.built.is_some() { self.bar } else { 1.0 };
+        self.b.boxed(r, 19.0, veil(0.12));
+        self.b.clip = Rect::new(r.x, r.y, r.w * part, r.h);
+        self.b.boxed(r, 19.0, mix(blue(), theme::glow(0x3d86ff, 1.0), k));
+        self.b.free(self.w, self.h);
+        let ink = mix(t1(), on_accent(), part);
+        if tight { self.icon(r.cx(), cy, icons::UPDATE, 17.0, 2.0, ink) } else { self.mid(r.cx(), cy, words[self.built.is_some() as usize], 14.0, 600, ink) }
+        self.b.alpha = 1.0;
+        self.hot(r, Act::Update);
+        w + 10.0
+    }
+
     fn toolbar(&mut self) {
         let r = self.tools.now();
         if r.w < 20.0 {
@@ -870,21 +892,33 @@ impl App {
         self.b.boxed(r, round, veil(0.042));
         self.round(r.right() - 28.0, r.cy(), 44.0, icons::TUNE, 19.0, Act::Settings);
         self.round(r.right() - 72.0, r.cy(), 44.0, icons::PLUS, 19.0, Act::New);
+        let tight = r.w < 480.0;
+        let taken = 104.0 + self.update_button(r.right() - 98.0, r.cy(), tight) * self.news_o.x;
         if self.narrow() {
             return;
         }
-        let l: Vec<_> = self.limits.iter().filter(|l| self.shown(&l.name)).cloned().collect();
+        let mut l: Vec<_> = self.limits.iter().filter(|l| self.shown(&l.name)).cloned().collect();
         if l.is_empty() {
             return;
         }
-        let tight = r.w < 480.0;
         let k = self.warm(&Act::Limits);
         let mut x = r.x + 16.0;
         let start = r.x + 6.0;
         // Lay out first, so that the hover body fits its content.
-        let ws: Vec<f32> = l.iter().map(|q| if q.money.is_some() { 23.0 + self.t.width(&self.b, q.money.as_deref().unwrap_or(""), 14.0, 600) } else if tight { 26.0 } else { 34.0 + self.t.width(&self.b, &format!("{} %", q.tightest()), 14.0, 600) }).collect();
-        let whole = ws.iter().sum::<f32>() + 18.0 * (l.len() - 1) as f32 + 22.0;
-        let whole = whole.min(r.w - 104.0);
+        let mut widths = |tight: bool| -> Vec<f32> { l.iter().map(|q| if q.money.is_some() { 23.0 + self.t.width(&self.b, q.money.as_deref().unwrap_or(""), 14.0, 600) } else if tight { 26.0 } else { 34.0 + self.t.width(&self.b, &format!("{} %", q.tightest()), 14.0, 600) }).collect() };
+        let whole = |ws: &[f32]| ws.iter().sum::<f32>() + 18.0 * (ws.len() - 1) as f32 + 22.0;
+        let room = r.w - taken;
+        // Rings alone if there is no room for the numbers, and nothing that is cut in half.
+        let mut ws = widths(tight);
+        let tight = tight || whole(&ws) > room;
+        if tight {
+            ws = widths(true);
+        }
+        while ws.len() > 1 && whole(&ws) > room {
+            ws.pop();
+            l.pop();
+        }
+        let whole = whole(&ws).min(room);
         self.b.boxed(Rect::new(start, r.cy() - 22.0, whole, 44.0), 22.0, veil(0.06 * k));
         self.b.clip = Rect::new(start, r.y, whole, r.h);
         for (q, w) in l.iter().zip(&ws) {
