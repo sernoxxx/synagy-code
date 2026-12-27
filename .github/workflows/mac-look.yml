@@ -11,9 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, name: synagy-code-macos-aarch64 }
-          - { target: x86_64-apple-darwin, name: synagy-code-macos-x86_64 }
-    runs-on: macos-latest
+          - { target: aarch64-apple-darwin, name: synagy-code-macos-aarch64, os: macos-15 }
+          - { target: x86_64-apple-darwin, name: synagy-code-macos-x86_64, os: macos-15-intel }
+    runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -32,17 +32,33 @@ jobs:
           codesign -dv "$HOME/Applications/Synagy Code.app" 2>&1 | head -5
           otool -L "$HOME/Applications/Synagy Code.app/Contents/MacOS/scode"
           mkdir -p look
-          open "$HOME/Applications/Synagy Code.app" --stderr look/err.txt --stdout look/out.txt
-          sleep 6
+          system_profiler SPDisplaysDataType | head -30
+          A="$HOME/Applications/Synagy Code.app"
+          open "$A" --env SCODE_FRAMES=1 --stderr $PWD/look/err.txt --stdout $PWD/look/out.txt
+          sleep 4
+          screencapture -x look/1-empty.png
           python3 scripts/mac-look.py
-          sleep 5
-          screencapture -x look/${{ matrix.name }}.png
-          ps axo pid,ppid,pgid,command | grep [s]code | tee look/ps.txt
-          cat look/err.txt look/out.txt || true
-          ls -la ~/.local/state/synagy-code ~/.cache/synagy-code || true
+          sleep 3
+          screencapture -x look/2-after3.png
+          P=$(pgrep -f 'MacOS/scode$')
+          sample $P 3 -file look/sample.txt >/dev/null || true
+          ps -o pid,%cpu,time,command -p $P
+          sleep 10
+          screencapture -x look/3-after16.png
+          osascript -e 'tell application "Synagy Code" to activate' || true
+          sleep 4
+          screencapture -x look/4-front.png
+          kill $P; sleep 1
+          mkdir -p ~/.config/synagy-code; printf '[glass]\non = false\n' > ~/.config/synagy-code/config.toml
+          ls ~/Library/Application\ Support | grep -i synagy || true
+          open "$A" --env SCODE_FRAMES=1 --stderr $PWD/look/err2.txt --stdout $PWD/look/out2.txt
+          sleep 8
+          screencapture -x look/5-noglass.png
+          tail -5 look/err.txt look/err2.txt
+          P=$(pgrep -f 'MacOS/scode$'); kill $P; sleep 1
           scode --stop
           sleep 2
-          ps axo pid,command | grep [s]code || true
+          ps axo pid,command | grep "MacOS/[s]code" || true
       - uses: actions/upload-artifact@v7
         if: always()
         with:
