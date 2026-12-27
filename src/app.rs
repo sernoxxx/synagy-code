@@ -476,6 +476,8 @@ impl App {
             self.making = false;
             let draft = self.focused_mut().map(|s| std::mem::take(&mut s.draft)).unwrap_or_default();
             self.edit.set(&draft);
+            // The folded lines still belong to the text of the session before.
+            self.fold();
             self.flash(None);
         }
         self.look();
