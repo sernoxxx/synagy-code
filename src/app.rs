@@ -11,6 +11,7 @@ use crate::lang::{self, Lang, T};
 use crate::lever::Lever;
 use crate::light::Light;
 use crate::limits::{self, Limit, Order, Plan, Problem, Source};
+use crate::last::{self, Last};
 use crate::models::{self, Model, Used};
 use crate::notify;
 use crate::os::browse;
@@ -1015,7 +1016,7 @@ impl App {
         let e = effort.unwrap_or(used.effort.clone());
         let e = if m.efforts.contains(&e) { e } else { String::new() };
         let s = &mut self.sessions[i];
-        let new = Used { model: if whole { m.name.clone() } else { used.model }, effort: e.clone() };
+        let new = Used { model: if whole { m.name.clone() } else { used.model }, effort: e.clone(), ultra: used.ultra };
         if whole {
             s.wanted = Some((new.clone(), s.uses()));
         }
@@ -1033,6 +1034,28 @@ impl App {
             // What the agent shows by now is what counts.
             send(Msg::Settled(id));
         });
+    }
+
+    /// Tells the server what a session would have to be started with to be as it is now. `new` says that it was just
+    /// picked, so new sessions start with it too. Agents with a command of the user's own are left alone.
+    fn keep_model(&self, id: &str, new: bool) {
+        let Some(s) = self.session(id).filter(|s| s.pane.own.is_none()) else { return };
+        let Some(agent) = s.pane.agent.as_deref().and_then(models::known) else { return };
+        let u = s.used.clone().unwrap_or_default();
+        let mut p = Last { effort: u.effort, ultra: u.ultra, ..Default::default() };
+        if agent != "claude" {
+            let Some(m) = models::of(&self.models, agent).into_iter().find(|m| models::same(m, &u.model)) else { return };
+            // Codex always shows its effort. Without one, this is not the line that says what it uses.
+            if agent == "codex" && p.effort.is_empty() && !m.efforts.is_empty() {
+                return;
+            }
+            p.model = m.id;
+        }
+        let (h, id, with) = (self.host.clone(), id.to_string(), last::flags(agent, &p));
+        std::thread::spawn(move || h.ask("with", json!({"id": id, "with": [agent, with]})));
+        if new && ["codex", "hermes"].contains(&agent) {
+            last::save(agent, p);
+        }
     }
 
     fn answer(&mut self, id: &str, n: u8) {
@@ -1843,13 +1866,21 @@ impl App {
             Msg::Used(id, mut u) => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id() == id) {
                     // Hermes shows its model, but not the effort: the last one picked here stays.
-                    if u.effort.is_empty() && s.pane.agent.as_deref() == Some("hermes") {
-                        u.effort = s.uses().effort;
+                    let before = s.uses().effort;
+                    let new = std::mem::replace(&mut s.known, true);
+                    if new && !before.is_empty() && s.pane.agent.as_deref() == Some("hermes") {
+                        u.effort = before;
                     }
                     s.used = Some(u);
                     if !s.held && s.sent < 2 {
                         s.picked = None;
                     }
+                    self.keep_model(&id, new);
+                }
+            }
+            Msg::Picked(id, p) => {
+                if self.session(&id).is_some_and(|s| s.pane.own.is_none()) {
+                    last::save("claude", p);
                 }
             }
             Msg::Full(id, f) => {
@@ -1873,6 +1904,7 @@ impl App {
                     let p = if s.held || s.sent > 0 { None } else { s.picked.take() };
                     if let (Some(p), Some(u), Some("hermes")) = (p, &mut s.used, s.pane.agent.as_deref()) {
                         u.effort = p.effort;
+                        self.keep_model(&id, true);
                     }
                 }
             }
@@ -2235,9 +2267,10 @@ impl App {
                     Act::Start(Some(k)) => Start::Kind(AGENTS[k].1),
                     _ => Start::Shell,
                 };
+                let with = if let Act::Start(Some(k)) = a { Some((AGENTS[k].0, last::start(AGENTS[k].0))) } else { None };
                 let Some(Card::New { cwd, at }) = self.card.take() else { return };
                 self.want = Some((String::new(), at));
-                self.host.create(&self.send, cwd, what);
+                self.host.create(&self.send, cwd, what, with);
             }
             Act::Settings => self.toggle(Card::Settings),
             Act::Missing => {

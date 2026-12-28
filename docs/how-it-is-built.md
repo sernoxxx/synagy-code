@@ -10,6 +10,7 @@
 | `src/app.rs` | sessions, places, mouse and keys |
 | `src/view.rs`, `src/light.rs` | drawing and light |
 | `src/models.rs` | what models and efforts an agent has, which one it uses, and how to change it |
+| `src/last.rs` | what was picked last with an agent, and how a new session starts with it |
 | `src/runs.rs` | finds the commands that agents have running |
 | `src/settings.rs`, `src/theme.rs` | the settings window, colours |
 | `src/limits.rs` | asks for the limits and reads the answers |

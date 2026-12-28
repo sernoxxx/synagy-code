@@ -6,11 +6,13 @@ Under Agents, give it a name and the command that starts it. It then stands in t
 
 ## An agent is missing
 
-The list for new sessions has every agent whose command is found on this computer, and it is read again each time you open it. **Agent missing?** in that list shows which ones were not found, and the command that was looked for. A desktop app alone is not enough: OpenCode, for example, needs `opencode` in the terminal. On Windows, agents inside WSL are not found.
+The list for new sessions has every agent whose command is found on this computer, and it is read again each time you open it. **Agent missing?** in that list shows which ones were not found, and the command that was looked for. A desktop app alone is not enough: OpenCode, for example, needs `opencode` in the terminal. Take its version 2 (`npm install -g @opencode/cli`): the older `opencode-ai` stops with "Database is not empty and has no session table" once a newer OpenCode was used on the same computer. On Windows, agents inside WSL are not found.
 
 ## Model and effort
 
 Both stand in the text field of a session. Click them to pick another, always from what this agent offers. Pull the effort with the mouse or turn it with the wheel. This works with Claude Code, Codex, Antigravity, OpenCode and Hermes, and it is done with the agent's own command. What that means for each of them stands under [Good to know](good-to-know.md).
+
+What you pick last is what new sessions start with, for each agent by itself. It does not matter whether you pick it here or with the agent's own command. In Claude Code, an effort that you pick for one session only stays in that session, except for Max and Ultracode, which it never saves. Your own agents start with exactly the command you gave them.
 
 ## Context
 

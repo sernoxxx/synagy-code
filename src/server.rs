@@ -259,17 +259,26 @@ struct Kept {
     agent: Option<String>,
     /// The number of its conversation, if the agent has one that can be continued.
     talk: Option<String>,
+    /// An agent, and what its command gets in addition, so that it has the same model and effort again.
+    with: Option<(String, String)>,
+}
+/// A command and what it gets in addition.
+pub fn join(line: &str, with: &str) -> String {
+    if with.is_empty() { line.into() } else { format!("{line} {with}") }
 }
 impl Kept {
     fn again(&self) -> Option<String> {
         // Only what such a number consists of gets into a shell.
         let talk = self.talk.as_ref().filter(|t| t.len() > 8 && t.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
-        match (self.agent.as_deref(), talk) {
+        let line = match (self.agent.as_deref(), talk) {
             (Some("claude"), Some(t)) => Some(format!("{} --resume {t}", os::typed("claude"))),
             (Some("codex"), Some(t)) => Some(format!("{} resume {t}", os::typed("codex"))),
             (None, _) if self.own.is_none() => None,
             _ => self.run.clone(),
-        }
+        };
+        // Another agent in the same session would not know these words.
+        let with = self.with.as_ref().filter(|w| self.agent.as_ref() == Some(&w.0));
+        line.map(|l| join(&l, with.map_or("", |w| &w.1)))
     }
 }
 
@@ -616,7 +625,7 @@ impl Server {
             "create" => {
                 let word = |k: &str| p[k].as_str().filter(|t| !t.is_empty()).map(String::from);
                 let run = word("run");
-                let k = Kept { cwd: word("cwd").unwrap_or_default(), own: word("own"), run: run.clone(), ..Default::default() };
+                let k = Kept { cwd: word("cwd").unwrap_or_default(), own: word("own"), run: word("bare").or(run.clone()), with: serde_json::from_value(p["with"].clone()).ok(), ..Default::default() };
                 Ok(self.open(k, run, serde_json::from_value(p["env"].clone()).ok())?.into())
             }
             "close" => {
@@ -641,6 +650,12 @@ impl Server {
             }
             "prompt" => {
                 self.at(p)?.prompt(text());
+                Ok(Value::Null)
+            }
+            // The model or the effort of a session is another one now.
+            "with" => {
+                self.at(p)?.lock().kept.with = serde_json::from_value(p["with"].clone()).ok();
+                self.keep();
                 Ok(Value::Null)
             }
             "seen" => {
@@ -1039,6 +1054,10 @@ mod tests {
         assert_eq!(k("claude", "x; rm -rf /", "claude"), Some("claude".into()));
         assert_eq!(k("amp", "", "amp"), Some("amp".into()));
         assert_eq!(Kept { run: Some("claude".into()), ..Default::default() }.again(), None);
+        let with = |agent: &str, talk: Option<&str>, with: &str| Kept { agent: Some(agent.into()), talk: talk.map(String::from), run: Some(agent.into()), with: Some(("claude".into(), with.into())), ..Default::default() }.again();
+        assert_eq!(with("claude", Some("0b9f6c1e-aa11"), "--effort max"), Some("claude --resume 0b9f6c1e-aa11 --effort max".into()));
+        assert_eq!(with("claude", None, "--effort max"), Some("claude --effort max".into()));
+        assert_eq!(with("codex", None, "--effort max"), Some("codex".into()));
     }
 
     #[test]

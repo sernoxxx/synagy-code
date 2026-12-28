@@ -86,6 +86,8 @@ pub fn named(args: &[String]) -> Option<&'static str> {
         match a.as_str() {
             // The program itself follows, not a file. Windows hands over whole lines that way.
             "-e" | "--eval" | "-p" | "--print" => return None,
+            // Hermes brings its start along as a program text.
+            "-c" if python && rest.next().is_some_and(|t| t.contains("from hermes_cli.main import main")) => return Some("hermes"),
             "-c" if name != "cmd" && name != "pwsh" && name != "powershell" => return None,
             "-m" if python => return rest.next().and_then(|m| by_word(m)),
             _ if a.starts_with('-') || name == "cmd" && a.starts_with('/') => {}
@@ -285,6 +287,8 @@ mod tests {
     fn knows_an_agent_by_how_it_was_started() {
         assert_eq!(named(&args("claude --resume 1")), Some("claude"));
         assert_eq!(named(&args("/home/me/.local/bin/claude")), Some("claude"));
+        let text = |t: &str| named(&["/x/bin/python3", "-I", "-c", t, "--reasoning", "low"].map(String::from));
+        assert_eq!((text("import sys\nfrom hermes_cli.main import main\nsys.exit(main())"), text("print('hermes')")), (Some("hermes"), None));
         assert_eq!(named(&args("node --no-warnings /usr/lib/node_modules/@openai/codex/bin/codex.js -m x")), Some("codex"));
         assert_eq!(named(&args(r"C:\nodejs\node.exe C:\npm\node_modules\@google\gemini-cli\bundle\index.js")), Some("gemini"));
         assert_eq!(named(&args("python3 -m hermes")), Some("hermes"));

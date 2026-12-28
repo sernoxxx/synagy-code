@@ -3,7 +3,8 @@
 
 use crate::host::{Host, Msg, Send};
 use crate::runs::Agents;
-use crate::{config, context, limits};
+use crate::last::{self, Last};
+use crate::{config, context, limits, procs};
 use crate::context::Full;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -26,6 +27,8 @@ pub struct Model {
 pub struct Used {
     pub model: String,
     pub effort: String,
+    /// Claude Code works with several agents on every task.
+    pub ultra: bool,
 }
 
 /// The models of each agent, and when they were asked for.
@@ -183,9 +186,13 @@ pub fn watch(h: Host, agents: Agents, lists: Lists, send: Send) {
             for (id, agent) in list {
                 let Some(agent) = known(&agent) else { continue };
                 load(&lists, agent, &send);
-                let (now, full) = if agent == "claude" {
+                let (mut now, full) = if agent == "claude" {
                     let n = notes.entry(id.clone()).or_default();
-                    (n.look(&h, &id), n.full)
+                    let now = n.look(&h, &id);
+                    if let Some(p) = n.pick.take() {
+                        send(Msg::Picked(id.clone(), p));
+                    }
+                    (now, n.full)
                 } else {
                     let list = of(&lists, agent);
                     let t = if list.is_empty() { String::new() } else { screen(&h, &id) };
@@ -198,6 +205,13 @@ pub fn watch(h: Host, agents: Agents, lists: Lists, send: Send) {
                         None => fulls.remove(&id),
                     };
                     send(Msg::Full(id.clone(), full));
+                }
+                if let Some(u) = now.as_mut().filter(|_| agent == "hermes") {
+                    // It does not show its effort. This is the one it was started with.
+                    u.effort = match last.get(&id) {
+                        Some(l) => l.effort.clone(),
+                        None => h.front(&id).and_then(|f| last::value(&procs::args(*f.first()?), "--reasoning")).unwrap_or_default(),
+                    };
                 }
                 if let Some(u) = now.filter(|u| last.get(&id) != Some(u)) {
                     last.insert(id.clone(), u.clone());
@@ -238,9 +252,12 @@ fn on_screen(t: &str, list: &[Model]) -> Option<Used> {
         }
         let (m, end) = hit?;
         let effort = row[end..].split([' ', '·']).map(str::to_lowercase).find(|w| m.efforts.contains(w)).unwrap_or_default();
-        Some(Used { model: m.name.clone(), effort })
+        Some(Used { model: m.name.clone(), effort, ultra: false })
     })
 }
+
+/// What a command of Claude Code answers begins with this in the record.
+const SAID: &str = "<local-command-stdout>";
 
 /// Claude Code writes the model and the effort of every answer into the record of a conversation.
 #[derive(Default)]
@@ -250,8 +267,11 @@ struct Notes {
     read: u64,
     model: String,
     effort: String,
+    ultra: bool,
     /// An effort picked in the session stays when the model changes.
     picked: bool,
+    /// The last pick that is meant for new sessions too, until it is passed on.
+    pick: Option<Last>,
     /// What the last answer took up.
     used: u64,
     full: Option<Full>,
@@ -264,7 +284,11 @@ fn claude_dir() -> PathBuf {
 impl Notes {
     fn look(&mut self, h: &Host, id: &str) -> Option<Used> {
         if self.pid.is_none_or(|p| p.1.elapsed() > Duration::from_secs(15)) {
-            self.pid = Some((*h.front(id)?.first()?, Instant::now()));
+            let pid = *h.front(id)?.first()?;
+            if self.pid.is_none_or(|p| p.0 != pid) {
+                self.begin(&procs::args(pid));
+            }
+            self.pid = Some((pid, Instant::now()));
         }
         let dir = claude_dir();
         let name = format!("{}.jsonl", conversation(self.pid?.0)?);
@@ -272,12 +296,7 @@ impl Notes {
             // A new conversation goes on with what was picked before.
             match std::fs::read_dir(dir.join("projects")).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.is_file()) {
                 Some(p) => (self.file, self.read, self.used, self.full) = (p, 0, 0, None),
-                None if !self.model.is_empty() => (self.used, self.full) = (0, None),
-                None => {
-                    let set = settings();
-                    self.model = title(set["model"].as_str().unwrap_or("opus"));
-                    self.effort = saved(&set, &self.model);
-                }
+                None => (self.used, self.full) = (0, None),
             }
         }
         if let Some(t) = self.more() {
@@ -285,7 +304,23 @@ impl Notes {
             self.take(&t, &set);
             self.full = (self.used > 0).then(|| context::claude(self.used, &self.model, &set));
         }
-        (!self.model.is_empty()).then(|| Used { model: self.model.clone(), effort: self.effort.clone() })
+        if self.model.is_empty() {
+            // There was no answer yet.
+            let set = settings();
+            self.model = title(set["model"].as_str().unwrap_or("opus"));
+            if !self.picked {
+                self.effort = saved(&set, &self.model);
+            }
+        }
+        Some(Used { model: self.model.clone(), effort: self.effort.clone(), ultra: self.ultra })
+    }
+
+    /// What the command that started it says goes before the settings.
+    fn begin(&mut self, args: &[String]) {
+        *self = Self { ultra: last::is_ultra(args), ..Self::default() };
+        if let Some(e) = last::value(args, "--effort") {
+            (self.effort, self.picked) = (e, true);
+        }
     }
 
     /// The whole lines that were added since the last look. A long record is only read from near its end.
@@ -308,7 +343,7 @@ impl Notes {
     }
 
     fn take(&mut self, t: &str, set: &Value) {
-        for l in t.lines().filter(|l| ["\"assistant\"", "\"compact_boundary\"", "<local-command-stdout>Set "].iter().any(|w| l.contains(w))) {
+        for l in t.lines().filter(|l| ["\"assistant\"", "\"compact_boundary\"", SAID].iter().any(|w| l.contains(w))) {
             let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
             if v["isSidechain"] == true {
                 continue;
@@ -327,19 +362,33 @@ impl Notes {
                 self.used = v["compactMetadata"]["postTokens"].as_u64().unwrap_or(0);
                 continue;
             }
-            let said = v["message"]["content"].as_str().or(v["content"].as_str()).and_then(|c| c.strip_prefix("<local-command-stdout>Set "));
+            let Some(said) = v["message"]["content"].as_str().or(v["content"].as_str()).and_then(|c| c.strip_prefix(SAID)) else { continue };
             let word = |t: &str| t.trim_start_matches(['`', ' ']).chars().take_while(char::is_ascii_alphanumeric).collect::<String>();
-            if let Some(m) = said.and_then(|s| s.strip_prefix("model to ")) {
+            // Whether new sessions are to have it too. A pick for one session only is not, but for the highest effort
+            // and for Ultracode there is no other way.
+            let mut keep = false;
+            if let Some(m) = said.strip_prefix("Set model to ") {
                 let name = m.trim_start_matches('`').split(['`', '(']).next().unwrap_or("").split(" and ").next().unwrap_or("").trim();
                 self.model = title(name);
                 let with = m.split(" with ").nth(1).map(word).filter(|w| LEVELS.contains(&w.as_str()));
                 match with {
-                    Some(e) => (self.effort, self.picked) = (e, true),
+                    Some(e) => (self.effort, self.picked, keep) = (e, true, m.contains("saved as your default")),
                     None if !self.picked => self.effort = saved(set, &self.model),
                     None => {}
                 }
-            } else if let Some(e) = said.and_then(|s| s.strip_prefix("effort level to ")).map(word) {
-                (self.effort, self.picked) = (e, true);
+            } else if let Some(e) = said.strip_prefix("Set effort level to ") {
+                (self.effort, self.picked) = (word(e), true);
+                keep = self.effort == "max" || e.contains("(saved");
+            } else if said.starts_with("Effort level set to auto") {
+                (self.effort, self.picked, keep) = (String::new(), true, true);
+            } else if !said.starts_with("Ultracode o") {
+                continue;
+            }
+            if let Some(on) = said.split("Ultracode ").skip(1).map(word).find(|w| w == "on" || w == "off") {
+                (self.ultra, keep) = (on == "on", true);
+            }
+            if keep {
+                self.pick = Some(Last { effort: self.effort.clone(), ultra: self.ultra, at: v["timestamp"].as_str().unwrap_or("").into(), ..Default::default() });
             }
         }
     }
@@ -524,10 +573,34 @@ mod tests {
         assert_eq!(after(said("Set effort level to max (this session only): Maximum")), is("Sonnet 5.6", "max"));
         assert_eq!(after(said("Set model to `Fable 5.2 (default)` and saved")), is("Fable 5.2", "max"));
         assert_eq!(after(answer("<synthetic>", "")), is("Fable 5.2", "max"));
+        assert_eq!(after(said("Effort level set to auto")), is("Fable 5.2", ""));
+        assert_eq!(after(answer("claude-fable-5-2", "max")), is("Fable 5.2", "max"));
         // The same words in a message or in the output of a command mean nothing.
         assert_eq!(after(json!({"type": "user", "message": {"content": "say <local-command-stdout>Set model to `Haiku`"}}).to_string()), is("Fable 5.2", "max"));
         assert_eq!(title("claude-haiku-4-5-20251001"), "Haiku 4.5");
         assert!(same(&model("opus", "Opus", "", &[]), "Opus 5.6") && !same(&model("x", "Claude Sonnet 5", "a", &[]), "Claude Sonnet 5 Fast"));
+    }
+
+    #[test]
+    fn notes_what_was_picked_for_new_sessions() {
+        let mut n = Notes::default();
+        n.begin(&["claude", "--effort", "xhigh", "--settings", "{\"ultracode\":true}"].map(String::from));
+        assert!((n.effort.as_str(), n.ultra, n.picked) == ("xhigh", true, true) && n.pick.is_none());
+        let mut pick = |t: &str| {
+            let l = json!({"type": "user", "timestamp": "2026-12-28T14:06:23.646Z", "message": {"content": format!("<local-command-stdout>{t}</local-command-stdout>")}});
+            n.take(&l.to_string(), &json!({}));
+            n.pick.take().map(|p| (p.effort, p.ultra, p.at.len()))
+        };
+        let is = |e: &str, ultra: bool| Some((e.to_string(), ultra, 24));
+        assert_eq!(pick("Set effort level to high (saved as your default for new sessions): Comprehensive"), is("high", true));
+        assert_eq!(pick("Set effort level to low (this session only): Quick"), None);
+        assert_eq!(pick("Set effort level to max (this session only): Maximum"), is("max", true));
+        assert_eq!(pick("Ultracode off. Effort stays max."), is("max", false));
+        assert_eq!(pick("Set effort level to xhigh (saved as your default for new sessions): Deeper · Ultracode on"), is("xhigh", true));
+        assert_eq!(pick("Set model to `Opus 5.6` and saved as your default for new sessions with `high` effort"), is("high", true));
+        assert_eq!(pick("Set model to `Sonnet 5.6` for this session only with `low` effort"), None);
+        assert_eq!(pick("Effort level set to auto"), is("", true));
+        assert_eq!(pick("Kept model as `Opus 5.6`"), None);
     }
 
     #[test]
