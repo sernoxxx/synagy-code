@@ -91,8 +91,14 @@ struct Main {
     /// The connection to the screen, and the window of the version before this one.
     wire: Vec<update::Wire>,
     before: Option<(update::Hold, update::Stood)>,
+    /// Whether the window is maximized, or was when it closed. Desktops without title bars do not keep that themselves.
+    large: bool,
     begun: Instant,
     shown: bool,
+}
+
+fn large_file() -> std::path::PathBuf {
+    config::state().join("maximized")
 }
 
 impl Main {
@@ -135,6 +141,9 @@ impl Main {
                 attr = attr.with_position(PhysicalPosition::new(x, y));
             }
         }
+        if tiled && self.before.is_none() {
+            attr = attr.with_maximized(self.large);
+        }
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attr))
             .build(el, ConfigTemplateBuilder::new().with_alpha_size(0), |l| l.reduce(|a, b| if b.num_samples() < a.num_samples() { b } else { a }).expect("a GL config"))
@@ -158,6 +167,7 @@ impl Main {
         });
         let mut app = app::App::new(gfx, config::Config::load(), host::Host::new(self.session.clone()), send);
         let (size, scale) = (window.inner_size(), window.scale_factor() as f32);
+        app.bare = tiled;
         app.resize(size.width as f32 / scale, size.height as f32 / scale, scale);
         window.set_ime_allowed(true);
         window.request_redraw();
@@ -188,6 +198,13 @@ impl Main {
         }
         // Where the screen does not set the pace, this does: never more than 250 pictures a second.
         let soon = Instant::now() + Duration::from_millis(4);
+        let (large, full) = (gl.window.is_maximized(), gl.window.fullscreen().is_some());
+        app.zoomed = large || full;
+        // At first the desktop has not answered yet.
+        if app.bare && !full && large != self.large && self.begun.elapsed() > Duration::from_secs(1) {
+            self.large = large;
+            config::write(&large_file(), if large { "yes" } else { "no" });
+        }
         let next = app.tick();
         app.paint();
         gl.window.set_cursor(app.pointer());
@@ -274,7 +291,7 @@ impl ApplicationHandler<host::Msg> for Main {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => resize(app, s, scale),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => resize(app, gl.window.inner_size(), scale_factor as f32),
-            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::RedrawRequested => return self.draw(),
             WindowEvent::Focused(f) => {
                 app.window_focus = f;
                 app.focus_changed();
@@ -308,6 +325,14 @@ impl ApplicationHandler<host::Msg> for Main {
             WindowEvent::DroppedFile(p) if app.check.is_some() => app.check_drop(p),
             WindowEvent::DroppedFile(p) => app.message(host::Msg::Attach(p)),
             _ => {}
+        }
+        match app.wish.take() {
+            Some(app::Wish::Move) => {
+                let _ = gl.window.drag_window();
+            }
+            Some(app::Wish::Zoom) if gl.window.fullscreen().is_some() => gl.window.set_fullscreen(None),
+            Some(app::Wish::Zoom) => gl.window.set_maximized(!gl.window.is_maximized()),
+            None => {}
         }
     }
 }
@@ -362,7 +387,7 @@ fn main() {
     };
     let wire = update::wires().into_iter().filter(|s| !other.contains(s)).collect();
     let frames = std::env::var_os("SCODE_FRAMES").map(|_| (Instant::now(), 0));
-    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, begun: Instant::now(), shown: !cfg!(target_os = "linux") };
+    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, large: std::fs::read_to_string(large_file()).is_ok_and(|t| t.trim() == "yes"), begun: Instant::now(), shown: !cfg!(target_os = "linux") };
     let r = el.run_app(&mut m);
     notify::clear();
     if let Some(e) = m.failed.or(r.err().map(|e| e.to_string())) {
