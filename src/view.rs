@@ -1227,6 +1227,7 @@ impl App {
                 for (i, a) in self.cfg.agents.iter().enumerate().filter(|a| !a.1.name.trim().is_empty() && !a.1.command.trim().is_empty()) {
                     v.push(Row::Item { icon: None, logo: Some(""), text: a.name.trim().into(), sub: String::new(), right: String::new(), tick: false, act: Act::StartOwn(i) });
                 }
+                v.push(item(icons::HELP, l.t(T::missing), Act::Missing));
                 v.push(item(icons::TERMINAL, l.t(T::shell), Act::Start(None)));
                 v.push(item(icons::COMPARE, l.t(T::check), Act::Check(Do::Open)));
                 v.push(item(icons::BREAK, l.t(T::pause), Act::Pause));
@@ -1375,7 +1376,7 @@ impl App {
                 }
             }
             Row::Item { icon, logo, text, sub, right, tick, act } => {
-                let k = self.warm(&act);
+                let k = if act == Act::Nothing { 0.0 } else { self.warm(&act) };
                 self.b.boxed(r, 16.0, veil(0.08 * k));
                 let ink = mix(t2(), t1(), k);
                 let mut x = left;

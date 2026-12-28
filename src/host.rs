@@ -81,6 +81,8 @@ pub enum Msg {
     Installed(Option<Result<(), String>>),
     Folder(String),
     Created(String),
+    /// The agents that are installed now, by their place in the list.
+    Agents(Vec<usize>),
     /// Whether there is a new version of this program, and where.
     News(Option<crate::update::News>),
     /// Percent of the new version that is built.

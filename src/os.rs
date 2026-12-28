@@ -95,7 +95,7 @@ pub fn folder(k: Kind) -> PathBuf {
 /// Looks a program up in PATH and in the usual places of a desktop start, where PATH is short.
 pub fn find(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut more = vec![home().join(".local/bin"), home().join(".cargo/bin"), home().join(".npm-global/bin"), home().join(".bun/bin")];
+    let mut more = vec![home().join(".local/bin"), home().join(".cargo/bin"), home().join(".npm-global/bin"), home().join(".bun/bin"), home().join(".opencode/bin")];
     if cfg!(windows) {
         let own = |k: &str, rest: &str| std::env::var_os(k).map(|d| PathBuf::from(d).join(rest));
         more.extend([own("APPDATA", "npm"), own("LOCALAPPDATA", "Microsoft\\WinGet\\Links"), own("SystemRoot", "System32")].into_iter().flatten());
@@ -174,6 +174,49 @@ pub fn path() {
             std::env::set_var("PATH", p);
         }
     }
+}
+
+/// A program on Windows keeps the PATH it was started with. What was installed since then stands only in the registry, and
+/// is added here, so that new sessions find it too.
+pub fn renew_path() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+        let kept = [registry(MACHINE.0, MACHINE.1, "Path"), registry(HKEY_CURRENT_USER, "Environment", "Path")];
+        if let Some(p) = longer(&std::env::var_os("PATH").unwrap_or_default(), kept.into_iter().flatten()) {
+            std::env::set_var("PATH", p);
+        }
+    }
+}
+#[cfg(windows)]
+const MACHINE: (windows_sys::Win32::System::Registry::HKEY, &str) = (windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+/// This PATH with the folders of the others behind it, or None if it has them all.
+#[cfg(windows)]
+fn longer(now: &OsStr, others: impl Iterator<Item = std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    let mut all: Vec<PathBuf> = std::env::split_paths(now).collect();
+    let had = all.len();
+    for p in others {
+        for d in std::env::split_paths(&p).filter(|d| d.is_absolute()) {
+            if !all.iter().any(|a| a.as_os_str().eq_ignore_ascii_case(&d)) {
+                all.push(d);
+            }
+        }
+    }
+    (all.len() > had).then(|| std::env::join_paths(all).ok())?
+}
+/// A text in the registry, with the variables in it filled in.
+#[cfg(windows)]
+fn registry(root: windows_sys::Win32::System::Registry::HKEY, key: &str, name: &str) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(key), wide(name));
+    // Longer than a variable can be.
+    let mut text = vec![0u16; 32768];
+    let mut bytes = (text.len() * 2) as u32;
+    let r = unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), text.as_mut_ptr().cast(), &mut bytes) };
+    let end = text.iter().position(|c| *c == 0)?;
+    (r == 0 && end > 0).then(|| std::ffi::OsString::from_wide(&text[..end]))
 }
 
 /// Cuts this process off from the terminal that it was started in.
@@ -318,6 +361,17 @@ mod tests {
         assert_eq!((last("/home/me/shop"), last("/home/me/shop/"), last("shop")), ("shop", "shop", "shop"));
         #[cfg(windows)]
         assert_eq!(last(r"C:\Users\me\shop"), "shop");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn finds_what_was_installed_since() {
+        let kept = registry(MACHINE.0, MACHINE.1, "Path").unwrap();
+        assert!(kept.to_string_lossy().to_lowercase().contains(r"\system32") && !kept.to_string_lossy().to_lowercase().contains("%systemroot%"));
+        assert!(registry(MACHINE.0, "No such key", "Path").is_none());
+        let now = longer(OsStr::new(r"C:\one;C:\two"), [r"c:\TWO;C:\new tools;not\whole".into(), "".into()].into_iter()).unwrap();
+        assert_eq!(now, r"C:\one;C:\two;C:\new tools");
+        assert!(longer(&now, [r"C:\New Tools".into()].into_iter()).is_none());
     }
 
     #[test]

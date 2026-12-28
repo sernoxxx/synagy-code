@@ -69,6 +69,12 @@ pub const AGENTS: [(&str, &str, &str); 24] = [
     ("qwen", "qwen", "Qwen Code"),
 ];
 
+/// Which of them this computer has.
+fn installed() -> Vec<usize> {
+    crate::os::renew_path();
+    (0..AGENTS.len()).filter(|&i| config::find(AGENTS[i].1).is_some()).collect()
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
     Nothing,
@@ -104,6 +110,8 @@ pub enum Act {
     OtherFolder,
     Start(Option<usize>),
     StartOwn(usize),
+    /// Says why an agent is not in the list.
+    Missing,
     Settings,
     Tab(Tab),
     Page(Option<Page>),
@@ -444,7 +452,7 @@ impl App {
         let limits_to = limits::watch(send.clone());
         let _ = limits_to.send(Order::Plan(Plan::of(&cfg)));
         update::watch(send.clone());
-        let agents = (0..AGENTS.len()).filter(|&i| config::find(AGENTS[i].1).is_some()).collect();
+        let agents = installed();
         let lang = lang::pick(&cfg.language);
         let glass_o = Spring::unit(cfg.glass.on as u8 as f32, 150.0, 1.0);
         let mut app = Self {
@@ -1942,6 +1950,7 @@ impl App {
                 let at = self.want.take().and_then(|w| w.1);
                 self.want = Some((id, at));
             }
+            Msg::Agents(a) => self.agents = a,
             Msg::News(n) => {
                 self.news = n;
                 self.arrange(false);
@@ -2065,6 +2074,11 @@ impl App {
         self.card_scroll.snap(0.0);
         if matches!(c, Card::Limits | Card::Settings) {
             let _ = self.limits_to.send(Order::Look);
+        }
+        // One that was installed since the start is found without a new start.
+        if matches!(c, Card::New { .. } | Card::Settings) {
+            let send = self.send.clone();
+            std::thread::spawn(move || send(Msg::Agents(installed())));
         }
         self.card = Some(c);
         self.play(Sound::Window);
@@ -2226,6 +2240,11 @@ impl App {
                 self.host.create(&self.send, cwd, what);
             }
             Act::Settings => self.toggle(Card::Settings),
+            Act::Missing => {
+                self.open(Card::Settings);
+                self.set(Act::Tab(Tab::Agents));
+                self.set(Act::Page(Some(Page::Missing)));
+            }
             Act::ShowLimit(n) => self.show_limit(n),
             Act::Shot(p) => self.show(p),
             Act::NewAt(id, side) => {

@@ -151,6 +151,10 @@ words! {
     own_agents: "Your own", "Eigene";
     new_agent: "New agent", "Neuer Agent";
     add_agent: "Add an agent", "Agent hinzufügen";
+    missing: "Agent missing?", "Fehlt ein Agent?";
+    missing_why: "An agent is offered as soon as its command is found, the one you would type in a terminal. A desktop app alone is not enough.", "Ein Agent wird angeboten, sobald sein Befehl gefunden wird, also der, den du im Terminal eintippst. Eine Desktop-App allein reicht nicht.";
+    missing_wsl: "Agents inside WSL are not found. Install them on Windows itself.", "Agents in WSL werden nicht gefunden. Installiere sie unter Windows selbst.";
+    missing_list: "Not found, and the command looked for", "Nicht gefunden, und der gesuchte Befehl";
     remove_agent: "Remove this agent", "Agent entfernen";
     remove_sure: "Really remove? Click again", "Wirklich entfernen? Nochmal klicken";
     offer: "Offer for new sessions", "Für neue Sessions anbieten";
