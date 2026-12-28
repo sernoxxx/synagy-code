@@ -20,7 +20,9 @@
         if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sum) { throw 'The download is damaged. Please try it again.' }
         Expand-Archive $zip $dir
 
-        foreach ($f in 'syc.exe', 'scode.exe') {
+        foreach ($f in 'synagy-talk.exe', 'syc.exe', 'scode.exe') {
+            # Versions up to 0.5.1 have no synagy-talk.
+            if (-not (Test-Path (Join-Path $dir "synagy-code\$f"))) { continue }
             $to = Join-Path $bin $f
             if (Test-Path $to) {
                 # A running program cannot be written over, but it can be moved out of the way. Synagy Code removes it later.

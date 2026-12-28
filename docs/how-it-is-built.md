@@ -4,6 +4,8 @@
 | --- | --- |
 | `src/server.rs` | the server in the background: runs the terminals, keeps them, tells the window what happens |
 | `src/host.rs` | the window's side of it: the socket and the terminal streams |
+| `src/talk.rs` | `synagy-talk`: agents list, write to and read each other |
+| `src/near.rs`, `src/syc.rs`, `src/synagy-talk.rs` | the short commands, which start the `scode` next to them |
 | `src/agents.rs`, `assets/agents` | which agent runs, and whether it works, asks or is done, read from its screen |
 | `src/procs.rs` | the list of processes |
 | `src/term.rs` | reads the frames, finds new words, questions and input boxes |

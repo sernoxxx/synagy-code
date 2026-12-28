@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `synagy-talk`: the agents talk to each other. `who` lists them, `send` gives one a message with the address for an answer, `read` shows the end of its terminal. `scode talk` does the same.
+
 ## 0.5.1
 
 - New sessions start with the effort you picked last, also with Max and Ultracode, which Claude Code forgets by itself. Codex and Hermes start with the last model and effort.

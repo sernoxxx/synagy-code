@@ -169,6 +169,16 @@ impl Host {
         }
     }
 
+    /// The sessions as they are right now.
+    pub fn list(&self) -> Result<Vec<Pane>, String> {
+        let mut s = Stream::connect(&self.socket).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(8))).ok();
+        writeln!(s, "{}", json!({"method": "watch"})).map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
+        serde_json::from_str(&line).map_err(|e| e.to_string())
+    }
+
     /// Runs a request without waiting for it; a failure is reported to the window.
     pub fn tell(&self, send: &Send, method: &'static str, params: Value) {
         let (h, send, way) = (self.clone(), send.clone(), self.way());

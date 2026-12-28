@@ -52,7 +52,9 @@ linux() {
     version="$("$new/scode" --version 2>/dev/null)" || stop "This Linux is too old for the finished download. It can be built: https://github.com/sernoxxx/synagy-code"
     mkdir -p "$prefix/share/applications" "$prefix/share/icons/hicolor/scalable/apps"
     # A running scode must not be written over, so the new file takes its name.
-    for f in syc scode; do
+    for f in synagy-talk syc scode; do
+        # Versions up to 0.5.1 have no synagy-talk.
+        [ -f "$new/$f" ] || continue
         cp "$new/$f" "$prefix/bin/.$f.new"
         chmod 755 "$prefix/bin/.$f.new"
         mv -f "$prefix/bin/.$f.new" "$prefix/bin/$f"
@@ -71,7 +73,11 @@ mac() {
     cp -R "$new/$app" "$apps/.$app.new"
     rm -rf "${apps:?}/$app"
     mv "$apps/.$app.new" "$apps/$app"
-    for f in syc scode; do ln -sf "$apps/$app/Contents/MacOS/$f" "$prefix/bin/$f"; done
+    for f in synagy-talk syc scode; do
+        # Versions up to 0.5.1 have no synagy-talk.
+        [ -f "$apps/$app/Contents/MacOS/$f" ] || continue
+        ln -sf "$apps/$app/Contents/MacOS/$f" "$prefix/bin/$f"
+    done
 }
 
 stop() {
