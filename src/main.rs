@@ -155,6 +155,7 @@ impl Main {
         });
         let mut app = app::App::new(gfx, config::Config::load(), host::Host::new(self.session.clone()), send);
         let (size, scale) = (window.inner_size(), window.scale_factor() as f32);
+        app.bare = tiled;
         app.resize(size.width as f32 / scale, size.height as f32 / scale, scale);
         window.set_ime_allowed(true);
         window.request_redraw();
@@ -185,6 +186,7 @@ impl Main {
         }
         // Where the screen does not set the pace, this does: never more than 250 pictures a second.
         let soon = Instant::now() + Duration::from_millis(4);
+        app.zoomed = gl.window.is_maximized() || gl.window.fullscreen().is_some();
         let next = app.tick();
         app.paint();
         gl.window.set_cursor(app.pointer());
@@ -271,7 +273,7 @@ impl ApplicationHandler<host::Msg> for Main {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => resize(app, s, scale),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => resize(app, gl.window.inner_size(), scale_factor as f32),
-            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::RedrawRequested => return self.draw(),
             WindowEvent::Focused(f) => {
                 app.window_focus = f;
                 app.focus_changed();
@@ -305,6 +307,14 @@ impl ApplicationHandler<host::Msg> for Main {
             WindowEvent::DroppedFile(p) if app.check.is_some() => app.check_drop(p),
             WindowEvent::DroppedFile(p) => app.message(host::Msg::Attach(p)),
             _ => {}
+        }
+        match app.wish.take() {
+            Some(app::Wish::Move) => {
+                let _ = gl.window.drag_window();
+            }
+            Some(app::Wish::Zoom) if gl.window.fullscreen().is_some() => gl.window.set_fullscreen(None),
+            Some(app::Wish::Zoom) => gl.window.set_maximized(!gl.window.is_maximized()),
+            None => {}
         }
     }
 }

@@ -82,6 +82,10 @@ pub enum Act {
     Nothing,
     /// A piece of the bar beside a session.
     Part(String, usize),
+    /// The top of the window, which moves it like a title bar, and the session that stands there.
+    Grip(Option<String>),
+    /// Makes the window as large as the screen allows, and back.
+    Zoom,
     Body(String),
     Head(String),
     Small(String),
@@ -197,6 +201,13 @@ pub enum Card {
     Sure { id: String, x: f32, y: f32 },
     Runs { id: String, x: f32, y: f32 },
     Models(String),
+}
+
+/// What the window itself shall do. Only the main loop can reach it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wish {
+    Move,
+    Zoom,
 }
 
 pub enum Drag {
@@ -387,6 +398,10 @@ pub struct App {
     pub pics: HashMap<PathBuf, Option<Pic>>,
     /// A notification was clicked: what lets the window come to the front.
     pub raise: Option<String>,
+    /// The desktop draws no title bar, so this window has a grip and a button for its size of its own.
+    pub bare: bool,
+    pub zoomed: bool,
+    pub wish: Option<Wish>,
     pub limits: Vec<Limit>,
     /// What each source of limits said last.
     pub found: Vec<(Source, Result<Vec<Limit>, Problem>)>,
@@ -559,6 +574,9 @@ impl App {
             ended: vec![],
             filled: HashMap::new(),
             raise: None,
+            bare: false,
+            zoomed: false,
+            wish: None,
             asked: vec![],
             heard: 0,
             said: None,
@@ -608,6 +626,10 @@ impl App {
     }
     pub fn narrow(&self) -> bool {
         self.w < 760.0
+    }
+    /// The room for the button that changes the size of the window.
+    pub fn zoom_room(&self) -> f32 {
+        if self.bare { 44.0 } else { 0.0 }
     }
 
     fn state_file(&self) -> PathBuf {
@@ -1148,7 +1170,7 @@ impl App {
                 place.insert(id.clone(), (r, Role::Small));
             }
         }
-        let wide = if self.news.is_some() || self.built.is_some() { 142.0 } else { 98.0 };
+        let wide = self.zoom_room() + if self.news.is_some() || self.built.is_some() { 142.0 } else { 98.0 };
         let t = if narrow { Rect::new(w - G - wide, G, wide, 54.0) } else { Rect::new(w - G - self.side, h - G - 56.0, self.side, 56.0) };
         if snap { self.tools.snap(t) } else { self.tools.to(t) }
 
@@ -2175,7 +2197,9 @@ impl App {
                 self.edit_field(Field::Button);
             }
             Act::OwnWords => self.own_words(),
-            Act::Body(id) | Act::Head(id) => self.focus_on_and_place(&id),
+            Act::Body(id) | Act::Head(id) | Act::Grip(Some(id)) => self.focus_on_and_place(&id),
+            Act::Grip(None) => {}
+            Act::Zoom => self.wish = Some(Wish::Zoom),
             Act::Small(id) | Act::Mark(id) => self.go(&id),
             Act::Part(id, i) => {
                 let Some(s) = self.session(&id) else { return };
@@ -2552,6 +2576,12 @@ impl App {
         match act {
             Act::Small(id) => self.lift(id, true, x, y),
             Act::Head(id) => self.lift(id, false, x, y),
+            Act::Grip(_) if !right => {
+                // From here on the desktop has the mouse, and nobody says when the button is let go.
+                self.drag = Drag::None;
+                self.wish = Some(Wish::Move);
+            }
+            Act::Body(id) | Act::Grip(Some(id)) if right => self.lift(id, false, x, y),
             Act::Part(id, _) if !right => {
                 if let Some((_, _, a, b)) = self.session(&id).and_then(|s| self.bar_of(s)) {
                     // Beside its light part, the bar jumps there and goes on from its middle.
@@ -2559,7 +2589,6 @@ impl App {
                     self.drag = Drag::Bar { id, by };
                 }
             }
-            Act::Body(id) if right => self.lift(id, false, x, y),
             Act::Quick(i) if !right && i < self.pills.len() => {
                 self.drag = Drag::Quick { i, by: x - self.pills[i].0 };
             }
@@ -2633,6 +2662,11 @@ impl App {
         self.clicked = (self.now, x, y, if twice { self.clicked.3 + 1 } else { 1 });
         if !right {
             match &act {
+                Act::Grip(_) if twice => {
+                    self.clicked.0 = -9.0;
+                    self.wish = Some(Wish::Zoom);
+                    return;
+                }
                 Act::Slide(s) => {
                     self.drag = Drag::Slide(*s);
                     return self.slide_to(*s, x);
@@ -2741,14 +2775,14 @@ impl App {
             Drag::Press { act, right, .. } => {
                 if right {
                     let id = match act {
-                        Act::Small(id) | Act::Head(id) | Act::Body(id) | Act::Mark(id) => id,
+                        Act::Small(id) | Act::Head(id) | Act::Body(id) | Act::Mark(id) | Act::Grip(Some(id)) => id,
                         Act::Voice => return self.open(Card::Voice),
                         Act::Quick(i) => return self.quick_page_of(i),
                         _ => return,
                     };
                     self.open(Card::Menu { id, x, y });
                 } else if self.hit(x, y).as_ref() == Some(&act) {
-                    if !matches!(act, Act::Nothing | Act::Send | Act::Small(_) | Act::Head(_) | Act::Mark(_)) {
+                    if !matches!(act, Act::Nothing | Act::Send | Act::Small(_) | Act::Head(_) | Act::Mark(_) | Act::Grip(_)) {
                         self.play(Sound::Button);
                     }
                     self.act(act, x, y);

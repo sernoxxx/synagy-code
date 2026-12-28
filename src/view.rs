@@ -141,6 +141,11 @@ impl App {
     pub fn paint(&mut self) {
         self.b.start(self.w, self.h, self.scale);
         self.hits.clear();
+        if self.bare {
+            // Lies below everything else: whatever is empty at the top moves the window.
+            let h = if self.narrow() { self.stage.y } else if self.big().is_empty() { HEAD } else { G };
+            self.hot(Rect::new(0.0, 0.0, self.w, h), Act::Grip(None));
+        }
         let (glass, there) = (self.cfg.glass.clone(), self.glassy());
         if there > 0.0 {
             self.b.backdrop(Rect::new(0.0, 0.0, self.w, self.h), theme::back(), theme::tint(Tint::Behind, 0x1e62ff, glass.backdrop * there), theme::tint(Tint::Behind, 0x7fb0ff, 1.0), self.flow, self.shift());
@@ -302,7 +307,11 @@ impl App {
         self.b.free(self.w, self.h);
         let body = if s.role == Role::Small { Act::Small(id.clone()) } else { Act::Body(id.clone()) };
         let head = if s.role == Role::Small { Act::Small(id.clone()) } else { Act::Head(id.clone()) };
-        let over = self.warm(&body).max(self.warm(&head));
+        let grip = Act::Grip(Some(id.clone()));
+        let mut over = self.warm(&body).max(self.warm(&head));
+        if self.bare {
+            over = over.max(self.warm(&grip));
+        }
         let asking = self.ask_id.as_deref() == Some(&id);
         let glassy = self.glassy();
         if glassy > 0.0 {
@@ -385,6 +394,11 @@ impl App {
         let name = self.t.fit(&self.b, &s.name, room * 0.62, 15.0, 650);
         let c = if m > 0.5 { tx() } else if mine { t1() } else { t3() };
         let w = self.txt(left + 24.0, cy, &name, 15.0, 650, c);
+        if self.bare && s.role == Role::Big && r.y <= self.stage.y + G {
+            // The name moves the session, the rest of the line moves the window.
+            let from = left + 24.0 + w + 8.0;
+            self.hot(Rect::new(from, r.y, r.right() - from, head_h), grip);
+        }
         let st = s.state(self.lang);
         // What runs stands at the right, and always leaves room for the buttons there, so that nothing jumps.
         let mut room = room;
@@ -1092,7 +1106,7 @@ impl App {
 
     fn marks_row(&mut self) {
         let ss = std::mem::take(&mut self.sessions);
-        let step = 46f32.min((self.w - 140.0) / ss.len().max(1) as f32);
+        let step = 46f32.min((self.w - 140.0 - self.zoom_room()) / ss.len().max(1) as f32);
         for (i, s) in ss.iter().enumerate() {
             let (x, act) = (G + 22.0 + i as f32 * step, Act::Mark(s.id().into()));
             let on = self.focus.as_deref() == Some(s.id());
@@ -1137,8 +1151,11 @@ impl App {
         self.plate(r, round, 0.22, 0.0);
         self.round(r.right() - 28.0, r.cy(), 44.0, icons::TUNE, 19.0, Act::Settings);
         self.round(r.right() - 72.0, r.cy(), 44.0, icons::PLUS, 19.0, Act::New);
+        if self.bare {
+            self.round(r.right() - 116.0, r.cy(), 44.0, if self.zoomed { icons::SMALLER } else { icons::LARGER }, 19.0, Act::Zoom);
+        }
         let tight = r.w < 480.0;
-        let taken = 104.0 + self.update_button(r.right() - 98.0, r.cy(), tight) * self.news_o.x;
+        let taken = 104.0 + self.zoom_room() + self.update_button(r.right() - 98.0 - self.zoom_room(), r.cy(), tight) * self.news_o.x;
         if self.narrow() {
             return;
         }

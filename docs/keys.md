@@ -27,3 +27,7 @@ The bar beside a large session is cut into its questions, each with its answer. 
 - In a plain shell the bar is there as well, in one piece.
 
 Pull the gap between the large and the small sessions to change their width, a double click sets it back. Drag with the left button by the name of a session, or anywhere with the right button. A plain right click opens the menu. Text that you select in a terminal with the mouse is copied right away. If you switch that off in the settings, `Ctrl` `C` copies it.
+
+On desktops without title bars, such as niri, Hyprland and Sway, the top of the window takes the place of one: drag it beside the name of a session to move the window, and double click it to maximize the window or to set it back. The button beside the plus does the same, and also ends full screen.
+
+![The button that maximizes the window, beside the plus](larger.webp)
