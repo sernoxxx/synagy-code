@@ -1,6 +1,7 @@
 //! The way to the server that the agents live in: asking it things, following what changes, and live terminals.
 
 use crate::os::{self, Stream};
+use crate::parts::Place;
 use crate::server;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,8 @@ pub enum Msg {
     Text(String, String),
     /// A frame of a live terminal: session, generation, size, bytes.
     Frame(String, u64, usize, usize, Vec<u8>),
+    /// Where a live terminal stands in what it keeps. Comes before its frame.
+    Place(String, u64, Place),
     Ended(String, u64),
     /// Everything that agents have running, by session.
     Runs(Vec<(String, Vec<crate::runs::Run>)>),
@@ -277,22 +280,30 @@ pub struct Live {
 impl Live {
     pub fn open(h: &Host, id: &str, gen: u64, size: (usize, usize), send: Send) -> std::io::Result<Self> {
         let mut line = Stream::connect(&h.socket)?;
-        writeln!(line, "{}", json!({"method": "attach", "params": {"id": id, "cols": size.0, "rows": size.1}}))?;
+        writeln!(line, "{}", json!({"method": "attach", "params": {"id": id, "cols": size.0, "rows": size.1, "parts": true}}))?;
         let mut from = BufReader::new(line.try_clone()?);
         let id = id.to_string();
         std::thread::spawn(move || {
             let mut head = String::new();
             loop {
                 head.clear();
-                // Its size, how many bytes follow, and then these.
+                // Its size, how many bytes follow, and then these. A newer server also says where it stands, and
+                // sends the parts behind it.
                 if !matches!(from.read_line(&mut head), Ok(1..)) {
                     break;
                 }
                 let n: Vec<usize> = head.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-                let [w, h, len] = n[..] else { break };
+                let (&[w, h, len] | &[w, h, len, ..]) = &n[..] else { break };
                 let mut b = vec![0; len];
                 if from.read_exact(&mut b).is_err() {
                     break;
+                }
+                if let [_, _, _, above, up, more] = n[..] {
+                    let mut p = vec![0; more];
+                    if from.read_exact(&mut p).is_err() {
+                        break;
+                    }
+                    send(Msg::Place(id.clone(), gen, Place { above, up, parts: serde_json::from_slice(&p).ok() }));
                 }
                 send(Msg::Frame(id.clone(), gen, w, h, b));
             }
@@ -316,6 +327,10 @@ impl Live {
     }
     pub fn scroll(&mut self, up: bool, lines: u16, col: u16, row: u16) {
         self.send(json!({"scroll": if up { lines as i32 } else { -(lines as i32) }, "at": [col, row]}));
+    }
+    /// Goes to a line of what the terminal keeps.
+    pub fn seek(&mut self, line: usize) {
+        self.send(json!({"to": line}));
     }
     pub fn end(&mut self) {
         if let Some(l) = self.line.take() {

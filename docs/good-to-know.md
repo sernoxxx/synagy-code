@@ -2,6 +2,8 @@
 
 - A large session gets the size of the stage. If two windows show the same session large, the one that connected last decides its size.
 - The text field replaces the agent's own input box while that is empty. This is tested with Claude Code and Codex. Other agents may keep showing theirs, OpenCode does on its start screen. For everything the field cannot do there is `Alt` `T`.
+- Claude Code can draw on a screen of its own, and then keeps the conversation to itself. Sessions here start it with `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1`, so that the [bar](keys.md) can show all of it. If you have set this variable or `CLAUDE_CODE_NO_FLICKER` yourself, that counts. Agents that always draw on a screen of their own, such as OpenCode, scroll by themselves and have no bar.
+- When a session gets another width, the lines above are broken at their words again, and the paragraphs of agents are put together first. Up to 10,000 lines are kept.
 - The model is changed with the agent's own command. Claude Code and Antigravity also keep it for new sessions. What they or Codex and Hermes forget, Synagy Code remembers in `picks.json` in its state folder, and adds it to the command that starts them. In OpenCode its own list is opened for a moment. Claude Code may ask first, because a switch reads the whole conversation again.
 - Running commands are read from the list of processes. One appears after two to four seconds, and one that an agent cuts loose completely (`nohup … &`) is not found.
 - After a restart of the computer your sessions open again in their folders. Claude Code and Codex go on with the same conversation, with the model and effort they had. Other agents start anew.
