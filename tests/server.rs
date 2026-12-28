@@ -119,7 +119,8 @@ fn a_session_lives_in_the_server() {
     until("the message was sent", || s.screen(&id).contains("three-3"));
 
     // A window that asks for it hears where it stands in what is kept, and goes to any line of that.
-    s.ask("prompt", json!({"id": id, "text": "i=0; while [ $i -lt 90 ]; do i=$((i+1)); echo row-$i; done"}));
+    let rows = if cfg!(windows) { "1..90 | % { \"row-$_\" }" } else { "i=0; while [ $i -lt 90 ]; do i=$((i+1)); echo row-$i; done" };
+    s.ask("prompt", json!({"id": id, "text": rows}));
     until("everything was written", || s.screen(&id).contains("row-90"));
     let mut l = s.line().unwrap();
     writeln!(l, "{}", json!({"method": "attach", "params": {"id": id, "cols": 90, "rows": 25, "parts": true}})).unwrap();
