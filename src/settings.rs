@@ -12,6 +12,7 @@ use crate::models;
 use crate::sounds::{self, Sound};
 use crate::spring::{self, Rect};
 use crate::theme::{self, ground, ink, veil};
+use crate::update;
 use crate::voice;
 use crate::view::{blue, item, t1, t2, t3, tx, Row, CLEAR, RED};
 use winit::keyboard::{Key, NamedKey};
@@ -1171,7 +1172,7 @@ impl App {
         self.hot(r, Act::Nothing);
 
         let nav = if tight { 60.0 } else { 196.0 };
-        let step = 46f32.min((r.h - 28.0) / TABS.len() as f32);
+        let step = 46f32.min((r.h - 28.0 - 24.0) / TABS.len() as f32);
         for (i, (tab, text, icon)) in TABS.into_iter().enumerate() {
             let act = Act::Tab(tab);
             let on = self.form.tab == tab;
@@ -1185,6 +1186,10 @@ impl App {
             }
             self.hot(q, act);
         }
+        // The version, small below the list.
+        let (v, size) = (format!("Vers. {}", update::MINE), if tight { 10.0 } else { 12.0 });
+        let x = if tight { r.x + 3.0 + (nav - self.t.width(&self.b, &v, size, 420)) / 2.0 } else { r.x + 24.0 };
+        self.txt(x, r.bottom() - 22.0, &v, size, 420, t3());
 
         let page = Rect::new(r.x + nav + 10.0, r.y, r.w - nav - 20.0, r.h);
         let cy = r.y + 35.0;

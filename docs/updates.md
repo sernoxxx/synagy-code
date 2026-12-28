@@ -4,6 +4,10 @@ A button next to the plus appears when there is a new version, on GitHub or beca
 
 It looks for a new version every half an hour by reading the version number of the [latest release](https://github.com/sernoxxx/synagy-code/releases/latest).
 
+`scode update` does the same without a window, for example over SSH or in a script. It says which version it has installed, or that you have the newest one, and ends with 1 if something went wrong. A window that is open shows the button afterwards.
+
+Which version you have stands at the bottom left of the settings, and `scode --version` prints it.
+
 On macOS and Windows the window closes and the new version opens in the same place.
 
 The agents run in a server of their own, `scode server`, which Synagy Code starts apart from itself and from the terminal it was started in. Closing either of them stops no agent. `scode --stop` does, and so does ending `scode server` in a task manager. The server stays on the version it was started with until all sessions are closed.
