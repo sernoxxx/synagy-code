@@ -458,6 +458,8 @@ pub struct App {
     scrolled: f64,
     sized: f64,
     clicked: (f64, f32, f32, u8),
+    /// After a click on what moves the window: the session that was in focus before.
+    gripped: Option<Option<String>>,
     slashed: f64,
 }
 
@@ -591,6 +593,7 @@ impl App {
             scrolled: -9.0,
             sized: -9.0,
             clicked: (-9.0, 0.0, 0.0, 0),
+            gripped: None,
             slashed: -9.0,
         };
         app.share = app.saved().side;
@@ -2197,6 +2200,7 @@ impl App {
                 self.edit_field(Field::Button);
             }
             Act::OwnWords => self.own_words(),
+            Act::Grip(Some(id)) if !self.big().contains(&id) => self.go(&id),
             Act::Body(id) | Act::Head(id) | Act::Grip(Some(id)) => self.focus_on_and_place(&id),
             Act::Grip(None) => {}
             Act::Zoom => self.wish = Some(Wish::Zoom),
@@ -2657,16 +2661,21 @@ impl App {
         if self.form.at.is_some() && !matches!(&act, Some(Act::Input(f)) if self.form.at.as_ref() == Some(f)) {
             self.leave_field();
         }
-        let Some(act) = act else { return };
         let twice = self.now - self.clicked.0 < 0.35 && (x - self.clicked.1).hypot(y - self.clicked.2) < 5.0;
+        // The first click may have set the sessions in motion, so what is under the mouse now does not count.
+        if let Some(focus) = self.gripped.take().filter(|_| twice && !right) {
+            self.clicked.0 = -9.0;
+            if let Some(id) = focus.filter(|id| !self.big().contains(id)) {
+                self.go(&id);
+            }
+            self.wish = Some(Wish::Zoom);
+            return;
+        }
+        let Some(act) = act else { return };
         self.clicked = (self.now, x, y, if twice { self.clicked.3 + 1 } else { 1 });
         if !right {
             match &act {
-                Act::Grip(_) if twice => {
-                    self.clicked.0 = -9.0;
-                    self.wish = Some(Wish::Zoom);
-                    return;
-                }
+                Act::Grip(_) => self.gripped = Some(self.focus.clone()),
                 Act::Slide(s) => {
                     self.drag = Drag::Slide(*s);
                     return self.slide_to(*s, x);

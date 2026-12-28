@@ -394,7 +394,7 @@ impl App {
         let name = self.t.fit(&self.b, &s.name, room * 0.62, 15.0, 650);
         let c = if m > 0.5 { tx() } else if mine { t1() } else { t3() };
         let w = self.txt(left + 24.0, cy, &name, 15.0, 650, c);
-        if self.bare && s.role == Role::Big && r.y <= self.stage.y + G {
+        if self.bare && s.role != Role::Hidden && r.y <= self.stage.y + G {
             // The name moves the session, the rest of the line moves the window.
             let from = left + 24.0 + w + 8.0;
             self.hot(Rect::new(from, r.y, r.right() - from, head_h), grip);

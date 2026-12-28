@@ -90,8 +90,14 @@ struct Main {
     /// The connection to the screen, and the window of the version before this one.
     wire: Vec<update::Wire>,
     before: Option<(update::Hold, update::Stood)>,
+    /// Whether the window is maximized, or was when it closed. Desktops without title bars do not keep that themselves.
+    large: bool,
     begun: Instant,
     shown: bool,
+}
+
+fn large_file() -> std::path::PathBuf {
+    config::state().join("maximized")
 }
 
 impl Main {
@@ -133,6 +139,9 @@ impl Main {
             if let Some((x, y)) = s.at {
                 attr = attr.with_position(PhysicalPosition::new(x, y));
             }
+        }
+        if tiled && self.before.is_none() {
+            attr = attr.with_maximized(self.large);
         }
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attr))
@@ -188,7 +197,13 @@ impl Main {
         }
         // Where the screen does not set the pace, this does: never more than 250 pictures a second.
         let soon = Instant::now() + Duration::from_millis(4);
-        app.zoomed = gl.window.is_maximized() || gl.window.fullscreen().is_some();
+        let (large, full) = (gl.window.is_maximized(), gl.window.fullscreen().is_some());
+        app.zoomed = large || full;
+        // At first the desktop has not answered yet.
+        if app.bare && !full && large != self.large && self.begun.elapsed() > Duration::from_secs(1) {
+            self.large = large;
+            config::write(&large_file(), if large { "yes" } else { "no" });
+        }
         let next = app.tick();
         app.paint();
         gl.window.set_cursor(app.pointer());
@@ -370,7 +385,7 @@ fn main() {
     };
     let wire = update::wires().into_iter().filter(|s| !other.contains(s)).collect();
     let frames = std::env::var_os("SCODE_FRAMES").map(|_| (Instant::now(), 0));
-    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, begun: Instant::now(), shown: !cfg!(target_os = "linux") };
+    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, large: std::fs::read_to_string(large_file()).is_ok_and(|t| t.trim() == "yes"), begun: Instant::now(), shown: !cfg!(target_os = "linux") };
     let r = el.run_app(&mut m);
     notify::clear();
     if let Some(e) = m.failed.or(r.err().map(|e| e.to_string())) {
