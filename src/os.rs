@@ -109,6 +109,16 @@ pub fn find(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).chain(more).flat_map(|d| ends.iter().map(move |e| d.join(format!("{name}{e}")))).find(|p| p.is_file())
 }
 
+/// The name a shell starts this program by. npm puts `opencode.ps1` and `opencode.cmd` side by side, and PowerShell takes the
+/// script for `opencode`, which Windows does not run unless the user allowed scripts. The other one always starts.
+pub fn typed(name: &str) -> String {
+    if cfg!(windows) { whole_name(name, find(name).as_deref()) } else { name.into() }
+}
+fn whole_name(name: &str, file: Option<&Path>) -> String {
+    let end = file.and_then(|f| f.extension()?.to_str()).filter(|e| ["cmd", "bat"].contains(e));
+    end.map_or(name.into(), |e| format!("{name}.{e}"))
+}
+
 /// A new file that only the user can read. On Windows the folder sees to that.
 pub fn private() -> std::fs::OpenOptions {
     let mut o = std::fs::OpenOptions::new();
@@ -372,6 +382,31 @@ mod tests {
         let now = longer(OsStr::new(r"C:\one;C:\two"), [r"c:\TWO;C:\new tools;not\whole".into(), "".into()].into_iter()).unwrap();
         assert_eq!(now, r"C:\one;C:\two;C:\new tools");
         assert!(longer(&now, [r"C:\New Tools".into()].into_iter()).is_none());
+    }
+
+    #[test]
+    fn names_the_file_that_starts() {
+        assert_eq!(whole_name("opencode", Some(Path::new("/npm/opencode.cmd"))), "opencode.cmd");
+        assert_eq!(whole_name("claude", Some(Path::new("/bin/claude.exe"))), "claude");
+        assert_eq!(whole_name("codex", None), "codex");
+    }
+
+    /// As on a computer where scripts are not allowed, which is how Windows comes.
+    #[test]
+    #[cfg(windows)]
+    fn starts_without_scripts() {
+        let d = std::env::temp_dir().join(format!("synagy-code-scripts-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("agent-x.ps1"), "echo script").unwrap();
+        std::fs::write(d.join("agent-x.cmd"), "@echo started").unwrap();
+        let path = std::env::join_paths([d.clone()].into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let run = |line: &str| {
+            let o = command("powershell").args(["-NoProfile", "-ExecutionPolicy", "Restricted", "-Command", line]).env("PATH", &path).env_remove("PSModulePath").output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(run("agent-x"), "");
+        assert_eq!(run(&whole_name("agent-x", Some(&d.join("agent-x.cmd")))), "started");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -265,8 +265,8 @@ impl Kept {
         // Only what such a number consists of gets into a shell.
         let talk = self.talk.as_ref().filter(|t| t.len() > 8 && t.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
         match (self.agent.as_deref(), talk) {
-            (Some("claude"), Some(t)) => Some(format!("claude --resume {t}")),
-            (Some("codex"), Some(t)) => Some(format!("codex resume {t}")),
+            (Some("claude"), Some(t)) => Some(format!("{} --resume {t}", os::typed("claude"))),
+            (Some("codex"), Some(t)) => Some(format!("{} resume {t}", os::typed("codex"))),
             (None, _) if self.own.is_none() => None,
             _ => self.run.clone(),
         }

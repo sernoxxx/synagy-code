@@ -262,7 +262,7 @@ fn reach(program: &str) -> String {
     match crate::config::find(program).filter(|_| !known) {
         // The shell of a Mac brings a longer PATH of its own.
         Some(p) if !cfg!(target_os = "macos") => if cfg!(windows) { format!("& '{}'", p.display()) } else { format!("'{}'", p.display()) },
-        _ => program.into(),
+        _ => crate::os::typed(program),
     }
 }
 
