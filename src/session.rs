@@ -3,6 +3,7 @@
 use crate::host::{Live, Pane, Status};
 use crate::lang::{Lang, T};
 use crate::models::Used;
+use crate::parts::{Part, Place};
 use crate::runs::Run;
 use crate::sounds::{self, Sound};
 use crate::spring::{Rect, RectSpring, Spring};
@@ -52,6 +53,13 @@ pub struct Session {
     pub end: usize,
     pub hide: usize,
     pub off: Spring,
+    /// Where the live terminal stands in what it keeps, how far the last scrolling moved it, and the bar for that.
+    pub place: Place,
+    pub went: i32,
+    /// The line that it is on its way to.
+    pub aim: Option<usize>,
+    pub parts: Vec<Part>,
+    pub bar_o: Spring,
     pub small_off: Spring,
     pub doing: Option<(String, String)>,
     pub question: Option<term::Question>,
@@ -151,6 +159,11 @@ impl Session {
             end: 0,
             hide: 6,
             off: Spring::px(0.0, 210.0, 1.0),
+            place: Place::default(),
+            went: 0,
+            aim: None,
+            parts: vec![],
+            bar_o: Spring::unit(0.0, 260.0, 1.0),
             small_off: Spring::px(0.0, 210.0, 1.0),
             doing: None,
             question: None,

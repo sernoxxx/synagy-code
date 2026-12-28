@@ -15,6 +15,7 @@ use crate::last::{self, Last};
 use crate::models::{self, Model, Used};
 use crate::notify;
 use crate::os::browse;
+use crate::parts::{Bar, Part};
 use crate::pictures;
 use crate::runs;
 use crate::session::{without_notes, Boosted, Given, Role, Session, Shot};
@@ -73,6 +74,8 @@ pub const AGENTS: [(&str, &str, &str); 24] = [
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
     Nothing,
+    /// A piece of the bar beside a session.
+    Part(String, usize),
     Body(String),
     Head(String),
     Small(String),
@@ -197,6 +200,8 @@ pub enum Drag {
     Side { x: f32, side: f32 },
     Shade(bool),
     Select,
+    /// The bar beside a session, and how far below the beginning of its light part the mouse took hold.
+    Bar { id: String, by: f32 },
     Web,
     /// In the visual check: its slider, its time, or the picture itself.
     CheckCut,
@@ -1835,6 +1840,16 @@ impl App {
                 }
             }
             Msg::Frame(id, gen, w, h, bytes) => self.live_frame(id, gen, w, h, bytes),
+            Msg::Place(id, gen, mut p) => {
+                if let Some(s) = self.at(&id).map(|i| &mut self.sessions[i]).filter(|s| s.gen == gen) {
+                    let top = |p: &crate::parts::Place| p.above as i32 - p.up as i32;
+                    s.went = if p.up != s.place.up && !s.fresh { top(&p) - top(&s.place) } else { 0 };
+                    if let Some(l) = p.parts.take() {
+                        s.parts = l;
+                    }
+                    s.place = p;
+                }
+            }
             Msg::Ended(id, gen) => {
                 if let Some(i) = self.at(&id) {
                     let s = &mut self.sessions[i];
@@ -1992,6 +2007,7 @@ impl App {
         let (_, _, ch, _) = self.cell(false);
         let ch = ch / self.scale;
         let calm = self.now - self.scrolled > 0.5 && self.now - self.sized > 0.8;
+        let held = matches!(self.drag, Drag::Bar { .. });
         let (now, words) = (self.now, self.words());
         let Some(i) = self.at(&id) else { return };
         let s = &mut self.sessions[i];
@@ -2001,23 +2017,32 @@ impl App {
         let same = s.screen.cols == w && s.screen.rows == h && !s.fresh;
         let mut n = if same { s.screen.clone() } else { Screen::new(w, h) };
         n.feed(&bytes, false);
-        if s.slash > 0 && now - self.slashed > 0.5 && n.input_box().is_some_and(|b| b.text.is_empty()) {
+        // What stands there now was said before: no box and no question of the agent.
+        let away = s.place.up > 0;
+        let went = std::mem::take(&mut s.went);
+        if s.slash > 0 && !away && now - self.slashed > 0.5 && n.input_box().is_some_and(|b| b.text.is_empty()) {
             s.slash = 0;
         }
         let raw = s.raw();
         let mut shift = 0;
         if same {
             shift = n.follow(&s.screen, now as f32, words && calm && !raw);
+            if went != 0 {
+                shift = went;
+            }
         }
-        let back = s.look(&n, now);
-        let end = if raw { h } else { s.end_of(&n).unwrap_or(n.last_row()) };
+        let back = if away { None } else { s.look(&n, now) };
+        // The rows of the box stay out of sight, so that the text goes on without a jump.
+        let end = if raw { h } else if away { if same { s.end } else { h.saturating_sub(s.hide).max(1) } } else { s.end_of(&n).unwrap_or(n.last_row()) };
         // One or two blank lines above the hidden box are only air. More of them belong to the layout of the
         // agent: cutting those would make everything jump whenever its status line comes and goes.
         let blank = |r: usize| n.row(r).iter().all(|c| c.c == ' ');
-        let end = if raw { end } else { (0..2).fold(end, |e, _| if e > 1 && blank(e - 1) { e - 1 } else { e }) };
-        if same && !raw {
+        let end = if raw || away { end } else { (0..2).fold(end, |e, _| if e > 1 && blank(e - 1) { e - 1 } else { e }) };
+        if same && (!raw || went != 0) {
             let d = (end as i32 - s.end as i32 + shift) as f32 * ch;
-            s.off.x = if d.abs() < h as f32 * ch * 0.7 { s.off.x + d } else { 0.0 };
+            // A leap only slides in from the side that it came from.
+            let slide = if went == 0 || held { 0.0 } else { went.signum() as f32 * h as f32 * ch * 0.1 };
+            s.off.x = if d.abs() < h as f32 * ch * 0.7 { s.off.x + d } else { slide };
         }
         s.end = end;
         s.screen = n;
@@ -2028,9 +2053,11 @@ impl App {
         }
         let s = &mut self.sessions[i];
         let asked = s.question.clone();
-        s.read();
+        if !away {
+            s.read();
+        }
         let mut again = asked != s.question;
-        if let Some(b) = s.screen.input_box().filter(|b| !raw && b.text.is_empty()) {
+        if let Some(b) = s.screen.input_box().filter(|b| !raw && !away && b.text.is_empty()) {
             if b.to - b.from != s.hide && calm {
                 s.hide = b.to - b.from;
                 again = true;
@@ -2136,6 +2163,14 @@ impl App {
             Act::OwnWords => self.own_words(),
             Act::Body(id) | Act::Head(id) => self.focus_on_and_place(&id),
             Act::Small(id) | Act::Mark(id) => self.go(&id),
+            Act::Part(id, i) => {
+                let Some(s) = self.session(&id) else { return };
+                let Some(p) = self.bar_of(s).and_then(|b| b.1.pieces.get(i).copied()) else { return };
+                let (top, ask) = (s.place.above - s.place.up.min(s.place.above), p.from.saturating_sub(1));
+                let to = p.part.and_then(|k| s.parts.get(k)).map_or(0, |q| self.stop(s, q));
+                // Whoever is at the answer already wants to see its question.
+                self.seek(&id, if to.min(s.place.above) == top { ask } else { to });
+            }
             Act::Away(id) => {
                 self.card = None;
                 self.away(&id)
@@ -2380,7 +2415,7 @@ impl App {
             return r.bottom() - 16.0 - s.end as f32 * ch;
         }
         if s.raw() {
-            return r.y + HEAD + 4.0;
+            return r.y + HEAD + 4.0 + s.off.x;
         }
         let mine = self.focus.as_deref() == Some(s.id());
         let foot = if mine { r.bottom() - self.field.now().y + 22.0 } else { 20.0 + s.question.as_ref().map_or(0.0, |_| 46.0) };
@@ -2422,6 +2457,12 @@ impl App {
             Drag::Shot { .. } => {
                 if let Some(g) = &mut self.ghost {
                     (g.x.t, g.y.t) = (x, y);
+                }
+            }
+            Drag::Bar { id, by } => {
+                let (id, by) = (id.clone(), *by);
+                if let Some((_, b, ..)) = self.session(&id).and_then(|s| self.bar_of(s)) {
+                    self.seek(&id, b.line(y - by).round() as usize);
                 }
             }
             Drag::Divider { d, x: x0, y: y0, a, b, sum } => {
@@ -2492,6 +2533,13 @@ impl App {
         match act {
             Act::Small(id) => self.lift(id, true, x, y),
             Act::Head(id) => self.lift(id, false, x, y),
+            Act::Part(id, _) if !right => {
+                if let Some((_, _, a, b)) = self.session(&id).and_then(|s| self.bar_of(s)) {
+                    // Beside its light part, the bar jumps there and goes on from its middle.
+                    let by = if (a..=b).contains(&y) { y - a } else { (b - a) / 2.0 };
+                    self.drag = Drag::Bar { id, by };
+                }
+            }
             Act::Body(id) if right => self.lift(id, false, x, y),
             Act::Quick(i) if !right && i < self.pills.len() => {
                 self.drag = Drag::Quick { i, by: x - self.pills[i].0 };
@@ -2787,6 +2835,62 @@ impl App {
         (!t.trim().is_empty()).then_some(t)
     }
 
+    /// The bar beside a session: where it is, its pieces, and which part of it is in sight.
+    pub fn bar_of(&self, s: &Session) -> Option<(Rect, Bar, f32, f32)> {
+        if s.role != Role::Big || s.place.above == 0 {
+            return None;
+        }
+        let r = s.r.now();
+        let field = !s.raw() && self.focus.as_deref() == Some(s.id());
+        let (y, low) = (r.y + HEAD + 12.0, if field { self.field.now().y - 16.0 } else { r.bottom() - 24.0 });
+        if low - y < 80.0 {
+            return None;
+        }
+        let (top, seen) = (s.place.above.saturating_sub(s.place.up), s.end.max(1));
+        let b = Bar::new(y, low - y, s.place.above + seen, &s.parts);
+        let (from, to) = (b.y(top as f32), b.y((top + seen) as f32));
+        // It stays large enough to take hold of.
+        let more = (22.0 - (to - from)).max(0.0);
+        let from = (from - more * (from - y) / (low - y - (to - from)).max(1.0)).max(y);
+        Some((Rect::new(r.right() - if self.narrow() { 9.0 } else { 14.0 }, y, 0.0, low - y), b, from, to.max(from + 22.0).min(low)))
+    }
+    /// The line to show for a question and its answer: both if there is room, otherwise the answer.
+    fn stop(&self, s: &Session, p: &Part) -> usize {
+        if p.1 - p.0 <= s.end / 3 { p.0 } else { p.1 }.saturating_sub(1)
+    }
+    /// The first line in sight, or the one that it is about to be: quick steps do not wait for each other.
+    fn top_of(&self, s: &Session) -> usize {
+        s.aim.filter(|_| self.now - self.scrolled < 0.4).unwrap_or(s.place.above.saturating_sub(s.place.up))
+    }
+    fn seek(&mut self, id: &str, line: usize) {
+        self.scrolled = self.now;
+        self.wheel = 0.0;
+        if let Some(s) = self.at(id).map(|i| &mut self.sessions[i]) {
+            s.off.t = 0.0;
+            s.aim = Some(line.min(s.place.above));
+            if let Some(l) = &mut s.live {
+                l.seek(line);
+            }
+        }
+        self.wake();
+    }
+    /// Goes to the answer before or after this one, and after the last one to the end.
+    fn leap(&mut self, id: &str, d: i32) {
+        let Some(s) = self.session(id).filter(|s| s.place.above > 0) else { return };
+        let top = self.top_of(s);
+        let mut stops = s.parts.iter().map(|p| self.stop(s, p));
+        let to = if d < 0 { stops.rfind(|l| *l < top).unwrap_or(0) } else { stops.find(|l| *l > top).unwrap_or(s.place.above) };
+        self.seek(id, to);
+    }
+    /// Moves by almost a whole screen. Returns false if there is nothing above it.
+    fn leaf(&mut self, d: i32) -> bool {
+        let Some(s) = self.focused().filter(|s| s.place.above > 0) else { return false };
+        let (id, by) = (s.id().to_string(), s.end.saturating_sub(3).max(1) as i32);
+        let top = (self.top_of(s) as i32 + d * by).max(0);
+        self.seek(&id, top as usize);
+        true
+    }
+
     pub fn scroll(&mut self, dy: f32, lines: bool) {
         let (x, y) = self.mouse;
         if self.card.is_some() && self.card_r.has(x, y) {
@@ -2804,6 +2908,16 @@ impl App {
         if self.check.is_some() {
             return self.check_scroll(dy, lines);
         }
+        if let Some(Act::Part(id, _)) = self.hit(x, y) {
+            // Over the bar, one notch is one answer.
+            self.wheel += if lines { dy } else { dy / 70.0 };
+            let n = self.wheel.trunc();
+            self.wheel -= n;
+            if n != 0.0 {
+                self.leap(&id, -n.signum() as i32);
+            }
+            return;
+        }
         if self.hit(x, y) == Some(Act::Web) {
             if let (Some((x, y)), Some(p)) = (self.on_page(x, y), &self.pause) {
                 p.web.scroll(x, y, 0.0, -dy * if lines { 120.0 } else { 1.0 });
@@ -2811,8 +2925,23 @@ impl App {
             return;
         }
         let (_, _, ch, _) = self.cell(false);
-        self.wheel += if lines { dy * 3.0 } else { dy / (ch / self.scale) };
+        let ch = ch / self.scale;
+        self.wheel += if lines { dy * 3.0 } else { dy / ch };
         let n = self.wheel.trunc();
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.role == Role::Big && s.place.above > 0 && s.r.now().has(x, y)) {
+            if if dy > 0.0 { s.place.up >= s.place.above } else { s.place.up == 0 } {
+                (self.wheel, s.off.t) = (0.0, 0.0);
+                return;
+            }
+            self.scrolled = self.now;
+            s.aim = None;
+            if !lines {
+                // The text stays under the fingers. What is less than a line waits in `off`.
+                s.off.x += dy;
+                s.off.t = (self.wheel - n) * ch;
+                self.awake = true;
+            }
+        }
         if n == 0.0 {
             return;
         }
@@ -2942,6 +3071,12 @@ impl App {
             match (named, letter) {
                 (Some(NamedKey::ArrowRight | NamedKey::ArrowDown), _) => return self.step(1),
                 (Some(NamedKey::ArrowLeft | NamedKey::ArrowUp), _) => return self.step(-1),
+                (Some(k @ (NamedKey::PageUp | NamedKey::PageDown)), _) => {
+                    if let Some(id) = self.focus.clone() {
+                        self.leap(&id, if k == NamedKey::PageUp { -1 } else { 1 });
+                    }
+                    return;
+                }
                 (_, Some('n')) => return self.act(Act::New, 0.0, 0.0),
                 (_, Some('t')) => {
                     if let Some(id) = self.focus.clone() {
@@ -2959,7 +3094,7 @@ impl App {
             }
         }
         let Some(f) = self.focused() else { return };
-        let (raw, asks, menu) = (f.raw(), f.asks(), f.end_of(&f.screen).is_none() && f.pane.status != Status::Working);
+        let (raw, asks, menu) = (f.raw(), f.asks(), f.place.up == 0 && f.end_of(&f.screen).is_none() && f.pane.status != Status::Working);
         if ctrl && letter == Some('v') && (shift || !raw) {
             return self.paste();
         }
@@ -3113,6 +3248,7 @@ impl App {
                 self.edit.go(if ctrl && *n == NamedKey::Home { 0 } else if ctrl { self.edit.text.len() } else if *n == NamedKey::Home { l.0 } else { l.1 }, shift);
                 self.fold();
             }
+            NamedKey::PageUp | NamedKey::PageDown if self.leaf(if *n == NamedKey::PageUp { -1 } else { 1 }) => {}
             _ => on(self),
         }
     }
@@ -3194,7 +3330,16 @@ impl App {
         let (follow, pace) = (mo.follow, mo.pace.clamp(0.1, 6.0));
         let (dt, big, soft) = (mo.step(dt, true), mo.step(dt, mo.windows), mo.step(dt, mo.hover));
         let mut m = self.t.tick();
+        let since = self.now - self.scrolled;
+        if since > 0.25 && self.sessions.iter().any(|s| s.off.t != 0.0) {
+            // Nobody scrolls any more, so the text comes to rest on whole lines.
+            self.wheel = 0.0;
+            self.sessions.iter_mut().for_each(|s| s.off.t = 0.0);
+        }
         for s in &mut self.sessions {
+            let near = matches!(&self.hover, Some(Act::Part(id, _)) if id == s.id()) || matches!(&self.drag, Drag::Bar { id, .. } if id == s.id());
+            s.bar_o.t = if s.place.above == 0 { 0.0 } else if near || since < 1.2 && s.place.up > 0 { 1.0 } else { 0.5 };
+            m |= s.bar_o.step(soft);
             let c = s.r.step(big) | s.o.step(big) | s.m.step(big) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt) | s.runs_o.step(big);
             m |= c;
             for q in &mut s.shots {
@@ -3301,7 +3446,7 @@ impl App {
             Next::Now
         } else if wanders || (open && (self.lever.alive() || self.lever.waits())) || making || talking || !self.going.is_empty() || self.built.is_some_and(|p| p < 100) || self.sessions.iter().any(|s| s.busy() && s.role != Role::Hidden) {
             Next::In(1.0 / 30.0)
-        } else if self.window_focus && self.focused().is_some_and(|s| s.left.as_ref().is_some_and(|l| !l.stuck())) {
+        } else if self.window_focus && self.focused().is_some_and(|s| s.left.as_ref().is_some_and(|l| !l.stuck())) || self.now - self.scrolled < 1.3 {
             Next::In(0.1)
         } else if self.note.is_some() || self.ready || !self.ended.is_empty() || !self.asked.is_empty() {
             Next::In(0.3)

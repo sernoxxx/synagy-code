@@ -7,6 +7,8 @@
 | `src/agents.rs`, `assets/agents` | which agent runs, and whether it works, asks or is done, read from its screen |
 | `src/procs.rs` | the list of processes |
 | `src/term.rs` | reads the frames, finds new words, questions and input boxes |
+| `src/parts.rs` | finds the questions and answers in what a terminal keeps, and lays out the bar that shows them |
+| `src/wrap.rs` | breaks what a terminal keeps at its words again when it gets another width, and drops what an agent then writes a second time |
 | `src/app.rs` | sessions, places, mouse and keys |
 | `src/view.rs`, `src/light.rs` | drawing and light |
 | `src/models.rs` | what models and efforts an agent has, which one it uses, and how to change it |

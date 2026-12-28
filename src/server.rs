@@ -4,7 +4,8 @@
 
 use crate::host::{Pane, Status};
 use crate::os::{self, Listener, Stream};
-use crate::{agents, procs};
+use crate::parts::{self, Part, Row};
+use crate::{agents, procs, wrap};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
@@ -26,6 +27,8 @@ use std::time::{Duration, Instant};
 const HISTORY: usize = 10_000;
 /// No terminal gets more pictures than this one per so many milliseconds.
 const PACE: Duration = Duration::from_millis(8);
+/// How Claude Code is told where to write. Whoever has set one of them has decided.
+const CLASSIC: [&str; 2] = ["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "CLAUDE_CODE_NO_FLICKER"];
 /// The size of a session that no window has shown yet.
 const SIZE: (usize, usize) = (120, 40);
 
@@ -74,6 +77,8 @@ struct Terminal {
     term: Term<Ear>,
     ear: Ear,
     reads: Processor,
+    /// Set for a moment after an agent got another size, with the beginning of an order that was cut off.
+    anew: Option<(wrap::Anew, Vec<u8>)>,
     title: String,
     progress: String,
     /// Goes up with everything that the program draws, and with every move through what is above.
@@ -85,16 +90,36 @@ impl Terminal {
     fn new(cols: usize, rows: usize) -> Self {
         let ear = Ear::default();
         let term = Term::new(Config { scrolling_history: HISTORY, ..Default::default() }, &Size(cols, rows), ear.clone());
-        Self { term, ear, reads: Processor::new(), title: String::new(), progress: String::new(), count: 0, drawn: Instant::now() }
+        Self { term, ear, reads: Processor::new(), anew: None, title: String::new(), progress: String::new(), count: 0, drawn: Instant::now() }
     }
 
     /// Takes what the program wrote. Returns what the terminal answers to it.
     fn feed(&mut self, b: &[u8]) -> Vec<u8> {
-        self.reads.advance(&mut self.term, b);
+        match self.anew.take() {
+            Some((a, cut)) => self.again(a, [&cut, b].concat()),
+            None => self.reads.advance(&mut self.term, b),
+        }
         if let Some(p) = progress(b) {
             self.progress = p;
         }
         self.after()
+    }
+    /// Takes what an agent writes that has just got another size, and keeps what is there already from being there twice.
+    fn again(&mut self, mut a: wrap::Anew, mut b: Vec<u8>) {
+        const HOME: &[u8] = b"\x1b[H";
+        if a.over() {
+            return self.reads.advance(&mut self.term, &b);
+        }
+        let cut = (1..HOME.len()).rev().find(|n| b.ends_with(&HOME[..*n])).map_or(vec![], |n| b.split_off(b.len() - n));
+        let mut from = 0;
+        for at in (0..b.len()).filter(|i| b[*i..].starts_with(HOME)) {
+            self.reads.advance(&mut self.term, &b[from..at]);
+            a.home(self.term.grid_mut(), HISTORY);
+            from = at;
+        }
+        self.reads.advance(&mut self.term, &b[from..]);
+        a.wrote(self.term.grid_mut(), HISTORY);
+        self.anew = Some((a, cut));
     }
     /// A picture that was begun and never finished is shown as it is.
     fn overdue(&mut self) -> Vec<u8> {
@@ -124,8 +149,28 @@ impl Terminal {
         out.into_bytes()
     }
 
-    fn resize(&mut self, cols: usize, rows: usize) {
+    /// How many rows of the screen an agent that waits has nothing to do with any more: those above its box.
+    fn free(&self) -> usize {
+        let l: Vec<String> = (0..self.size().1 as i32).map(|l| self.plain(l)).collect();
+        let Some(last) = l.iter().rposition(|t| !t.is_empty()) else { return 0 };
+        let Some(mut at) = (last.saturating_sub(14)..=last).rev().find(|&r| l[r].starts_with(['❯', '›'])) else { return 0 };
+        while at > 0 && !l[at - 1].is_empty() {
+            at -= 1;
+        }
+        at.saturating_sub(1)
+    }
+    /// `prose` says that an agent writes here, who breaks its lines to fit the width, and `done` that it waits.
+    fn resize(&mut self, cols: usize, rows: usize, prose: bool, done: bool) {
+        let (wide, mark) = (self.size().0, wrap::mark(self.term.grid()));
         self.term.resize(Size(cols, rows));
+        if cols != wide && !self.mode(TermMode::ALT_SCREEN) {
+            let free = if done { self.free() } else { 0 };
+            wrap::again(self.term.grid_mut(), mark, prose.then_some(wide), free);
+        }
+        if prose && !self.mode(TermMode::ALT_SCREEN) {
+            let cut = self.anew.take().map_or(vec![], |a| a.1);
+            self.anew = Some((wrap::Anew::new(wide), cut));
+        }
         self.count += 1;
     }
     fn size(&self) -> (usize, usize) {
@@ -137,12 +182,19 @@ impl Terminal {
 
     /// One line with its colours. `Line(0)` is the first one of the screen, those above are negative.
     fn line(&self, l: i32) -> String {
+        self.written(l, false)
+    }
+    /// The same, and with `whole` without the gaps that only a break has put in.
+    fn written(&self, l: i32, whole: bool) -> String {
         let row = &self.term.grid()[Line(l)];
-        let full = |c: &Cell| c.c != ' ' && c.c != '\t' && !c.flags.contains(Flags::HIDDEN) || c.bg != Color::Named(NamedColor::Background) || c.flags.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+        let full = |c: &Cell| c.c != ' ' && c.c >= ' ' && !c.flags.contains(Flags::HIDDEN) || c.bg != Color::Named(NamedColor::Background) || c.flags.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
         let end = (0..row.len()).rev().find(|c| full(&row[Column(*c)])).map_or(0, |c| c + 1);
         let (mut out, mut pen, mut link) = (String::new(), String::new(), None);
         for c in 0..end {
             let c = &row[Column(c)];
+            if whole && c.c == wrap::AIR {
+                continue;
+            }
             if c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 if c.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
                     out.push(' ');
@@ -174,6 +226,48 @@ impl Terminal {
         let t: String = (0..row.len()).map(|c| &row[Column(c)]).filter(|c| !c.flags.intersects(Flags::WIDE_CHAR_SPACER)).map(|c| if c.c < ' ' { ' ' } else { c.c }).collect();
         t.trim_end().into()
     }
+    /// How many lines are above the screen, and how far up it is shown.
+    fn place(&self) -> (usize, usize) {
+        let g = self.term.grid();
+        (g.history_size(), g.display_offset())
+    }
+    /// What this line begins with, seen from its first few cells.
+    fn row(&self, l: i32) -> Row {
+        let row = &self.term.grid()[Line(l)];
+        let at = |c: usize| if c < row.len() { row[Column(c)].c } else { ' ' };
+        let none = |c: char| c <= ' ' || c == '\u{a0}';
+        let first = &row[Column(0)];
+        match first.c {
+            c @ ('❯' | '›' | '>') if none(at(1)) && (2..row.len()).any(|c| !none(at(c))) => Row::Ask { painted: first.bg != Color::Named(NamedColor::Background), codex: c == '›' },
+            '●' | '⏺' | '•' if none(at(1)) => {
+                let plain = match first.fg {
+                    Color::Named(n) => matches!(n, NamedColor::Foreground | NamedColor::White | NamedColor::BrightWhite | NamedColor::Black),
+                    Color::Indexed(i) => matches!(i, 0 | 7 | 15 | 16 | 231 | 255),
+                    Color::Spec(c) => (c.r, c.g, c.b) == (255, 255, 255) || (c.r, c.g, c.b) == (0, 0, 0),
+                };
+                Row::Say { plain: plain && !first.flags.contains(Flags::DIM) }
+            }
+            _ => match (0..8.min(row.len())).map(at).find(|c| !none(*c)) {
+                None => Row::Blank,
+                Some('⎿' | '└') => Row::Under,
+                Some(_) => Row::Other,
+            },
+        }
+    }
+    /// The questions in everything that is kept, and where their answers begin.
+    fn parts(&self) -> Vec<Part> {
+        let (above, rows) = (self.place().0 as i32, self.size().1 as i32);
+        let l: Vec<Row> = (-above..rows).map(|l| self.row(l)).collect();
+        parts::find(&l, |i| {
+            // A long question goes on in the next lines, with the same paint behind it.
+            let from = i as i32 - above;
+            let paint = self.term.grid()[Line(from)][Column(0)].bg;
+            let same = |l: i32| l == from || paint != Color::Named(NamedColor::Background) && self.term.grid()[Line(l)][Column(0)].bg == paint && l < from + 4;
+            let t: Vec<String> = (from..rows).take_while(|l| same(*l)).map(|l| self.plain(l)).collect();
+            let t = t.join(" ").chars().skip(1).collect::<String>();
+            t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
+        })
+    }
     /// The screen as text, whatever part of it a window shows.
     fn screen(&self) -> String {
         (0..self.size().1 as i32).map(|l| self.plain(l)).collect::<Vec<_>>().join("\n")
@@ -192,7 +286,7 @@ impl Terminal {
             while from > top && goes_on(from - 1) {
                 from -= 1;
             }
-            out.push((from..=l).map(|l| self.line(l)).collect());
+            out.push((from..=l).map(|l| self.written(l, true)).collect());
             l = from - 1;
         }
         out.reverse();
@@ -409,11 +503,25 @@ impl Session {
         self.news.notify_all();
     }
 
+    /// Goes to a line of what is kept, so that it is the first one on the screen.
+    fn seek(&self, line: usize) {
+        let mut g = self.lock();
+        let (above, up) = g.term.place();
+        let to = above.saturating_sub(line);
+        if to != up {
+            g.term.term.scroll_display(Scroll::Delta(to as i32 - up as i32));
+            g.term.count += 1;
+            self.news.notify_all();
+        }
+    }
+
     fn resize(&self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.clamp(10, 1000), rows.clamp(2, 1000));
         let mut g = self.lock();
         if g.term.size() != (cols, rows) {
-            g.term.resize(cols, rows);
+            let prose = g.pane.agent.is_some();
+            let done = prose && matches!(g.pane.status, Status::Idle | Status::Done);
+            g.term.resize(cols, rows, prose, done);
             let _ = g.master.resize(PtySize { rows: rows as u16, cols: cols as u16, pixel_width: 0, pixel_height: 0 });
             self.news.notify_all();
         }
@@ -514,6 +622,10 @@ impl Server {
         }
         for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "synagy-code"), ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")), ("SYNAGY_CODE_SESSION", &id)] {
             c.env(k, v);
+        }
+        if !CLASSIC.iter().any(|k| env.contains_key(*k)) {
+            // On a screen of its own, Claude Code would keep the conversation to itself: no bar, no parts.
+            c.env(CLASSIC[0], "1");
         }
         if !cfg!(windows) && !["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|k| env.contains_key(*k)) {
             // Started from the Dock, nothing says that text is UTF-8.
@@ -759,6 +871,8 @@ impl Server {
                     me.resize(size(&v["size"][0], SIZE.0), size(&v["size"][1], SIZE.1));
                 } else if let Some(n) = v["scroll"].as_i64() {
                     me.scroll(n as i32, size(&v["at"][0], 0), size(&v["at"][1], 0));
+                } else if let Some(n) = v["to"].as_u64() {
+                    me.seek(n as usize);
                 }
             }
             ends.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -766,19 +880,39 @@ impl Server {
         });
         let mut had = Drawn::default();
         let mut count = u64::MAX;
+        // A window from before an update does not ask for the parts, and would not understand them.
+        let bar = p["parts"] == true;
+        let (mut place, mut parts, mut looked): ((usize, usize), Vec<Part>, Option<Instant>) = ((0, 0), vec![], None);
+        // Reading all that is kept takes a moment, so it does not happen with every word.
+        let (mut owes, often) = (false, Duration::from_millis(250));
         loop {
             let mut g = s.lock();
-            while g.term.count == count && !g.gone && !over.load(std::sync::atomic::Ordering::Relaxed) {
-                g = s.news.wait_timeout(g, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+            while g.term.count == count && !g.gone && !over.load(std::sync::atomic::Ordering::Relaxed) && !(owes && looked.is_none_or(|l| l.elapsed() >= often)) {
+                g = s.news.wait_timeout(g, if owes { often } else { Duration::from_millis(500) }).unwrap_or_else(|e| e.into_inner()).0;
             }
             if g.gone || over.load(std::sync::atomic::Ordering::Relaxed) {
                 return Ok(());
             }
+            owes |= bar && g.term.count != count;
             count = g.term.count;
             let (w, h) = g.term.size();
             let b = had.next(&g.term);
+            let mut more = String::new();
+            let moved = bar && std::mem::replace(&mut place, g.term.place()) != place;
+            if owes && looked.is_none_or(|l| l.elapsed() >= often) {
+                (owes, looked) = (false, Some(Instant::now()));
+                let now = if g.pane.agent.is_some() { g.term.parts() } else { vec![] };
+                if now != parts {
+                    more = serde_json::to_string(&now)?;
+                    parts = now;
+                }
+            }
             drop(g);
-            if !b.is_empty() {
+            if bar && (moved || !b.is_empty() || !more.is_empty()) {
+                out.write_all(format!("{w} {h} {} {} {} {}\n", b.len(), place.0, place.1, more.len()).as_bytes())?;
+                out.write_all(b.as_bytes())?;
+                out.write_all(more.as_bytes())?;
+            } else if !b.is_empty() {
                 out.write_all(format!("{w} {h} {}\n", b.len()).as_bytes())?;
                 out.write_all(b.as_bytes())?;
             }
@@ -1063,5 +1197,45 @@ mod tests {
     #[test]
     fn nothing_of_the_terminal_before() {
         assert!(foreign("CLAUDECODE") && foreign("TMUX_PANE") && foreign("HERDR_SOCKET") && !foreign("PATH") && !foreign("CLAUDE_CONFIG_DIR") && !foreign("CLAUDE_CODE_OAUTH_TOKEN"));
+    }
+    #[test]
+    fn what_an_agent_writes_again_is_there_once() {
+        // As Claude Code does it: it wipes every row, and then writes its last lines for the new width.
+        let words = |from: usize, to: usize, wide: usize| {
+            let (mut out, mut row) = (vec![], String::new());
+            for i in from..to {
+                let w = format!("word{i}");
+                if row.len() + w.len() + 1 > wide {
+                    out.push(std::mem::take(&mut row));
+                }
+                row = if row.is_empty() { w } else { format!("{row} {w}") };
+            }
+            out.push(row);
+            out.join("\r\n")
+        };
+        let all = |t: &Terminal| {
+            let (above, rows) = (t.place().0 as i32, t.size().1 as i32);
+            (-above..rows).map(|l| t.plain(l)).collect::<Vec<_>>().join(" ").split_whitespace().map(String::from).collect::<Vec<_>>()
+        };
+        let wipe = format!("\x1b[H{}\x1b[2K\x1b[H", "\x1b[2K\x1b[1B".repeat(9));
+        let want: Vec<String> = (0..200).map(|i| format!("word{i}")).collect();
+        // It begins in the middle of a row that is kept, long before the screen, and right on it.
+        for (to, from) in [(34, 60), (34, 101), (34, 171), (90, 20), (90, 133)] {
+            for size in [1 << 16, 7] {
+                let mut t = Terminal::new(60, 10);
+                t.feed(words(0, 200, 60).as_bytes());
+                t.resize(to, 10, true, false);
+                let b = format!("{wipe}{}", words(from, 200, to));
+                b.as_bytes().chunks(size).for_each(|b| {
+                    t.feed(b);
+                });
+                assert_eq!(all(&t), want, "{to} {from} {size}");
+            }
+        }
+        // Without another size, nobody touches what is kept.
+        let mut t = Terminal::new(60, 10);
+        t.feed(words(0, 200, 60).as_bytes());
+        t.feed(format!("{wipe}{}", words(60, 200, 60)).as_bytes());
+        assert!(all(&t).len() > 250);
     }
 }
