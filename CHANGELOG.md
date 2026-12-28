@@ -1,7 +1,12 @@
 # Changelog
 
-## 0.5.1
+## 0.5.2
 
+This version also has everything from 0.5.1, which was never published.
+
+- On Windows, agents that were installed with npm start too when the computer does not allow scripts, OpenCode for example.
+- An agent that you install while Synagy Code runs is in the list the next time you open it.
+- "Agent missing?" in that list shows which agents were not found, and why.
 - New sessions start with the effort you picked last, also with Max and Ultracode, which Claude Code forgets by itself. Codex and Hermes start with the last model and effort.
 - After a restart of the computer each session has its own model and effort again.
 - Hermes is recognised again. Its newer versions start in another way.
