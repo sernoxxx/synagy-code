@@ -361,7 +361,7 @@ fn main() {
             "-V" | "--version" => return println!("Synagy Code {}", update::MINE),
             "--session" => session = args.next(),
             "--stop" => stop = true,
-            "update" => std::process::exit(update::command()),
+            "update" => std::process::exit(update::command(args.next().as_deref())),
             s => {
                 if let Some(n) = s.strip_prefix("--session=") {
                     session = Some(n.into());

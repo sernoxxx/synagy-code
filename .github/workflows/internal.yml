@@ -1,0 +1,90 @@
+name: Internal
+# The newest of main and internal together, right after each change, for the computers of the team: they have said
+# "scode update internal". Everyone else only gets what release.yml publishes.
+on:
+  push:
+    branches: [main, internal]
+    paths: [src/**, assets/**, build.rs, Cargo.toml, Cargo.lock, scripts/**, .github/workflows/internal.yml]
+  workflow_dispatch:
+  # Only builds, to see that it still works.
+  pull_request:
+    paths: [scripts/**, .github/workflows/internal.yml]
+permissions:
+  contents: read
+# One after the other, and of those that wait only the newest.
+concurrency:
+  group: internal-${{ github.event_name == 'pull_request' && github.ref || 'team' }}
+jobs:
+  begin:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      main: ${{ steps.both.outputs.main }}
+      internal: ${{ steps.both.outputs.internal }}
+      version: ${{ steps.both.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: both
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then main="$(git rev-parse HEAD)"; else main="$(git rev-parse origin/main)"; fi
+          internal="$(git rev-parse -q --verify origin/internal || echo "$main")"
+          version="$(python3 scripts/release.py internal "$GITHUB_RUN_NUMBER")"
+          printf '%s\n' "main=$main" "internal=$internal" "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::$version"
+      - name: The place for the downloads
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view internal >/dev/null 2>&1 || gh release create internal --prerelease --target main --title Internal \
+            --notes "The newest state of main and internal, built after each change and not tried out yet. The versions to use are the numbered ones."
+  build:
+    needs: begin
+    strategy:
+      fail-fast: false
+      matrix:
+        # What the team works on. No Mac, since GitHub often has none left.
+        include:
+          - { on: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: synagy-code-linux-x86_64 }
+          - { on: windows-latest, target: x86_64-pc-windows-msvc, name: synagy-code-windows-x86_64, flags: -C target-feature=+crt-static }
+    runs-on: ${{ matrix.on }}
+    permissions:
+      contents: write
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+      SCODE_VERSION: ${{ needs.begin.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.begin.outputs.main }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Put both together
+        env:
+          INTERNAL: ${{ needs.begin.outputs.internal }}
+        run: |
+          git -c user.name=internal -c user.email=internal@localhost merge --no-edit "$INTERNAL" ||
+            { echo "::error::main and internal do not fit together. Merge main into internal by hand and push it."; exit 1; }
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: sh scripts/package.sh ${{ matrix.target }} ${{ matrix.name }}
+      - name: Hand it out
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          for sum in *.sha256; do
+            file="${sum%.sha256}"
+            echo "$SCODE_VERSION" > "$file.version"
+            # The version last: whoever sees it finds the rest in place.
+            for f in "$file" "$sum" "$file.version"; do gh release upload internal "$f" --clobber; done
+          done

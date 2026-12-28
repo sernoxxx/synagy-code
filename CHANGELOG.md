@@ -2,7 +2,10 @@
 
 ## Unreleased
 
+- A bar beside large sessions, cut into your questions and the answers: click a part to go there, or drag it to scroll.
 - `synagy-talk`: the agents talk to each other. `who` lists them, `send` gives one a message with the address for an answer, `read` shows the end of its terminal. `scode talk` does the same.
+- `scode update` installs the newest version without a window. Which one you have stands at the bottom left of the settings.
+- On desktops without title bars, such as niri, Hyprland and Sway, the top of the window moves it, and a double click there or the button beside the plus maximizes it. It opens again the way it was closed.
 
 ## 0.5.2
 

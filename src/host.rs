@@ -141,7 +141,7 @@ impl Host {
     pub fn ensure(&self) -> Result<(), String> {
         if let Ok(v) = self.ask("hello", json!({})) {
             // One from before an update makes room as soon as nobody lives in it.
-            if v["version"] == env!("CARGO_PKG_VERSION") || self.ask("retire", json!({})).is_err() {
+            if v["version"] == crate::update::MINE || self.ask("retire", json!({})).is_err() {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(150));

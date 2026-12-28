@@ -1,12 +1,53 @@
 name: Release
-# A tag like v0.4.0 builds the programs for all systems and puts them on the releases page.
+# Every evening, what is new in main goes out as a small version, if there is anything new. It can also be started by
+# hand: a small version that cannot wait, or a big one. A tag like v0.4.0 works too.
 on:
+  schedule:
+    # 19 and 21 o'clock in Germany, an hour later in summer. The second one only has something to do when the first one
+    # failed, for example because GitHub had no Mac left.
+    - cron: "0 18,20 * * *"
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "mini: 0.5.2 becomes 0.5.3. big: 0.5.2 becomes 0.6.0, after internal was merged into main"
+        type: choice
+        options: [mini, big]
+        default: mini
   push:
     tags: ["v*"]
+  # Only builds, to see that it still works.
+  pull_request:
+    paths: [".github/workflows/release.yml", "scripts/**"]
 permissions:
   contents: read
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          KIND: ${{ inputs.kind || 'mini' }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            push) version="${GITHUB_REF_NAME#v}" ;;
+            pull_request) version="$(python3 scripts/release.py next --anyway)" ;;
+            *)
+              [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Versions are only made from main."; exit 1; }
+              version="$(python3 scripts/release.py next "$KIND")"
+              ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::${version:-Nothing new since the last version.}"
   build:
+    needs: plan
+    if: needs.plan.outputs.version != ''
     strategy:
       matrix:
         include:
@@ -20,14 +61,11 @@ jobs:
     runs-on: ${{ matrix.on }}
     env:
       RUSTFLAGS: ${{ matrix.flags }}
+      SCODE_VERSION: ${{ needs.plan.outputs.version }}
       # The oldest macOS it runs on. It stands in assets/Info.plist too.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
-      - name: The tag fits the version
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - run: rustup target add ${{ matrix.target }}
       - run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
@@ -38,13 +76,15 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/
   publish:
-    needs: build
-    if: github.ref_type == 'tag'
+    needs: [plan, build]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -52,9 +92,9 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          echo "$version" > dist/version.txt
-          # What the changelog says about this version.
-          awk -v v="## $version" 'index($0, "## ") == 1 { on = index($0, v) == 1; next } on' CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* --title "Synagy Code $version" --notes-file notes.md
+          echo "$VERSION" > dist/version.txt
+          python3 scripts/release.py notes "$VERSION" > notes.md
+          # This also sets the tag, so there is none for a version that never came out.
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "Synagy Code $VERSION" --notes-file notes.md

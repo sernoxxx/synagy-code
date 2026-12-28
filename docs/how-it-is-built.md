@@ -35,7 +35,9 @@
 
 ## Releases
 
-A tag like `v0.4.0` starts [release.yml](../.github/workflows/release.yml). It tests and builds on Linux (x86_64 and aarch64), macOS (Apple silicon and Intel) and Windows, packs each with `scripts/package.sh`, and publishes them with the text from the [changelog](../CHANGELOG.md). The tag has to match the version in `Cargo.toml`.
+Every evening, [release.yml](../.github/workflows/release.yml) looks whether the program in `main` has changed since the last version, and if so publishes a small one: 0.5.2 becomes 0.5.3. `gh workflow run release.yml` does that right away, and with `-f kind=big` 0.5.2 becomes 0.6.0. It tests and builds on Linux (x86_64 and aarch64), macOS (Apple silicon and Intel) and Windows, packs each with `scripts/package.sh`, and publishes them with the text from the [changelog](../CHANGELOG.md). If one of them fails, nothing comes out, and the next evening tries again. The version is not in `Cargo.toml` but comes from the last tag, see `scripts/release.py`. A tag like `v0.4.0` that is pushed by hand works too.
+
+What shall not go out yet is merged into the branch `internal`. After each change to `main` or `internal`, [internal.yml](../.github/workflows/internal.yml) puts the two together, builds them for Linux and Windows and replaces the files of the pre-release [Internal](https://github.com/sernoxxx/synagy-code/releases/tag/internal). The computers of the team get their updates from there, see [Updates](updates.md). When a change goes where stands in [AGENTS.md](../AGENTS.md).
 
 ## The page
 

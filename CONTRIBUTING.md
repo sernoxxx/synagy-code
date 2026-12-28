@@ -20,6 +20,7 @@ cargo test
 - One change per pull request, and as small as it can be.
 - Say what was wrong or missing, and how you checked the change. For anything you can see, add a picture.
 - For a larger change, open an issue first, so nobody works for nothing.
+- If people notice the change, say so in a line under "Unreleased" in the [changelog](CHANGELOG.md).
 - New dependencies need a good reason. The program should stay small.
 - Texts in the window are in `src/lang.rs`, in English and German.
 

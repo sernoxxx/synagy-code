@@ -20,7 +20,7 @@ case "$target" in
         # An app, so that it has an icon, a name and may ask for the microphone. Without an account at Apple it is only
         # signed for itself: that is enough for a download with curl, but not for one with a browser.
         app="dist/synagy-code/Synagy Code.app"
-        version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+        version="${SCODE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
         mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
         cp "$built/scode" "$built/syc" "$built/synagy-talk" "$app/Contents/MacOS/"
         cp assets/synagy-code.icns "$app/Contents/Resources/"

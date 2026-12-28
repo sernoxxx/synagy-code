@@ -625,7 +625,7 @@ impl Server {
         for (k, v) in env.iter().filter(|e| !foreign(e.0)) {
             c.env(k, v);
         }
-        for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "synagy-code"), ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")), ("SYNAGY_CODE_SESSION", &id)] {
+        for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "synagy-code"), ("TERM_PROGRAM_VERSION", crate::update::MINE), ("SYNAGY_CODE_SESSION", &id)] {
             c.env(k, v);
         }
         if !CLASSIC.iter().any(|k| env.contains_key(*k)) {
@@ -738,7 +738,7 @@ impl Server {
         let p = &a.params;
         let text = || p["text"].as_str().unwrap_or("");
         match a.method.as_str() {
-            "hello" => Ok(json!({"version": env!("CARGO_PKG_VERSION"), "pid": std::process::id()})),
+            "hello" => Ok(json!({"version": crate::update::MINE, "pid": std::process::id()})),
             "create" => {
                 let word = |k: &str| p[k].as_str().filter(|t| !t.is_empty()).map(String::from);
                 let run = word("run");
