@@ -48,6 +48,11 @@ fn file(session: Option<&str>, end: &str) -> PathBuf {
 pub fn socket(session: Option<&str>) -> PathBuf {
     file(session, "sock")
 }
+/// The names of all servers that may be running.
+pub fn names() -> Vec<String> {
+    let l = std::fs::read_dir(folder()).into_iter().flatten().flatten().map(|f| f.path());
+    l.filter(|p| p.extension().is_some_and(|e| e == "sock")).filter_map(|p| Some(p.file_stem()?.to_str()?.into())).collect()
+}
 
 // ── A terminal ──
 

@@ -59,6 +59,7 @@ const PACKAGE: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x8
 };
 const SCODE: &str = if cfg!(windows) { "scode.exe" } else { "scode" };
 const SYC: &str = if cfg!(windows) { "syc.exe" } else { "syc" };
+const TALK: &str = if cfg!(windows) { "synagy-talk.exe" } else { "synagy-talk" };
 
 fn latest(file: &str) -> String {
     format!("https://github.com/{REPO}/releases/latest/download/{file}")
@@ -251,7 +252,7 @@ fn ready_made(dir: &Path, to: &Path, tell: &dyn Fn(u8)) -> Result<(), String> {
         return Ok(());
     }
     starts(&new.join(SCODE)).map_err(|_| "The new version does not start here")?;
-    for f in [SYC, SCODE] {
+    for f in [TALK, SYC, SCODE] {
         // First beside its place, since the cache may be on another disk.
         let (near, at) = (to.join("bin").join(f).with_extension("new"), to.join("bin").join(f));
         std::fs::copy(new.join(f), &near).and_then(|_| fits(&near)).and_then(|_| put(&near, &at)).map_err(says)?;

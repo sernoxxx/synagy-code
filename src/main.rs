@@ -32,6 +32,7 @@ mod server;
 mod session;
 mod settings;
 mod spring;
+mod talk;
 mod term;
 mod text;
 mod theme;
@@ -63,6 +64,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 const HELP: &str = "Synagy Code: one calm window for all your coding agents
 
 Usage: scode [OPTIONS]        (syc is the same program)
+       scode talk <COMMAND>   (or synagy-talk: the agents talk to each other)
 
   --session <NAME>   A window with agents of its own, apart from the usual ones
   --stop             End all agents and the server that they run in
@@ -330,6 +332,9 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("talk") {
+        std::process::exit(talk::run(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
     let before = update::arrive();
     let (mut session, mut stop) = (None, false);

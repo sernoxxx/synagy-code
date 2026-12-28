@@ -35,10 +35,20 @@ cd synagy-code
 ./install.sh
 ```
 
-On Windows, `cargo build --release` puts `scode.exe` and `syc.exe` into `target\release`.
+On Windows, `cargo build --release` puts `scode.exe`, `syc.exe` and `synagy-talk.exe` into `target\release`.
 </details>
 
 `syc` works as well. `scode --session work` opens a second set of sessions, apart from the others, and `scode --stop` ends them all.
+
+## Let the agents talk to each other
+
+```sh
+synagy-talk who                                  # all agents, with address and state
+synagy-talk send codex "Is the login finished?"  # the message comes with an address for the answer
+synagy-talk read codex 20                        # the last lines of its terminal
+```
+
+Tell your agents about it, for example in `CLAUDE.md` or `AGENTS.md`. More in [Agents that talk](docs/talk.md).
 
 ## See who needs you
 

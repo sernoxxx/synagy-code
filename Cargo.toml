@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "syc"
 path = "src/syc.rs"
 
+[[bin]]
+name = "synagy-talk"
+path = "src/synagy-talk.rs"
+
 [dependencies]
 winit = { version = "0.30.12", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 glutin = { version = "0.32.3", default-features = false, features = ["egl", "wayland", "x11", "wgl"] }
