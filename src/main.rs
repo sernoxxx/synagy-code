@@ -13,6 +13,7 @@ mod host;
 mod icons;
 mod keys;
 mod lang;
+mod last;
 mod lever;
 mod light;
 mod sounds;

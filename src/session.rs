@@ -61,6 +61,8 @@ pub struct Session {
     pub runs_o: Spring,
     /// Its model and effort, and what the user just picked, until the agent shows it.
     pub used: Option<Used>,
+    /// Whether that comes from the agent that is there now, and not from one before it.
+    pub known: bool,
     /// How full its memory is.
     pub full: Option<crate::context::Full>,
     pub picked: Option<Used>,
@@ -156,6 +158,7 @@ impl Session {
             runs: vec![],
             runs_o: Spring::unit(0.0, 190.0, 1.0),
             used: None,
+            known: false,
             full: None,
             picked: None,
             sent: 0,
@@ -204,6 +207,7 @@ impl Session {
         };
         self.name = if p.id == crate::web::ID { p.title.clone() } else if p.agent.is_some() && own(&p.title) { p.title.trim().to_string() } else { folder.clone() };
         let changed = p.status != self.pane.status || p.agent != self.pane.agent;
+        self.known &= p.agent == self.pane.agent;
         if p.status != self.pane.status {
             if self.pane.status == Status::Blocked {
                 self.unasked();

@@ -59,6 +59,8 @@ pub enum Msg {
     Runs(Vec<(String, Vec<crate::runs::Run>)>),
     /// The model and effort of a session.
     Used(String, crate::models::Used),
+    /// Something was picked in a session of Claude Code, to be remembered for new ones.
+    Picked(String, crate::last::Last),
     /// How full the memory of a session is, if its agent tells.
     Full(String, Option<crate::context::Full>),
     /// A change of the model is over, whether it worked or not.
@@ -233,19 +235,21 @@ impl Host {
         });
     }
 
-    /// Opens a new session.
-    pub fn create(&self, send: &Send, cwd: String, what: Start) {
+    /// Opens a new session. `with` is a known agent, and what its command gets in addition.
+    pub fn create(&self, send: &Send, cwd: String, what: Start, with: Option<(&'static str, String)>) {
         let (h, send, way) = (self.clone(), send.clone(), self.way());
         std::thread::spawn(move || {
             let _way = way;
-            let (own, run) = match what {
+            let (own, bare) = match what {
                 Start::Shell => (None, None),
                 Start::Kind(program) => (None, Some(reach(program))),
                 Start::Own { name, command } => (Some(name), Some(command)),
             };
+            // A server from before an update only knows `run`.
+            let run = bare.as_ref().map(|b| crate::server::join(b, with.as_ref().map_or("", |w| &w.1)));
             // The variables of this window, not those that the server was started with some days ago.
             let env: HashMap<String, String> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
-            match h.ask("create", json!({"cwd": cwd, "own": own, "run": run, "env": env})) {
+            match h.ask("create", json!({"cwd": cwd, "own": own, "run": run, "bare": bare, "with": with, "env": env})) {
                 Ok(v) => send(Msg::Created(v.as_str().unwrap_or("").into())),
                 Err(e) => send(Msg::Note(e)),
             }

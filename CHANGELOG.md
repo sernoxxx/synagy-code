@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+- New sessions start with the effort you picked last, also with Max and Ultracode, which Claude Code forgets by itself. Codex and Hermes start with the last model and effort.
+- After a restart of the computer each session has its own model and effort again.
+- Hermes is recognised again. Its newer versions start in another way.
+- A new Claude Code session shows the effort it was started with, before its first answer.
+
 ## 0.5.0
 
 - Synagy Code runs on macOS, on Apple silicon and Intel.
