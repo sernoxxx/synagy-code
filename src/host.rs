@@ -86,6 +86,8 @@ pub enum Msg {
     Installed(Option<Result<(), String>>),
     Folder(String),
     Created(String),
+    /// The agents that are installed now, by their place in the list.
+    Agents(Vec<usize>),
     /// Whether there is a new version of this program, and where.
     News(Option<crate::update::News>),
     /// Percent of the new version that is built.
@@ -267,7 +269,7 @@ fn reach(program: &str) -> String {
     match crate::config::find(program).filter(|_| !known) {
         // The shell of a Mac brings a longer PATH of its own.
         Some(p) if !cfg!(target_os = "macos") => if cfg!(windows) { format!("& '{}'", p.display()) } else { format!("'{}'", p.display()) },
-        _ => program.into(),
+        _ => crate::os::typed(program),
     }
 }
 
