@@ -4,6 +4,10 @@
 
 Under Agents, give it a name and the command that starts it. It then stands in the list for new sessions. If Synagy Code knows the program, it says what the agent does. If not, it goes by the screen: the agent works while its screen changes, and is ready when it rests for a moment. It cannot tell a question from an answer then, so there is no **?** for such an agent.
 
+## An agent is missing
+
+The list for new sessions has every agent whose command is found on this computer, and it is read again each time you open it. **Agent missing?** in that list shows which ones were not found, and the command that was looked for. A desktop app alone is not enough: OpenCode, for example, needs `opencode` in the terminal. Take its version 2 (`npm install -g @opencode/cli`): the older `opencode-ai` stops with "Database is not empty and has no session table" once a newer OpenCode was used on the same computer. On Windows, agents inside WSL are not found.
+
 ## Model and effort
 
 Both stand in the text field of a session. Click them to pick another, always from what this agent offers. Pull the effort with the mouse or turn it with the wheel. This works with Claude Code, Codex, Antigravity, OpenCode and Hermes, and it is done with the agent's own command. What that means for each of them stands under [Good to know](good-to-know.md).

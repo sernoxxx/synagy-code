@@ -68,6 +68,8 @@ pub enum Page {
     Writer,
     How,
     Quick(usize),
+    /// Agents that were not found, and what was looked for.
+    Missing,
 }
 
 /// What a colour belongs to.
@@ -844,6 +846,7 @@ impl App {
             Some(Page::Terminal) => self.lang.t(T::terminal_colors).into(),
             Some(Page::Writer) => self.lang.t(T::writer).into(),
             Some(Page::How) => self.lang.t(T::how).into(),
+            Some(Page::Missing) => self.lang.t(T::missing).into(),
             Some(Page::Key(id)) => format!("{} {}", self.lang.t(T::key_for), voice::api(id).map_or("", |a| a.name)),
             Some(Page::Quick(_)) => self.quick_page().map(|q| q.label().to_string()).filter(|n| !n.is_empty()).unwrap_or(self.lang.t(T::quick_new).into()),
             Some(Page::Own(_)) => self.own().map(|a| a.name.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(self.lang.t(T::new_agent).into()),
@@ -902,6 +905,15 @@ impl App {
             }
             (Some(Page::Writer), _) => self.writer_rows(),
             (Some(Page::How), _) => self.how_rows(),
+            (Some(Page::Missing), _) => {
+                let mut v = vec![Row::Note(l.t(T::missing_why).into())];
+                if cfg!(windows) {
+                    v.push(Row::Note(l.t(T::missing_wsl).into()));
+                }
+                v.push(Row::Title(l.t(T::missing_list).into()));
+                v.extend((0..AGENTS.len()).filter(|i| !self.agents.contains(i)).map(|i| Row::Item { icon: None, logo: icons::logo(AGENTS[i].0).or(Some("")), text: AGENTS[i].2.into(), sub: String::new(), right: AGENTS[i].1.into(), tick: false, act: Act::Nothing }));
+                v
+            }
             (None, Tab::General) => vec![
                 Row::Choice { text: l.t(T::language).into(), options: vec![("English".into(), Act::Language(false), l == Lang::En), ("Deutsch".into(), Act::Language(true), l == Lang::De)] },
                 self.toggle_row(T::copy_select, self.cfg.copy_on_select, Toggle::Copy),
@@ -986,6 +998,7 @@ impl App {
                 let mut v = vec![self.toggle_row(T::agent_colors, self.cfg.colors.agents, Toggle::AgentColors), Row::Title(l.t(T::own_agents).into())];
                 v.extend(self.cfg.agents.iter().enumerate().map(|(i, a)| Row::Agent { logo: None, text: a.name.clone(), sub: a.command.clone(), color: self.color_of(&a.name), act: Act::Page(Some(Page::Own(i))) }));
                 v.push(item(icons::PLUS, l.t(T::add_agent), Act::AddAgent));
+                v.push(item(icons::HELP, l.t(T::missing), Act::Missing));
                 if !self.agents.is_empty() {
                     v.push(Row::Title(l.t(T::installed).into()));
                     v.extend(self.agents.iter().map(|&i| Row::Agent { logo: icons::logo(AGENTS[i].0), text: AGENTS[i].2.into(), sub: String::new(), color: self.color_of(AGENTS[i].0), act: Act::Page(Some(Page::Known(i))) }));

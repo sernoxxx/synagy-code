@@ -26,6 +26,7 @@ mod measure;
 mod models;
 mod notify;
 mod os;
+mod parts;
 mod runs;
 mod server;
 mod session;
@@ -40,6 +41,7 @@ mod update;
 mod view;
 mod voice;
 mod web;
+mod wrap;
 
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};

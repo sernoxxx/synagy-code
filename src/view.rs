@@ -369,6 +369,9 @@ impl App {
         self.b.soft = [0.0; 4];
         self.b.alpha = o;
         self.shots(s, r, foot, mine);
+        if m < 0.5 {
+            self.answers_bar(s, r, o * (1.0 - m));
+        }
 
         // Head
         let left = r.x + 14.0 + 14.0 + (self.pad(&r) - 14.0).max(0.0) * (1.0 - m);
@@ -445,6 +448,52 @@ impl App {
         }
         self.b.alpha = 1.0;
     }
+    /// The bar beside a large session. Every piece of it is a question with its answer, and what is in sight is lighter.
+    fn answers_bar(&mut self, s: &Session, r: Rect, o: f32) {
+        let (Some((at, bar, from, to)), k) = (self.bar_of(s), s.bar_o.x.clamp(0.0, 1.0)) else { return };
+        if k < 0.01 {
+            return;
+        }
+        let held = matches!(&self.drag, Drag::Bar { id, .. } if id == s.id());
+        let mut shown = None;
+        for (i, p) in bar.pieces.iter().enumerate() {
+            let act = Act::Part(s.id().into(), i);
+            let warm = self.warm(&act);
+            let over = self.hover.as_ref() == Some(&act);
+            // It grows out of the edge as soon as the mouse is near.
+            let w = 3.0 + 3.0 * ((k - 0.5) * 2.0).clamp(0.0, 1.0) + 2.0 * warm;
+            let q = Rect::new(at.x - w / 2.0, p.y, w, p.h);
+            self.b.alpha = o * k;
+            self.b.boxed(q, w / 2.0, veil(0.2 + 0.25 * warm));
+            let (a, b) = (from.max(p.y), to.min(p.y + p.h));
+            if b - a > 0.5 {
+                self.b.boxed(Rect::new(q.x, a, w, b - a), (w / 2.0).min((b - a) / 2.0), if held { theme::glow(0x4d97ff, 1.0) } else { mix(t2(), t1(), k) });
+            }
+            self.hot(Rect::new(at.x - 14.0, p.y - 1.5, r.right() - at.x + 14.0, p.h + 3.0), act);
+            if over && !held {
+                shown = Some((*p, warm));
+            }
+        }
+        if held {
+            shown = bar.at(s.place.above.saturating_sub(s.place.up) + s.end / 3).map(|i| (bar.pieces[i], 1.0));
+        }
+        // The words of the question, beside its piece.
+        if let Some((p, q)) = shown.and_then(|(p, k)| Some((p, (p.part?, k)))) {
+            let Some(part) = s.parts.get(q.0) else { return };
+            self.b.alpha = o * q.1;
+            let n = format!("{}/{}", q.0 + 1, s.parts.len());
+            let nw = self.t.width(&self.b, &n, 13.0, 600);
+            let text = self.t.fit(&self.b, &part.2, (r.w * 0.5).min(440.0), 14.0, 420);
+            let w = self.t.width(&self.b, &text, 14.0, 420) + nw + 38.0;
+            let y = (p.y + p.h / 2.0 - 17.0).clamp(at.y, (at.bottom() - 34.0).max(at.y));
+            let c = Rect::new(at.x - 22.0 - w, y, w, 34.0);
+            self.body(c, 17.0, 0.5, ground(0x16181f, 0.97), 0.12);
+            self.txt(c.x + 14.0, c.cy(), &n, 13.0, 600, t3());
+            self.txt(c.x + 24.0 + nw, c.cy(), &text, 14.0, 420, t1());
+        }
+        self.b.alpha = o;
+    }
+
     /// How full the memory of an agent is: a ring and the share, and under the mouse the tokens. Returns its width.
     fn fullness(&mut self, id: &str, f: crate::context::Full, right: f32, cy: f32) -> f32 {
         let act = Act::Full(id.into());
@@ -1227,6 +1276,7 @@ impl App {
                 for (i, a) in self.cfg.agents.iter().enumerate().filter(|a| !a.1.name.trim().is_empty() && !a.1.command.trim().is_empty()) {
                     v.push(Row::Item { icon: None, logo: Some(""), text: a.name.trim().into(), sub: String::new(), right: String::new(), tick: false, act: Act::StartOwn(i) });
                 }
+                v.push(item(icons::HELP, l.t(T::missing), Act::Missing));
                 v.push(item(icons::TERMINAL, l.t(T::shell), Act::Start(None)));
                 v.push(item(icons::COMPARE, l.t(T::check), Act::Check(Do::Open)));
                 v.push(item(icons::BREAK, l.t(T::pause), Act::Pause));
@@ -1375,7 +1425,7 @@ impl App {
                 }
             }
             Row::Item { icon, logo, text, sub, right, tick, act } => {
-                let k = self.warm(&act);
+                let k = if act == Act::Nothing { 0.0 } else { self.warm(&act) };
                 self.b.boxed(r, 16.0, veil(0.08 * k));
                 let ink = mix(t2(), t1(), k);
                 let mut x = left;

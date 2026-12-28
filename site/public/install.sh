@@ -53,7 +53,7 @@ linux() {
     mkdir -p "$prefix/share/applications" "$prefix/share/icons/hicolor/scalable/apps"
     # A running scode must not be written over, so the new file takes its name.
     for f in synagy-talk syc scode; do
-        # Versions up to 0.5.1 have no synagy-talk.
+        # Older versions have no synagy-talk.
         [ -f "$new/$f" ] || continue
         cp "$new/$f" "$prefix/bin/.$f.new"
         chmod 755 "$prefix/bin/.$f.new"
@@ -74,7 +74,7 @@ mac() {
     rm -rf "${apps:?}/$app"
     mv "$apps/.$app.new" "$apps/$app"
     for f in synagy-talk syc scode; do
-        # Versions up to 0.5.1 have no synagy-talk.
+        # Older versions have no synagy-talk.
         [ -f "$apps/$app/Contents/MacOS/$f" ] || continue
         ln -sf "$apps/$app/Contents/MacOS/$f" "$prefix/bin/$f"
     done

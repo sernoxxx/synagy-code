@@ -6,6 +6,8 @@
 | `Alt` arrows | Next or previous session |
 | `Alt` `0` | All sessions, or only one again |
 | `Alt` `N` | New session |
+| `Alt` `PageUp`, `Alt` `PageDown` | The answer before or after this one |
+| `PageUp`, `PageDown` | Almost a whole screen up or down |
 | `Alt` `V` | Speak, and press it again when you are done |
 | `Alt` `T` | Type straight into the terminal, and back |
 | `Ctrl` `1` to `9` | Send a [quick command](settings.md#quick-commands) |
@@ -15,5 +17,13 @@
 | `Enter`, `Shift` `Enter` | Send, new line |
 | `Esc`, `Ctrl` `C` | Go to the agent, for example to interrupt it. A message it had only just begun comes back into the text field |
 | `Ctrl` `V` | Paste text or a picture |
+
+The bar beside a large session is cut into its questions, each with its answer. What is in sight is lighter.
+
+![The bar beside a session, with the question of the piece under the mouse](answer-bar.webp)
+
+- Hold the mouse over a piece to read the question. A click goes to its last answer, and a second click to the question itself.
+- Drag the bar to go through everything, or turn the wheel over it to go from answer to answer.
+- In a plain shell the bar is there as well, in one piece.
 
 Pull the gap between the large and the small sessions to change their width, a double click sets it back. Drag with the left button by the name of a session, or anywhere with the right button. A plain right click opens the menu. Text that you select in a terminal with the mouse is copied right away. If you switch that off in the settings, `Ctrl` `C` copies it.
