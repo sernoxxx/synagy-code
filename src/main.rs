@@ -66,6 +66,7 @@ Usage: scode [OPTIONS]        (syc is the same program)
 
   --session <NAME>   A window with agents of its own, apart from the usual ones
   --stop             End all agents and the server that they run in
+  update             Install the newest version without opening a window
   -V, --version      Print the version
   -h, --help         Print this help";
 
@@ -327,9 +328,10 @@ fn main() {
     while let Some(a) = args.next() {
         match a.as_str() {
             "-h" | "--help" => return println!("{HELP}"),
-            "-V" | "--version" => return println!("Synagy Code {}", env!("CARGO_PKG_VERSION")),
+            "-V" | "--version" => return println!("Synagy Code {}", update::MINE),
             "--session" => session = args.next(),
             "--stop" => stop = true,
+            "update" => std::process::exit(update::command()),
             s => {
                 if let Some(n) = s.strip_prefix("--session=") {
                     session = Some(n.into());

@@ -69,15 +69,21 @@ fn curl(secs: u32) -> std::process::Command {
     c
 }
 
+pub const MINE: &str = env!("CARGO_PKG_VERSION");
+
 /// "0.4.0" as numbers.
 fn version(t: &str) -> Option<Vec<u32>> {
     let v: Vec<u32> = t.trim().split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
     (v.len() == 3).then_some(v)
 }
-fn newer() -> Option<bool> {
+/// The version on GitHub, if it says one.
+fn newest() -> Option<String> {
     let mut c = curl(20);
     c.arg(latest("version.txt"));
-    Some(version(&limits::run(c, "", 25).ok()?)? > version(env!("CARGO_PKG_VERSION"))?)
+    limits::run(c, "", 25).ok().map(|t| t.trim().to_string()).filter(|t| version(t).is_some())
+}
+fn newer(t: &str) -> bool {
+    version(t) > version(MINE)
 }
 
 pub fn watch(send: Send) {
@@ -98,7 +104,7 @@ pub fn watch(send: Send) {
             before = now;
             if !here && prefix().is_some() && asked.is_none_or(|a| a.elapsed() > Duration::from_secs(1800)) {
                 asked = Some(Instant::now());
-                there = newer().unwrap_or(there);
+                there = newest().map_or(there, |t| newer(&t));
             }
             let news = if here { Some(News::Here) } else { there.then_some(News::There) };
             if news != said {
@@ -114,19 +120,59 @@ pub fn watch(send: Send) {
 pub fn prepare(news: News, send: Send) {
     std::thread::spawn(move || {
         let r = match news {
-            News::Here => Ok(()),
-            News::There => build(&|p| send(Msg::Building(p))),
+            News::Here => works(),
+            News::There => fetch(&|p| send(Msg::Building(p))),
         };
-        let r = r.and_then(|_| works());
-        if r.is_err() && news == News::There && works().is_err() {
-            // Nobody shall end up with a program that does not start, so the running one goes back to its place.
-            if let Some(b) = own() {
-                let new = program().with_extension("new");
-                let _ = std::fs::write(&new, b).and_then(|_| fits(&new)).and_then(|_| put(&new, program()));
-            }
-        }
         send(Msg::Built(r));
     });
+}
+/// Gets the new version from GitHub and puts it in its place.
+fn fetch(tell: &dyn Fn(u8)) -> Result<(), String> {
+    let r = build(tell).and_then(|_| works());
+    if r.is_err() && works().is_err() {
+        // Nobody shall end up with a program that does not start, so the running one goes back to its place.
+        if let Some(b) = own() {
+            let new = program().with_extension("new");
+            let _ = std::fs::write(&new, b).and_then(|_| fits(&new)).and_then(|_| put(&new, program()));
+        }
+    }
+    r
+}
+
+/// `scode update`: the same without a window. Returns what the command ends with.
+pub fn command() -> i32 {
+    tidy();
+    // Read now, as long as its file is still the running program.
+    own();
+    let r = if prefix().is_none() {
+        Err(format!("{} was not installed, so there is nothing to update", program().display()))
+    } else {
+        newest().ok_or("GitHub does not say which version is the newest".to_string()).and_then(|t| {
+            if !newer(&t) {
+                return Ok(format!("Synagy Code {MINE} is the newest version"));
+            }
+            println!("Synagy Code {MINE}, getting {t} ...");
+            // Loading begins with 10, building with 0.
+            let quiet = std::cell::Cell::new(false);
+            let tell = |p: u8| {
+                if p == 0 && !quiet.replace(true) {
+                    println!("Building it on this computer, which takes about a minute ...");
+                }
+            };
+            fetch(&tell).map_err(|e| format!("{}. Synagy Code {MINE} stays", if e.is_empty() { "The new version does not start here" } else { &e }))?;
+            Ok(format!("Synagy Code {t} is installed. An open window changes into it with the button beside the plus, and no agent stops"))
+        })
+    };
+    match r {
+        Ok(t) => {
+            println!("{t}.");
+            0
+        }
+        Err(e) => {
+            eprintln!("scode: {e}.");
+            1
+        }
+    }
 }
 
 /// The running program itself, also when another one has taken its place on the disk.
@@ -221,7 +267,7 @@ fn ready_made(dir: &Path, to: &Path, tell: &dyn Fn(u8)) -> Result<(), String> {
     tell(LAST);
     let sum = std::fs::read_to_string(sum).map_err(says)?;
     if sum.split_whitespace().next() != Some(os::sha256(&package).map_err(says)?.as_str()) {
-        return Err("sha256".into());
+        return Err("The download does not fit its checksum".into());
     }
     let new = dir.join("new");
     std::fs::create_dir_all(&new).map_err(says)?;
