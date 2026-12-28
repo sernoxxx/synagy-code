@@ -3357,7 +3357,9 @@ impl App {
         }
         for s in &mut self.sessions {
             let near = matches!(&self.hover, Some(Act::Part(id, _)) if id == s.id()) || matches!(&self.drag, Drag::Bar { id, .. } if id == s.id());
-            s.bar_o.t = if s.place.above == 0 { 0.0 } else if near || since < 1.2 && s.place.up > 0 { 1.0 } else { 0.5 };
+            // Only the session in focus has a bar. The others stay quiet.
+            let main = self.focus.as_deref() == Some(s.id());
+            s.bar_o.t = if !main || s.place.above == 0 { 0.0 } else if near || since < 1.2 && s.place.up > 0 { 1.0 } else { 0.5 };
             m |= s.bar_o.step(soft);
             let c = s.r.step(big) | s.o.step(big) | s.m.step(big) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt) | s.runs_o.step(big);
             m |= c;
