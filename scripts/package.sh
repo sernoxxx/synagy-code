@@ -12,7 +12,7 @@ python="$(command -v python3 || command -v python)"
 cp LICENSE dist/synagy-code/LICENSE.txt
 case "$target" in
     *windows*)
-        cp "$built/scode.exe" "$built/syc.exe" dist/synagy-code/
+        cp "$built/scode.exe" "$built/syc.exe" "$built/synagy-talk.exe" dist/synagy-code/
         file="$name.zip"
         (cd dist && "${SystemRoot:-C:/Windows}/System32/tar.exe" -a -cf "$file" synagy-code)
         ;;
@@ -22,16 +22,17 @@ case "$target" in
         app="dist/synagy-code/Synagy Code.app"
         version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
         mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-        cp "$built/scode" "$built/syc" "$app/Contents/MacOS/"
+        cp "$built/scode" "$built/syc" "$built/synagy-talk" "$app/Contents/MacOS/"
         cp assets/synagy-code.icns "$app/Contents/Resources/"
         sed "s/VERSION/$version/" assets/Info.plist >"$app/Contents/Info.plist"
         codesign --force --sign - "$app/Contents/MacOS/syc"
+        codesign --force --sign - "$app/Contents/MacOS/synagy-talk"
         codesign --force --sign - "$app"
         file="$name.tar.gz"
         COPYFILE_DISABLE=1 tar --uid 0 --gid 0 -czf "dist/$file" -C dist synagy-code
         ;;
     *)
-        cp "$built/scode" "$built/syc" assets/synagy-code.svg assets/synagy-code.desktop dist/synagy-code/
+        cp "$built/scode" "$built/syc" "$built/synagy-talk" assets/synagy-code.svg assets/synagy-code.desktop dist/synagy-code/
         file="$name.tar.gz"
         tar --owner=0 --group=0 -czf "dist/$file" -C dist synagy-code
         ;;

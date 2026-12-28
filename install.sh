@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds Synagy Code and installs it for the current user: scode, syc and an entry in the app menu, or an app on a Mac.
+# Builds Synagy Code and installs it for the current user: scode, syc, synagy-talk and an entry in the app menu, or an app on a Mac.
 # Another place than ~/.local: PREFIX=/usr/local ./install.sh
 set -eu
 cd "$(dirname "$0")"
@@ -17,6 +17,7 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 install -Dm755 "$target/scode" "$PREFIX/bin/scode"
 install -Dm755 "$target/syc" "$PREFIX/bin/syc"
+install -Dm755 "$target/synagy-talk" "$PREFIX/bin/synagy-talk"
 install -Dm644 assets/synagy-code.svg "$PREFIX/share/icons/hicolor/scalable/apps/synagy-code.svg"
 install -d "$PREFIX/share/applications"
 sed "s|^Exec=.*|Exec=$PREFIX/bin/scode|" assets/synagy-code.desktop > "$PREFIX/share/applications/synagy-code.desktop"

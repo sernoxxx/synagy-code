@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `synagy-talk`: the agents talk to each other. `who` lists them, `send` gives one a message with the address for an answer, `read` shows the end of its terminal. `scode talk` does the same.
+
 ## 0.5.2
 
 This version also has everything from 0.5.1, which was never published.

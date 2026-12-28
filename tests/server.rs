@@ -78,6 +78,52 @@ fn until(what: &str, mut is: impl FnMut() -> bool) {
     }
 }
 
+/// Two agents that are only scripts: one asks, the other one answers to the address that the message brings along.
+#[cfg(unix)]
+#[test]
+fn agents_talk_to_each_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = PathBuf::from(format!("/tmp/scode-talk-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let agent = |name: &str, does: &str| {
+        let p = home.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{does}\n")).unwrap();
+        std::fs::set_permissions(&p, PermissionsExt::from_mode(0o755)).unwrap();
+        p
+    };
+    let asks = agent("claude", "read go; synagy-talk send codex ping; cat");
+    let answers = agent("codex", r#"while read -r l; do case "$l" in *" send s"*) to="${l##* send }"; synagy-talk send "${to%% *}" pong;; esac; done"#);
+    let s = Server::start(&home);
+    let bin = Path::new(env!("CARGO_BIN_EXE_synagy-talk")).parent().unwrap();
+    let vars = json!({"PATH": format!("{}:/usr/bin:/bin", bin.display()), "HOME": home, "XDG_STATE_HOME": home, "SHELL": "/bin/sh"});
+    let open = |p: &Path| s.ask("create", json!({"cwd": home, "run": p, "env": vars})).as_str().unwrap().to_string();
+    let (a, b) = (open(&asks), open(&answers));
+    until("both agents are known", || s.list().iter().filter(|p| p["agent"].is_string()).count() == 2);
+
+    // The command finds the server that it runs in by itself, although that one has a name.
+    s.ask("text", json!({"id": a, "text": "go\r"}));
+    until("the answer is there", || s.screen(&a).contains(&format!("[synagy-talk from codex {b}] pong")));
+    assert!(s.screen(&b).contains(&format!("[synagy-talk from claude {a}] ping")));
+
+    // From outside.
+    let talk = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_synagy-talk"));
+        for k in ["HOME", "XDG_STATE_HOME"] {
+            c.env(k, &home);
+        }
+        let o = c.args(["--session", "t"]).args(args).env_remove("SYNAGY_CODE_SESSION").output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string())
+    };
+    let (ok, who) = talk(&["who"]);
+    assert!(ok && who.contains(&a) && who.contains(&b) && !who.contains("(you)"), "{who}");
+    let (ok, text) = talk(&["read", "codex", "50"]);
+    assert!(ok && text.contains("ping"), "{text}");
+    assert!(!talk(&["send", "nobody", "hello"]).0);
+    s.ask("stop", json!({}));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn a_session_lives_in_the_server() {
     // Short, because the path of a socket must not be long.
