@@ -23,7 +23,7 @@ use crate::settings::{Field, Form, Hue, Page, Pick, Slide, Tab, Toggle};
 use crate::sounds::{Player, Sound};
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
-use crate::text::Text;
+use crate::text::{self, Text};
 use crate::theme::Tint;
 use crate::tree::{self, Divider, Node, Side};
 use crate::update::{self, News};
@@ -134,8 +134,9 @@ pub enum Act {
     Plain,
     PlainGlass,
     PlainSixteen,
-    /// German or not.
-    Language(bool),
+    /// The language of the window, and the one that is spoken. Empty: like the computer, and any.
+    Language(&'static str),
+    Spoken(&'static str),
     Toggle(Toggle),
     Slide(Slide),
     Input(Field),
@@ -1341,9 +1342,13 @@ impl App {
         let text = std::mem::take(&mut self.edit.text);
         let mut start = 0;
         for para in text.split('\n') {
-            let (mut a, mut x, mut gap) = (start, 0.0, None);
+            let (mut a, mut x, mut gap, mut last) = (start, 0.0, None, ' ');
             for (i, c) in para.char_indices() {
                 let at = start + i;
+                if text::may_break(last, c) {
+                    gap = Some(at);
+                }
+                last = c;
                 let w = self.t.advance(&self.b, c, 16.0, 420);
                 if x + w > max && at > a {
                     let cut = gap.filter(|g| *g > a).unwrap_or(at);
@@ -1353,16 +1358,14 @@ impl App {
                     gap = None;
                 }
                 x += w;
-                if c == ' ' {
-                    gap = Some(at + 1);
-                }
             }
             out.push((a, start + para.len()));
             start += para.len() + 1;
         }
         let at = self.edit.at;
         let row = out.iter().rposition(|l| l.0 <= at).unwrap_or(0);
-        let x = self.t.width(&self.b, &text[out[row].0..at.min(out[row].1).max(out[row].0)], 16.0, 420);
+        let (from, to) = out[row];
+        let x = self.t.caret(&self.b, &text[from..to], at.clamp(from, to) - from, 16.0, 420);
         self.edit.text = text;
         self.caret.0.t = x;
         self.caret.1.t = row as f32 * 24.0;
@@ -1429,16 +1432,7 @@ impl App {
         let top = f.bottom() - 16.0 - 24.0 * self.lines.len().min(8) as f32;
         let row = (self.first_line as f32 + ((y - top) / 24.0).floor()).clamp(0.0, self.lines.len() as f32 - 1.0) as usize;
         let (a, b) = self.lines[row];
-        let (x, mut left) = (x - f.x - 56.0, 0.0);
-        let line = self.edit.text[a..b].to_string();
-        for (i, c) in line.char_indices() {
-            let w = self.t.advance(&self.b, c, 16.0, 420);
-            if x < left + w / 2.0 {
-                return a + i;
-            }
-            left += w;
-        }
-        b
+        a + self.t.nearest(&self.b, &self.edit.text[a..b], x - f.x - 56.0, 16.0, 420)
     }
 
     pub fn full(&self) -> bool {
@@ -1770,12 +1764,17 @@ impl App {
         self.note = Some((self.lang.t(t).into(), self.now + secs));
     }
 
+    /// The language that is probably spoken: the one that was chosen, or that of the window.
+    pub fn speaks(&self) -> Lang {
+        lang::spoken(&self.cfg.spoken).unwrap_or(self.lang)
+    }
+
     /// The microphone button: listen, and stop listening.
     fn talk(&mut self) {
         match std::mem::replace(&mut self.voice, Voice::Off) {
             Voice::Listening(r) => self.heard_all(r),
             Voice::Writing(n) => self.voice = Voice::Writing(n),
-            v if !voice::ready(&self.cfg.voice) => {
+            v if !voice::ready(&self.cfg.voice, self.speaks()) => {
                 self.voice = v;
                 self.toggle(Card::Voice);
             }
@@ -1802,7 +1801,7 @@ impl App {
         self.heard += 1;
         self.said = Some(sound.clone());
         self.voice = Voice::Writing(self.heard);
-        voice::write_down(self.heard, &self.cfg, sound, self.send.clone());
+        voice::write_down(self.heard, &self.cfg, self.lang, sound, self.send.clone());
     }
     fn heard(&mut self, r: Result<String, Fail>) {
         let said = self.said.take();
@@ -2383,15 +2382,15 @@ impl App {
             }
             Act::Voice => self.talk(),
             Act::VoiceUse(id) => {
-                if id == voice::LOCAL && !voice::installed() {
+                if id == voice::LOCAL && !voice::ready(id, self.speaks()) {
                     if let Some((_, stop)) = &self.loading {
                         stop.store(true, Relaxed);
                     } else {
                         let stop = Arc::new(AtomicBool::new(false));
                         self.loading = Some((0, stop.clone()));
-                        voice::install(stop, self.send.clone());
+                        voice::install(voice::best(self.speaks()), stop, self.send.clone());
                     }
-                } else if id != voice::LOCAL && (self.cfg.voice == id || !voice::ready(id)) {
+                } else if id != voice::LOCAL && (self.cfg.voice == id || !voice::ready(id, self.lang)) {
                     // No second window over the settings: the key gets a page there.
                     if self.card == Some(Card::Settings) { self.set(Act::Page(Some(Page::Key(id)))) } else { self.open(Card::Key(id)) }
                 } else {
@@ -3335,17 +3334,7 @@ impl App {
         let to = if up { row.checked_sub(1) } else { Some(row + 1).filter(|r| *r < self.lines.len()) };
         if let Some(to) = to {
             let (want, (a, b)) = (self.caret.0.t, self.lines[to]);
-            let line = self.edit.text[a..b].to_string();
-            let mut x = 0.0;
-            let mut at = b;
-            for (i, c) in line.char_indices() {
-                let w = self.t.advance(&self.b, c, 16.0, 420);
-                if want < x + w / 2.0 {
-                    at = a + i;
-                    break;
-                }
-                x += w;
-            }
+            let at = a + self.t.nearest(&self.b, &self.edit.text[a..b], want, 16.0, 420);
             self.edit.go(at, pick);
             return self.fold();
         }
@@ -3407,6 +3396,9 @@ impl App {
         let (follow, pace) = (mo.follow, mo.pace.clamp(0.1, 6.0));
         let (dt, big, soft) = (mo.step(dt, true), mo.step(dt, mo.windows), mo.step(dt, mo.hover));
         let mut m = self.t.tick();
+        if m {
+            self.choose_language();
+        }
         let since = self.now - self.scrolled;
         if since > 0.25 && self.sessions.iter().any(|s| s.off.t != 0.0) {
             // Nobody scrolls any more, so the text comes to rest on whole lines.

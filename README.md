@@ -96,6 +96,7 @@ Every light and surface, the text, all sixteen terminal colours and a colour for
 - **Pictures** show up beside the line that mentions them. Click one for large, drag it into the text field, or [make new ones](docs/pictures.md).
 - **One text field** for every agent. It writes into the real agent, and `/` opens the agent's own commands.
 - **24 agents it knows by itself**, and your own by [name and command](docs/agents.md).
+- **31 languages.** The window speaks yours, from العربية to 中文, and you can [speak to it](docs/speaking.md) in all of them.
 - **Sounds** when an agent is done, asks something, or runs into an error or a limit. [Each one can be switched](docs/settings.md#sounds).
 - **A visual check.** Lay a screenshot or a video over the one it should look like. It marks what differs, finds stutter and flicker, and [hands it to the agent](docs/check.md).
 - **A dopamine break.** While the agents work: YouTube Shorts, TikTok and Instagram [in a session of their own](docs/break.md), with sound and one click to mute.
@@ -124,6 +125,6 @@ Something is broken or missing? [Open an issue](https://github.com/sernoxxx/syna
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The fonts Archivo and JetBrains Mono are under the SIL Open Font License, see [assets/fonts](assets/fonts). The sounds are built from recordings by [Kenney](https://kenney.nl) (CC0). The local speech model is downloaded on request and has its own licenses: Parakeet v3 by NVIDIA (CC BY 4.0), sherpa-onnx (Apache 2.0), Silero VAD (MIT). Music in the film: "Envision" by Kevin MacLeod ([incompetech.com](https://incompetech.com)), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), shortened. Its voice is made by a computer. The rules that tell what an agent is doing come from [herdr](https://herdr.dev) (Apache 2.0), see [assets/agents](assets/agents).
+MIT, see [LICENSE](LICENSE). The fonts Archivo and JetBrains Mono are under the SIL Open Font License, see [assets/fonts](assets/fonts). The sounds are built from recordings by [Kenney](https://kenney.nl) (CC0). The local speech models are downloaded on request and have their own licenses: Parakeet v3 by NVIDIA (CC BY 4.0), Nemotron 3.5 ASR by NVIDIA (OpenMDW 1.1), Omnilingual ASR by Meta (Apache 2.0), Whisper by OpenAI (MIT), sherpa-onnx (Apache 2.0), Silero VAD (MIT). Music in the film: "Envision" by Kevin MacLeod ([incompetech.com](https://incompetech.com)), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), shortened. Its voice is made by a computer. The rules that tell what an agent is doing come from [herdr](https://herdr.dev) (Apache 2.0), see [assets/agents](assets/agents).
 
 The logos belong to their owners. Synagy Code is an independent project and not affiliated with Anthropic, OpenAI or Google.

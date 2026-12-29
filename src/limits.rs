@@ -8,6 +8,7 @@
 
 use crate::config::{self, Config};
 use crate::host::{Msg, Send};
+use crate::lang::Lang;
 use crate::os;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -577,18 +578,16 @@ fn date(t: &str, now: i64) -> When {
 }
 
 /// In English and German, from the day on which 1970 began.
-const DAYS: [[&str; 7]; 2] = [["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"], ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"]];
-
 impl When {
     /// "2h10" within a day, "Sat 01:00" after that.
-    pub fn show(&self, now: i64, german: bool) -> String {
+    pub fn show(&self, now: i64, l: Lang) -> String {
         let at = match self {
             When::Unknown => return String::new(),
             // A command of the user may name the day in another language than the window.
             When::Text(t) => {
                 let day = t.split_once(' ').and_then(|(d, rest)| {
-                    let i = DAYS.iter().flat_map(|l| l.iter().enumerate()).find(|(_, n)| **n == d)?.0;
-                    Some(format!("{} {rest}", DAYS[german as usize][i]))
+                    let i = Lang::all().find_map(|l| (0..7).find(|i| l.day(*i) == d))?;
+                    Some(format!("{} {rest}", l.day(i)))
                 });
                 return day.unwrap_or_else(|| t.clone());
             }
@@ -603,7 +602,7 @@ impl When {
         }
         // Rounded up to the minute, because some clocks say 00:59:59.
         let here = (at + 30).div_euclid(60) * 60 + ZONE.load(Relaxed);
-        format!("{} {:02}:{:02}", DAYS[german as usize][here.div_euclid(86400).rem_euclid(7) as usize], here.div_euclid(3600).rem_euclid(24), here.div_euclid(60).rem_euclid(60))
+        format!("{} {:02}:{:02}", l.day(here.div_euclid(86400).rem_euclid(7) as usize), here.div_euclid(3600).rem_euclid(24), here.div_euclid(60).rem_euclid(60))
     }
 }
 
@@ -620,8 +619,8 @@ mod tests {
         let l = parse("Claude 5h 17% (3h02) · Woche 16% (Sa 01:00)\nOpenRouter $18.82 · heute $0.10\nnothing here");
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].bars, [bar("5h", 17.0, text("3h02")), bar("Week", 16.0, text("Sa 01:00"))]);
-        assert_eq!((l[0].bars[1].again.show(0, false), l[0].bars[1].again.show(0, true)), ("Sat 01:00".into(), "Sa 01:00".into()));
-        assert_eq!((text("Sun 02:27").show(0, true), text("in 3 days").show(0, false)), ("So 02:27".into(), "in 3 days".into()));
+        assert_eq!((l[0].bars[1].again.show(0, Lang::En), l[0].bars[1].again.show(0, Lang::De)), ("Sat 01:00".into(), "Sa 01:00".into()));
+        assert_eq!((text("Sun 02:27").show(0, Lang::De), text("in 3 days").show(0, Lang::En)), ("So 02:27".into(), "in 3 days".into()));
         assert_eq!(l[1].money.as_deref(), Some("$18.82"));
     }
 
@@ -648,9 +647,9 @@ mod tests {
         assert_eq!(date("soon", now), text("soon"));
         assert_eq!(iso(&json!("2027-01-02T21:52:13Z")), When::At(days(2027, 1, 2) * 86400 + 21 * 3600 + 52 * 60 + 13));
         assert_eq!(iso(&json!("2027-01-02T01:00:00.5+01:00")), When::At(days(2027, 1, 2) * 86400));
-        assert_eq!(When::At(now + 7800).show(now, false), "2h10");
-        assert_eq!(When::At(days(2027, 1, 2) * 86400 - 1).show(now, true), "Sa 00:00");
-        assert_eq!(When::At(now - 5).show(now, false), "");
+        assert_eq!(When::At(now + 7800).show(now, Lang::En), "2h10");
+        assert_eq!(When::At(days(2027, 1, 2) * 86400 - 1).show(now, Lang::De), "Sa 00:00");
+        assert_eq!(When::At(now - 5).show(now, Lang::En), "");
     }
 
     #[test]

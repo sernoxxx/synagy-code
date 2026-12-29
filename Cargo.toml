@@ -27,6 +27,8 @@ glutin-winit = { version = "0.5.0", default-features = false, features = ["egl",
 raw-window-handle = "0.6.2"
 glow = "0.16"
 swash = "0.2"
+# Puts the letters together. swash can do that too, but gets every fourth word of Bengali wrong and can crash on it.
+harfrust = "0.16"
 fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap", "fontconfig"] }
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
@@ -35,6 +37,10 @@ serde_json = "1"
 toml = "0.9"
 base64 = "0.22"
 unicode-width = "0.2"
+# Arabic, Persian and Hebrew run from right to left, and what is Latin in them does not.
+unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }
+# The language of the computer.
+sys-locale = "0.3"
 # The terminals: one gives programs a place to run in, the other reads what they draw.
 portable-pty = "0.9"
 alacritty_terminal = { version = "0.26", default-features = false }

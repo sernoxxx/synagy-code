@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The window speaks 31 languages, also those that run from right to left. It starts in the language of the computer. General in the settings has the list.
+- Speaking works in all of them. For languages that the local model does not know, such as Chinese, Japanese, Hindi, Arabic and Turkish, there is now another one to load.
+- You can choose the language you speak. Then nothing has to be guessed, neither on this computer nor by a service.
+- Quiet words are no longer lost, and a short pause no longer cuts a sentence in two.
 - `synagy-talk`: the agents talk to each other. `who` lists them, `send` gives one a message with the address for an answer, `read` shows the end of its terminal. `scode talk` does the same.
 - After an update a small window says what is new, right away or the next time you open Synagy Code. A click on the version at the bottom left of the settings shows it again.
 
