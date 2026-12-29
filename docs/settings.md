@@ -86,7 +86,7 @@ The settings window also has pages for [your own agents](agents.md), [voice inpu
 
 ## Sounds
 
-On from the start: an agent is done, an agent asks, message sent, recording starts and stops, API error, limit reached. Off until you want them: picture finished, a session changes its place, menus, buttons, typing. On Linux they need `pw-play`, `paplay` or `aplay`, and one of them is on almost every desktop.
+On from the start: what you would miss while you look away, so an agent is done, an agent asks, recording starts and stops, API error, limit reached. Off until you want them: message sent, picture finished, a session changes its place, menus, buttons, typing. On Linux they need `pw-play`, `paplay` or `aplay`, and one of them is on almost every desktop.
 
 ## Quick commands
 

@@ -18,7 +18,7 @@
 | `Esc`, `Ctrl` `C` | Go to the agent, for example to interrupt it. A message it had only just begun comes back into the text field |
 | `Ctrl` `V` | Paste text or a picture |
 
-The bar beside a large session is cut into its questions, each with its answer. What is in sight is lighter.
+The session that you are in has a bar at its side. It is cut into its questions, each with its answer, and what is in sight is lighter. If several sessions are large, the bar goes along when you click another one.
 
 ![The bar beside a session, with the question of the piece under the mouse](answer-bar.webp)
 

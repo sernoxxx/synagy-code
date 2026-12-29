@@ -235,14 +235,17 @@ npm run dev' && pwd -P >| /tmp/claude-1-cwd"#;
     fn sees_running_children() {
         let (shell, how, what) = if cfg!(windows) { ("cmd", "/c", "ping -n 20 127.0.0.1") } else { ("bash", "-c", "sleep 20; echo ä") };
         let mut c = std::process::Command::new(shell).args([how, what]).stdout(std::process::Stdio::null()).spawn().unwrap();
-        let (me, all) = (std::process::id() as i32, table());
-        // As if both had begun long ago.
-        let up = uptime() + 10.0;
-        let mut all = all;
-        all.get_mut(&me).unwrap().start -= 10.0;
-        let runs = under(me, "claude", &all, up, 0.0);
+        let me = std::process::id() as i32;
+        // For a moment after its start, a program has no command yet.
+        let seen = (0..40).any(|n| {
+            std::thread::sleep(Duration::from_millis(if n == 0 { 0 } else { 50 }));
+            let mut all = table();
+            // As if both had begun long ago.
+            all.get_mut(&me).unwrap().start -= 10.0;
+            under(me, "claude", &all, uptime() + 10.0, 0.0).iter().any(|r| r.text == what && r.pid == c.id() as i32)
+        });
         let _ = c.kill();
         let _ = c.wait();
-        assert!(runs.iter().any(|r| r.text == what && r.pid == c.id() as i32));
+        assert!(seen);
     }
 }

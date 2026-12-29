@@ -35,7 +35,7 @@
 
 ## Releases
 
-A tag like `v0.4.0` starts [release.yml](../.github/workflows/release.yml). It tests and builds on Linux (x86_64 and aarch64), macOS (Apple silicon and Intel) and Windows, packs each with `scripts/package.sh`, and publishes them with the text from the [changelog](../CHANGELOG.md). The tag has to match the version in `Cargo.toml`.
+`gh workflow run release.yml` starts [release.yml](../.github/workflows/release.yml). It publishes the version that stands in `Cargo.toml`: it tests and builds on Linux (x86_64 and aarch64), macOS (Apple silicon and Intel) and Windows, packs each with `scripts/package.sh`, and publishes them with the text from the [changelog](../CHANGELOG.md). If one of them fails, nothing comes out and there is no tag either.
 
 ## The page
 

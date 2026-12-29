@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.5.3
 
+- New sounds. All of them are notes of one soft kalimba in one key: two rising notes when an agent is done, three open ones when it asks, two low ones for an error, three falling ones for a limit. The old ones were knocks and thuds, most of them below what a laptop can play.
+- "Message sent" makes no sound any more, unless you switch it on.
+- A bar beside large sessions, cut into your questions and the answers: click a part to go there, or drag it to scroll.
 - `synagy-talk`: the agents talk to each other. `who` lists them, `send` gives one a message with the address for an answer, `read` shows the end of its terminal. `scode talk` does the same.
+- `scode update` installs the newest version without a window. Which one you have stands at the bottom left of the settings.
+- On desktops without title bars, such as niri, Hyprland and Sway, the top of the window moves it, and a double click there or the button beside the plus maximizes it. It opens again the way it was closed.
 
 ## 0.5.2
 

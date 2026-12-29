@@ -324,7 +324,7 @@ pub fn ask_codex(what: &str) -> Result<Value, Problem> {
             }
         }
     });
-    let me = json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "synagy-code", "title": "Synagy Code", "version": env!("CARGO_PKG_VERSION")}}});
+    let me = json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "synagy-code", "title": "Synagy Code", "version": crate::update::MINE}}});
     let _ = writeln!(i, "{me}");
     let until = Instant::now() + Duration::from_secs(25);
     let mut r = Err(Problem::Says(String::new()));

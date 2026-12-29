@@ -462,7 +462,7 @@ impl App {
         }
         self.b.alpha = 1.0;
     }
-    /// The bar beside a large session. Every piece of it is a question with its answer, and what is in sight is lighter.
+    /// The bar beside the session in focus. Every piece of it is a question with its answer, and what is in sight is lighter.
     fn answers_bar(&mut self, s: &Session, r: Rect, o: f32) {
         let (Some((at, bar, from, to)), k) = (self.bar_of(s), s.bar_o.x.clamp(0.0, 1.0)) else { return };
         if k < 0.01 {
@@ -483,7 +483,9 @@ impl App {
             if b - a > 0.5 {
                 self.b.boxed(Rect::new(q.x, a, w, b - a), (w / 2.0).min((b - a) / 2.0), if held { theme::glow(0x4d97ff, 1.0) } else { mix(t2(), t1(), k) });
             }
-            self.hot(Rect::new(at.x - 14.0, p.y - 1.5, r.right() - at.x + 14.0, p.h + 3.0), act);
+            if self.focus.as_deref() == Some(s.id()) {
+                self.hot(Rect::new(at.x - 14.0, p.y - 1.5, r.right() - at.x + 14.0, p.h + 3.0), act);
+            }
             if over && !held {
                 shown = Some((*p, warm));
             }
