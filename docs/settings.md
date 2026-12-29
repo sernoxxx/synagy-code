@@ -3,7 +3,7 @@
 The slider button opens them, with a colour picker for every colour, and every change shows at once. They are kept in `~/.config/synagy-code/config.toml`, on Windows in `%APPDATA%\synagy-code\config.toml`:
 
 ```toml
-language = "en"        # or "de" for German
+language = ""          # of the window: "en", "de", "ja" …, empty for that of the computer
 glow = 1.0             # the light, 0 to 1
 words = true           # new text lights up for a moment
 text = 13.0            # size of the terminal text
@@ -14,6 +14,7 @@ limits_command = ""    # see limits.md
 pictures = "chatgpt"   # "chatgpt", "gemini" or "openrouter"
 openrouter_model = "google/gemini-nano-banana-3"
 voice = ""             # "local", "openrouter", "openai", "groq" or "deepgram", see speaking.md
+spoken = ""            # the language you speak, empty to have it recognised
 hidden_agents = []     # installed, but not offered for new sessions
 
 [voice_models]         # model ids of your own, by service
@@ -81,6 +82,16 @@ command = "aider --model sonnet"
 limits = ""            # "claude", "codex", "gemini", "openrouter", "zai", "kimi" or "command"
 limits_command = ""    # for "command"
 ```
+
+## Languages
+
+The window speaks 31 languages. It starts in that of the computer, and General in the settings has the list:
+
+English, Deutsch, Español, Français, Italiano, Português (Brasil), Nederlands, Polski, Čeština, Svenska, Dansk, Norsk bokmål, Suomi, Română, Magyar, Ελληνικά, Українська, Русский, Türkçe, العربية, فارسی, עברית, हिन्दी, বাংলা, ไทย, Tiếng Việt, Bahasa Indonesia, 日本語, 한국어, 简体中文 and 繁體中文.
+
+![The settings in Arabic, Japanese, Hindi and Russian](languages.webp)
+
+The letters come from the fonts of the computer. If it has none for a language, the window stays in English and says so. Found a wrong word? The texts are in [assets/lang](../assets/lang), one file per language.
 
 The settings window also has pages for [your own agents](agents.md), [voice input](speaking.md), [Prompt Boost](prompt-boost.md) and [limits](limits.md).
 

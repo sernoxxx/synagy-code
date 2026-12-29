@@ -1,14 +1,120 @@
-//! Every word the window shows, in English, and in German for those who set it.
+//! Every word the window shows: here in English and German, in assets/lang in every other language.
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Lang {
-    En,
-    De,
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// A language of the window, by its place in the list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Lang(usize);
+
+/// Its code, its own name, and its English name for a computer that has no font for it.
+pub const ALL: [(&str, &str, &str); 31] = [
+    ("en", "English", "English"),
+    ("de", "Deutsch", "German"),
+    ("es", "Español", "Spanish"),
+    ("fr", "Français", "French"),
+    ("it", "Italiano", "Italian"),
+    ("pt", "Português (Brasil)", "Portuguese (Brazil)"),
+    ("nl", "Nederlands", "Dutch"),
+    ("pl", "Polski", "Polish"),
+    ("cs", "Čeština", "Czech"),
+    ("sv", "Svenska", "Swedish"),
+    ("da", "Dansk", "Danish"),
+    ("nb", "Norsk bokmål", "Norwegian"),
+    ("fi", "Suomi", "Finnish"),
+    ("ro", "Română", "Romanian"),
+    ("hu", "Magyar", "Hungarian"),
+    ("el", "Ελληνικά", "Greek"),
+    ("uk", "Українська", "Ukrainian"),
+    ("ru", "Русский", "Russian"),
+    ("tr", "Türkçe", "Turkish"),
+    ("ar", "العربية", "Arabic"),
+    ("fa", "فارسی", "Persian"),
+    ("he", "עברית", "Hebrew"),
+    ("hi", "हिन्दी", "Hindi"),
+    ("bn", "বাংলা", "Bengali"),
+    ("th", "ไทย", "Thai"),
+    ("vi", "Tiếng Việt", "Vietnamese"),
+    ("id", "Bahasa Indonesia", "Indonesian"),
+    ("ja", "日本語", "Japanese"),
+    ("ko", "한국어", "Korean"),
+    ("zh-Hans", "简体中文", "Chinese (Simplified)"),
+    ("zh-Hant", "繁體中文", "Chinese (Traditional)"),
+];
+macro_rules! files {
+    ($($code:literal)*) => { [$(include_str!(concat!("../assets/lang/", $code, ".toml"))),*] };
+}
+/// In the order of the list, without the first two.
+const FILES: [&str; ALL.len() - 2] = files!("es" "fr" "it" "pt" "nl" "pl" "cs" "sv" "da" "nb" "fi" "ro" "hu" "el" "uk" "ru" "tr" "ar" "fa" "he" "hi" "bn" "th" "vi" "id" "ja" "ko" "zh-Hans" "zh-Hant");
+
+/// The language of the settings, or without one that of the computer. English for one that is not in the list.
+pub fn pick(set: &str) -> Lang {
+    if set.trim().is_empty() { sys_locale::get_locales().find_map(|l| find(&l)).unwrap_or(Lang::En) } else { find(set).unwrap_or(Lang::En) }
 }
 
-/// English, unless the settings say otherwise.
-pub fn pick(set: &str) -> Lang {
-    if set.starts_with("de") { Lang::De } else { Lang::En }
+/// The language that is spoken, if one was chosen.
+pub fn spoken(set: &str) -> Option<Lang> {
+    find(set)
+}
+
+/// Understands the ways systems write it: "de", "de_DE.UTF-8", "zh-TW", "nn-NO".
+fn find(code: &str) -> Option<Lang> {
+    let code = code.trim().split(['.', '@']).next()?.replace('_', "-").to_lowercase();
+    let mut parts = code.split('-');
+    let own = match parts.next()? {
+        "zh" | "yue" => if parts.any(|p| matches!(p, "hant" | "tw" | "hk" | "mo")) || code.starts_with("yue") { "zh-Hant" } else { "zh-Hans" },
+        "no" | "nn" => "nb",
+        "iw" => "he",
+        "in" => "id",
+        c => return ALL.iter().position(|l| l.0 == c).map(Lang),
+    };
+    ALL.iter().position(|l| l.0 == own).map(Lang)
+}
+
+#[allow(non_upper_case_globals)]
+impl Lang {
+    pub const En: Lang = Lang(0);
+    pub const De: Lang = Lang(1);
+
+    pub fn all() -> impl Iterator<Item = Lang> {
+        (0..ALL.len()).map(Lang)
+    }
+    pub fn code(self) -> &'static str {
+        ALL[self.0].0
+    }
+    pub fn name(self) -> &'static str {
+        ALL[self.0].1
+    }
+    pub fn english(self) -> &'static str {
+        ALL[self.0].2
+    }
+    /// What stands before the tenths of a number.
+    pub fn point(self) -> char {
+        if ["en", "ar", "fa", "he", "hi", "bn", "th", "ja", "ko", "zh-Hans", "zh-Hant"].contains(&self.code()) { '.' } else { ',' }
+    }
+    /// Short names of the days. The world began on a Thursday.
+    pub fn day(self, i: usize) -> &'static str {
+        self.t(T::days).split(' ').nth(i).unwrap_or("")
+    }
+    pub fn t(self, t: T) -> &'static str {
+        self.words()[t as usize]
+    }
+    pub fn words(self) -> &'static [&'static str] {
+        static READ: [OnceLock<Vec<&'static str>>; ALL.len()] = [const { OnceLock::new() }; ALL.len()];
+        match self {
+            Lang::En => EN,
+            Lang::De => DE,
+            // What nobody has translated yet stays English.
+            l => READ[l.0].get_or_init(|| {
+                let own = read(FILES[l.0 - 2]);
+                KEYS.iter().zip(EN).map(|(k, en)| own.get(*k).map_or(*en, |t| t.clone().leak())).collect()
+            }),
+        }
+    }
+}
+
+fn read(file: &str) -> HashMap<String, String> {
+    toml::from_str(file).unwrap_or_default()
 }
 
 macro_rules! words {
@@ -16,15 +122,14 @@ macro_rules! words {
         #[allow(non_camel_case_types, dead_code)]
         #[derive(Clone, Copy, PartialEq)]
         pub enum T { $($name),* }
-        impl Lang {
-            pub fn t(self, t: T) -> &'static str {
-                match (t, self) { $((T::$name, Lang::En) => $en, (T::$name, Lang::De) => $de,)* }
-            }
-        }
+        const KEYS: &[&str] = &[$(stringify!($name)),*];
+        const EN: &[&str] = &[$($en),*];
+        const DE: &[&str] = &[$($de),*];
     };
 }
 
 words! {
+    days: "Thu Fri Sat Sun Mon Tue Wed", "Do Fr Sa So Mo Di Mi";
     ready: "Ready", "Bereit";
     done: "Done", "Fertig";
     working: "Working", "Arbeitet";
@@ -134,6 +239,8 @@ words! {
     agents: "Agents", "Agents";
     limits_tab: "Limits", "Limits";
     language: "Language", "Sprache";
+    as_computer: "Like the computer", "Wie der Computer";
+    no_font: "Needs a font that this computer does not have", "Braucht eine Schrift, die auf diesem Computer fehlt";
     copy_select: "Copy what the mouse selects", "Mit der Maus Ausgewähltes sofort kopieren";
     accent: "Accent", "Akzent";
     background: "Background", "Hintergrund";
@@ -286,10 +393,13 @@ words! {
     no_dialog: "No file dialog found (zenity or kdialog)", "Kein Dateidialog gefunden (zenity oder kdialog)";
     no_picture: "The picture could not be made", "Das Bild konnte nicht erzeugt werden";
     voice: "Voice input", "Spracheingabe";
+    spoken: "You speak", "Du sprichst";
+    spoken_any: "Any language", "Jede Sprache";
+    spoken_why: "Without a choice the language is recognised by itself. If that goes wrong, choose yours here.", "Ohne Auswahl wird die Sprache von selbst erkannt. Klappt das nicht, wähl hier deine aus.";
     voice_how: "Turn speech into text with", "Sprache in Text umwandeln mit";
     this_computer: "A model on this computer", "Modell auf diesem Computer";
     voice_local: "Free, private, works offline", "Kostenlos, privat, auch ohne Internet";
-    voice_get: "Free and private. Click to load 530 MB", "Kostenlos, privat. Klick lädt 530 MB";
+    voice_get: "Free and private. Click to load {} MB", "Kostenlos, privat. Klick lädt {} MB";
     voice_loading: "Loading. Click to stop", "Wird geladen. Klick bricht ab";
     voice_unpacking: "Almost there, unpacking", "Gleich fertig, wird entpackt";
     by_key: "Or with your API key", "Oder mit deinem API-Key";
@@ -313,4 +423,40 @@ words! {
     updating: "Updating", "Läuft";
     no_update: "The update did not work", "Das Update hat nicht geklappt";
     no_mic: "No recorder found (parec, pw-record or arecord)", "Kein Aufnahmeprogramm gefunden (parec, pw-record oder arecord)";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_language_of_a_computer() {
+        let of = |s: &str| find(s).map(Lang::code);
+        assert_eq!([of("de"), of("de_DE.UTF-8"), of("en-GB"), of("pt_PT"), of("nn_NO"), of("iw")], [Some("de"), Some("de"), Some("en"), Some("pt"), Some("nb"), Some("he")]);
+        assert_eq!([of("zh_CN.UTF-8"), of("zh-TW"), of("zh-Hant-HK"), of("zh")], [Some("zh-Hans"), Some("zh-Hant"), Some("zh-Hant"), Some("zh-Hans")]);
+        assert_eq!([of("C"), of("POSIX"), of("tlh"), of("")], [None; 4]);
+        assert!(pick("nonsense") == Lang::En && pick("de") == Lang::De);
+        assert!(Lang::all().all(|l| find(l.code()) == Some(l)));
+    }
+
+    #[test]
+    fn every_translation_fits() {
+        for (l, file) in Lang::all().skip(2).zip(FILES) {
+            let own: HashMap<String, String> = toml::from_str(file).unwrap_or_else(|e| panic!("{}: {e}", l.code()));
+            for (k, t) in &own {
+                let i = KEYS.iter().position(|n| n == k).unwrap_or_else(|| panic!("{}: nothing is called {k}", l.code()));
+                assert!(!t.trim().is_empty() && t.matches("{}").count() == EN[i].matches("{}").count(), "{}: {k}", l.code());
+            }
+        }
+        assert!(Lang::all().all(|l| l.t(T::days).split(' ').count() == 7));
+        assert!(KEYS.iter().zip(EN).zip(DE).all(|((_, e), d)| e.matches("{}").count() == d.matches("{}").count()));
+    }
+
+    /// Before a release: cargo test every_word -- --ignored
+    #[test]
+    #[ignore]
+    fn every_word_is_translated() {
+        let gaps: Vec<String> = Lang::all().skip(2).zip(FILES).flat_map(|(l, f)| { let own = read(f); KEYS.iter().filter(move |k| !own.contains_key(**k)).map(move |k| format!("{} {k}", l.code())) }).collect();
+        assert!(gaps.is_empty(), "{gaps:?}");
+    }
 }

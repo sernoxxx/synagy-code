@@ -71,6 +71,9 @@ pub enum Page {
     Quick(usize),
     /// Agents that were not found, and what was looked for.
     Missing,
+    /// The language of the window, and the one that is spoken.
+    Language,
+    Spoken,
 }
 
 /// What a colour belongs to.
@@ -197,6 +200,10 @@ fn step(v: f32, by: f32) -> f32 {
     (v / by).round() * by
 }
 
+fn language(name: &str, sub: &str, tick: bool, act: Act) -> Row {
+    Row::Item { icon: None, logo: None, text: name.into(), sub: sub.into(), right: String::new(), tick, act }
+}
+
 impl App {
     /// Puts the settings into effect.
     pub fn apply(&mut self) {
@@ -205,8 +212,14 @@ impl App {
         spring::set_swing(m.strength);
         self.light.power = if m.field { m.strength } else { 0.0 };
         self.ask.power = m.strength;
-        self.lang = lang::pick(&self.cfg.language);
+        self.choose_language();
         self.wake();
+    }
+    /// The one that is set, or English as long as there is no font for it.
+    pub fn choose_language(&mut self) {
+        let l = lang::pick(&self.cfg.language);
+        self.lang = if self.t.lacks(l.name()) { Lang::En } else { l };
+        self.t.speak(self.lang);
     }
     fn changed(&mut self) {
         self.apply();
@@ -455,10 +468,14 @@ impl App {
                 self.cfg.glass = config::Glass::default();
                 self.changed();
             }
-            Act::Language(de) => {
-                self.cfg.language = if de { "de" } else { "en" }.into();
+            Act::Language(code) => {
+                self.cfg.language = code.into();
                 self.changed();
                 self.fold();
+            }
+            Act::Spoken(code) => {
+                self.cfg.spoken = code.into();
+                self.changed();
             }
             Act::Toggle(t) => {
                 let m = &mut self.cfg.motion;
@@ -775,16 +792,7 @@ impl App {
     }
     pub fn caret_in(&mut self, f: &Field, x: f32) -> usize {
         let Some((r, shift)) = self.form.inputs.iter().find(|i| i.0 == *f).map(|i| (i.1, i.2)) else { return 0 };
-        let mut left = r.x + 12.0 - shift;
-        let text = self.form.edit.text.clone();
-        for (i, c) in text.char_indices() {
-            let w = self.t.advance(&self.b, c, 14.0, 420);
-            if x < left + w / 2.0 {
-                return i;
-            }
-            left += w;
-        }
-        text.len()
+        self.t.nearest(&self.b, &self.form.edit.text, x - r.x - 12.0 + shift, 14.0, 420)
     }
 
     /// Keys while an input field has them.
@@ -848,6 +856,8 @@ impl App {
             Some(Page::Writer) => self.lang.t(T::writer).into(),
             Some(Page::How) => self.lang.t(T::how).into(),
             Some(Page::Missing) => self.lang.t(T::missing).into(),
+            Some(Page::Language) => self.lang.t(T::language).into(),
+            Some(Page::Spoken) => self.lang.t(T::spoken).into(),
             Some(Page::Key(id)) => format!("{} {}", self.lang.t(T::key_for), voice::api(id).map_or("", |a| a.name)),
             Some(Page::Quick(_)) => self.quick_page().map(|q| q.label().to_string()).filter(|n| !n.is_empty()).unwrap_or(self.lang.t(T::quick_new).into()),
             Some(Page::Own(_)) => self.own().map(|a| a.name.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(self.lang.t(T::new_agent).into()),
@@ -915,8 +925,27 @@ impl App {
                 v.extend((0..AGENTS.len()).filter(|i| !self.agents.contains(i)).map(|i| Row::Item { icon: None, logo: icons::logo(AGENTS[i].0).or(Some("")), text: AGENTS[i].2.into(), sub: String::new(), right: AGENTS[i].1.into(), tick: false, act: Act::Nothing }));
                 v
             }
+            (Some(Page::Language), _) => {
+                let set = self.cfg.language.trim().to_string();
+                let mut v = vec![language(l.t(T::as_computer), lang::pick("").name(), set.is_empty(), Act::Language(""))];
+                for k in Lang::all() {
+                    // Without a font its own name would be a row of boxes, and so would be the window.
+                    let can = self.t.can(k.name());
+                    v.push(if can { language(k.name(), "", !set.is_empty() && k == l, Act::Language(k.code())) } else { language(k.english(), l.t(T::no_font), false, Act::Nothing) });
+                }
+                v
+            }
+            (Some(Page::Spoken), _) => {
+                let set = lang::spoken(&self.cfg.spoken);
+                let mut v = vec![Row::Note(l.t(T::spoken_why).into()), language(l.t(T::spoken_any), "", set.is_none(), Act::Spoken(""))];
+                for k in Lang::all() {
+                    let name = if self.t.can(k.name()) { k.name() } else { k.english() };
+                    v.push(language(name, "", set == Some(k), Act::Spoken(k.code())));
+                }
+                v
+            }
             (None, Tab::General) => vec![
-                Row::Choice { text: l.t(T::language).into(), options: vec![("English".into(), Act::Language(false), l == Lang::En), ("Deutsch".into(), Act::Language(true), l == Lang::De)] },
+                Row::Go { text: l.t(T::language).into(), logo: None, value: l.name().into(), page: Page::Language },
                 self.toggle_row(T::copy_select, self.cfg.copy_on_select, Toggle::Copy),
                 self.toggle_row(T::show_context, self.cfg.context, Toggle::Full),
                 self.slider(T::size, Slide::Size),
@@ -988,7 +1017,7 @@ impl App {
                     }));
                 }
                 v.push(item(icons::PLUS, l.t(T::quick_add), Act::AddQuick(None)));
-                let left: Vec<usize> = (0..SUGGESTED.len()).filter(|i| ![Lang::En, Lang::De].iter().any(|k| self.cfg.quick.iter().any(|q| q.text == k.t(SUGGESTED[*i].1)))).collect();
+                let left: Vec<usize> = (0..SUGGESTED.len()).filter(|i| !self.cfg.quick.iter().any(|q| Lang::all().any(|k| q.text == k.t(SUGGESTED[*i].1)))).collect();
                 if !left.is_empty() {
                     v.push(Row::Title(l.t(T::ready_made).into()));
                     v.extend(left.into_iter().map(|i| Row::Item { icon: None, logo: None, text: l.t(SUGGESTED[i].0).into(), sub: l.t(SUGGESTED[i].1).into(), right: "+".into(), tick: false, act: Act::AddQuick(Some(i)) }));
@@ -1026,6 +1055,8 @@ impl App {
                 if let (Some(at), Some(a)) = (at, voice::api(&self.cfg.voice)) {
                     v.insert(at + 1, Row::Input { text: l.t(T::model_id).into(), f: Field::Voice(a.id), hint: a.model.into() });
                 }
+                let value = lang::spoken(&self.cfg.spoken).map_or(l.t(T::spoken_any), |k| if self.t.can(k.name()) { k.name() } else { k.english() });
+                v.insert(0, Row::Go { text: l.t(T::spoken).into(), logo: None, value: value.into(), page: Page::Spoken });
                 v
             }
         }
@@ -1171,7 +1202,9 @@ impl App {
         self.body(body, 24.0, 0.36, ground(0x0f1016, 1.0), 0.11);
         self.hot(r, Act::Nothing);
 
-        let nav = if tight { 60.0 } else { 196.0 };
+        // As wide as the longest name of a tab, which differs from language to language.
+        let wide = |s: &mut Self| TABS.iter().map(|t| s.t.width(&s.b, s.lang.t(t.1), 15.0, 420)).fold(0.0, f32::max);
+        let nav = if tight { 60.0 } else { (wide(self) + 74.0).clamp(196.0, 250.0) };
         let step = 46f32.min((r.h - 28.0 - 24.0) / TABS.len() as f32);
         for (i, (tab, text, icon)) in TABS.into_iter().enumerate() {
             let act = Act::Tab(tab);
@@ -1182,7 +1215,8 @@ impl App {
             let c = if on { t1() } else { mix(t3(), t1(), k) };
             self.icon(q.x + 23.0, q.cy(), icon, 18.0, 1.9, c);
             if !tight {
-                self.txt(q.x + 46.0, q.cy(), self.lang.t(text), 15.0, 420, c);
+                let text = self.t.fit(&self.b, self.lang.t(text), q.right() - q.x - 58.0, 15.0, 420);
+                self.txt(q.x + 46.0, q.cy(), &text, 15.0, 420, c);
             }
             self.hot(q, act);
         }
@@ -1237,11 +1271,14 @@ impl App {
     }
 
     /// Height of the rows that only the settings have.
-    pub fn own_row_height(&self, row: &Row, inner: f32) -> f32 {
+    pub fn own_row_height(&mut self, row: &Row, inner: f32) -> f32 {
         match row {
             Row::Picker(_) => 246.0,
             Row::Sixteen => 92.0,
-            Row::Choice { options, .. } if options.len() > 2 && inner < 540.0 => 84.0,
+            Row::Choice { text, options } => {
+                let room = self.t.width(&self.b, text, 15.0, 420) + options.iter().map(|o| self.t.width(&self.b, &o.0, 14.0, 420) + 26.0).sum::<f32>();
+                if options.len() > 2 && inner < 540.0 || room > inner - 20.0 { 84.0 } else { 46.0 }
+            }
             Row::Paint { .. } if inner < 470.0 => 84.0,
             Row::Input { .. } if inner < 400.0 => 72.0,
             Row::Agent { sub, .. } if !sub.is_empty() => 52.0,
@@ -1254,12 +1291,12 @@ impl App {
         let right = r.right() - 14.0;
         match row {
             Row::Slider { text, s } => {
-                self.txt(left, r.cy(), &text, 15.0, 420, tx());
+                let named = self.short(left, r.cy(), &text, r.w * 0.4, 15.0, 420, tx());
                 let (v, label) = self.slide_value(s);
                 let v = v.clamp(0.0, 1.0);
                 let w = self.t.width(&self.b, &label, 14.0, 600);
                 self.txt(right - w, r.cy(), &label, 14.0, 600, t2());
-                let from = if r.w < 420.0 { left + 104.0 } else { left + 150.0 };
+                let from = left + (named + 18.0).max(if r.w < 420.0 { 104.0 } else { 150.0 });
                 let track = Rect::new(from, r.cy() - 2.0, right - 62.0 - from, 4.0);
                 let k = if matches!(self.drag, Drag::Slide(d) if d == s) { 1.0 } else { self.warm(&Act::Slide(s)) };
                 self.b.boxed(track, 2.0, veil(0.14));
@@ -1272,7 +1309,7 @@ impl App {
             Row::Paint { text, h } => {
                 let two = r.h > 60.0;
                 let cy = if two { r.y + 22.0 } else { r.cy() };
-                self.txt(left, cy, &text, 15.0, 420, tx());
+                self.short(left, cy, &text, if two { r.w - 140.0 } else { 146.0 }, 15.0, 420, tx());
                 let now = theme::read(&self.hue(&h));
                 let (plain, list) = self.hues(&h);
                 let (mut x, y) = if two { (left + 12.0, r.y + 62.0) } else { (left + 162.0, r.cy()) };
@@ -1297,7 +1334,7 @@ impl App {
                 let act = Act::Page(Some(Page::Color(h.clone())));
                 let k = self.warm(&act);
                 self.b.boxed(r, 16.0, veil(0.08 * k));
-                self.txt(left, r.cy(), &text, 15.0, 420, mix(tx(), t1(), k));
+                self.short(left, r.cy(), &text, r.w - 170.0, 15.0, 420, mix(tx(), t1(), k));
                 let c = self.shown_hue(&h);
                 let own = theme::read(&self.hue(&h)).is_some();
                 self.icon(right - 6.0, r.cy(), icons::NEXT, 15.0, 2.0, mix(t3(), t1(), k));
@@ -1313,7 +1350,7 @@ impl App {
                 let act = Act::Page(Some(page));
                 let k = self.warm(&act);
                 self.b.boxed(r, 16.0, veil(0.08 * k));
-                let w = self.txt(left, r.cy(), &text, 15.0, 420, mix(tx(), t1(), k));
+                let w = self.short(left, r.cy(), &text, r.w * 0.6, 15.0, 420, mix(tx(), t1(), k));
                 self.icon(right - 6.0, r.cy(), icons::NEXT, 15.0, 2.0, mix(t3(), t1(), k));
                 let value = self.t.fit(&self.b, &value, right - left - w - 70.0, 14.0, 420);
                 let w = self.t.width(&self.b, &value, 14.0, 420);
@@ -1361,17 +1398,18 @@ impl App {
             }
             Row::Input { text, f, hint } => {
                 let two = r.h > 60.0;
-                self.txt(left, if two { r.y + 16.0 } else { r.cy() }, &text, 15.0, 420, tx());
-                let q = if two { Rect::new(left, r.y + 32.0, right - left, 34.0) } else { Rect::new(left + 150.0, r.cy() - 17.0, right - left - 150.0, 34.0) };
+                let named = self.short(left, if two { r.y + 16.0 } else { r.cy() }, &text, if two { r.w - 28.0 } else { r.w * 0.4 }, 15.0, 420, tx());
+                let from = (named + 18.0).max(150.0);
+                let q = if two { Rect::new(left, r.y + 32.0, right - left, 34.0) } else { Rect::new(left + from, r.cy() - 17.0, right - left - from, 34.0) };
                 self.input(f, q, &hint);
             }
             Row::Dots { text, dots, tick, act } => {
                 let k = self.warm(&act);
                 self.b.boxed(r, 16.0, veil(0.08 * k));
-                self.txt(left, r.cy(), &text, 15.0, 420, if tick { t1() } else { mix(if matches!(act, Act::Page(_)) { tx() } else { t2() }, t1(), k) });
+                let named = self.short(left, r.cy(), &text, r.w * 0.45, 15.0, 420, if tick { t1() } else { mix(if matches!(act, Act::Page(_)) { tx() } else { t2() }, t1(), k) });
                 let n = if r.w < 420.0 { 4 } else { 6 };
                 for (i, c) in dots[1..=n].iter().enumerate() {
-                    self.b.boxed(Rect::new(left + 154.0 + 22.0 * i as f32, r.cy() - 6.0, 12.0, 12.0), 6.0, rgb(theme::cell(*c), 1.0));
+                    self.b.boxed(Rect::new(left + (named + 20.0).max(154.0) + 22.0 * i as f32, r.cy() - 6.0, 12.0, 12.0), 6.0, rgb(theme::cell(*c), 1.0));
                 }
                 if tick {
                     self.icon(r.right() - 20.0, r.cy(), icons::CHECK, 17.0, 2.4, blue());
@@ -1425,12 +1463,12 @@ impl App {
         self.b.framed(r, 11.0, veil(0.05 + 0.03 * k), line, if mine || wrong { 1.5 } else { 1.0 });
         let clip = self.b.clip;
         self.b.clip = Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h).cut(&clip);
-        let caret = if mine { self.t.width(&self.b, &text[..self.form.edit.at], 14.0, 420) } else { 0.0 };
+        let caret = if mine { self.t.caret(&self.b, &text, self.form.edit.at, 14.0, 420) } else { 0.0 };
         let shift = (caret - (r.w - 26.0)).max(0.0);
         let x = r.x + 12.0 - shift;
         if let Some((a, b)) = self.form.edit.picked().filter(|_| mine) {
-            let (a, b) = (self.t.width(&self.b, &text[..a], 14.0, 420), self.t.width(&self.b, &text[..b], 14.0, 420));
-            self.b.boxed(Rect::new(x + a, r.cy() - 10.0, b - a, 20.0), 4.0, theme::glow(theme::ACCENT, 0.5));
+            let [a, b] = [a, b].map(|i| self.t.caret(&self.b, &text, i, 14.0, 420));
+            self.b.boxed(Rect::new(x + a.min(b), r.cy() - 10.0, (b - a).abs(), 20.0), 4.0, theme::glow(theme::ACCENT, 0.5));
         }
         if text.is_empty() {
             self.txt(x, r.cy(), hint, 14.0, 420, fade(t3(), if mine { 0.6 } else { 1.0 }));
