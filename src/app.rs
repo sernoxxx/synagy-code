@@ -416,9 +416,9 @@ pub struct App {
     pub limits_to: Sender<Order>,
     running: runs::Agents,
     pub models: models::Lists,
-    /// What is new, and whether nobody was told yet.
+    /// What is new, and the lines of the changelog that nobody was told yet.
     pub changes: Vec<crate::changes::Change>,
-    pub untold: bool,
+    pub untold: Vec<&'static str>,
     /// What was typed to find a model, and the room that its button takes in the text field.
     pub find: String,
     pub pill: f32,
@@ -560,7 +560,7 @@ impl App {
             models,
             find: String::new(),
             changes: vec![],
-            untold: false,
+            untold: vec![],
             pill: 0.0,
             pill_text: None,
             note: None,

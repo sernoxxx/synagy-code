@@ -93,7 +93,7 @@ struct Main {
     wire: Vec<update::Wire>,
     before: Option<(update::Hold, update::Stood)>,
     /// What is new since the version that ran before.
-    changes: Vec<changes::Change>,
+    changes: Vec<&'static str>,
     /// Whether the window is maximized, or was when it closed. Desktops without title bars do not keep that themselves.
     large: bool,
     begun: Instant,
@@ -171,8 +171,7 @@ impl Main {
         let mut app = app::App::new(gfx, config::Config::load(), host::Host::new(self.session.clone()), send);
         let (size, scale) = (window.inner_size(), window.scale_factor() as f32);
         app.bare = tiled;
-        app.changes = std::mem::take(&mut self.changes);
-        app.untold = !app.changes.is_empty();
+        app.untold = std::mem::take(&mut self.changes);
         app.resize(size.width as f32 / scale, size.height as f32 / scale, scale);
         window.set_ime_allowed(true);
         window.request_redraw();

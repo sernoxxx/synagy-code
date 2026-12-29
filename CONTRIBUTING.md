@@ -21,6 +21,6 @@ cargo test
 - Say what was wrong or missing, and how you checked the change. For anything you can see, add a picture.
 - For a larger change, open an issue first, so nobody works for nothing.
 - New dependencies need a good reason. The program should stay small.
-- Texts in the window are in `src/lang.rs`, in English and German. The other languages are in `assets/lang`. A text that is missing there shows in English, so you need not translate it yourself.
+- Texts in the window are in `src/lang.rs`, in English and German. The other languages are in `assets/lang`. A text that is missing there shows in English, so you need not translate it yourself. The same goes for the lines of the changelog, which `assets/changes.toml` has in the other languages.
 
 Your change is published under the [MIT license](LICENSE) of this project.

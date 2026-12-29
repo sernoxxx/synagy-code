@@ -1,5 +1,7 @@
 # Changelog
 
+<!-- The window shows these lines after an update, in its own language: assets/changes.toml has them in all the others. -->
+
 ## Unreleased
 
 - The window speaks 31 languages, also those that run from right to left. It starts in the language of the computer. General in the settings has the list.

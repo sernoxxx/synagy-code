@@ -4,14 +4,18 @@ use crate::app::{Act, App, Card, G};
 use crate::config;
 use crate::gfx::mix;
 use crate::icons;
-use crate::lang::T;
+use crate::lang::{Lang, T};
 use crate::spring::Rect;
+use crate::text::leftward;
 use crate::theme::{self, ground, on_accent, veil};
 use crate::update;
 use crate::view::{blue, t1, t2, t3};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 const ALL: &str = include_str!("../CHANGELOG.md");
+/// Its lines in the other languages, each below the English one.
+const OTHERS: &str = include_str!("../assets/changes.toml");
 /// What was changed since the last big version. The small ones between share it.
 const NEXT: &str = "## Unreleased";
 
@@ -27,9 +31,9 @@ fn file() -> PathBuf {
     config::state().join("changes.md")
 }
 
-/// What the version that ran here before did not have, and nothing where none ever did. Has to be asked before the
-/// window writes anything itself.
-pub fn unseen(updated: bool) -> Vec<Change> {
+/// The lines that the version that ran here before did not have, and none where none ever did. Has to be asked before
+/// the window writes anything itself.
+pub fn unseen(updated: bool) -> Vec<&'static str> {
     let new = match std::fs::read_to_string(file()) {
         Ok(old) => since(ALL, &old),
         // Up to 0.5.2 no version kept it.
@@ -61,38 +65,53 @@ fn joined(all: &str, old: &str) -> String {
     all.lines().chain(others).map(|l| format!("{l}\n")).collect()
 }
 
-fn since(all: &str, old: &str) -> Vec<Change> {
+fn since<'a>(all: &'a str, old: &str) -> Vec<&'a str> {
     let had = |l: &str| old.lines().any(|o| o == l);
-    all.lines().take_while(|l| !l.starts_with("## ") || *l == NEXT || !had(l)).filter(|l| !had(l)).filter_map(change).collect()
+    all.lines().take_while(|l| !l.starts_with("## ") || *l == NEXT || !had(l)).filter(|l| !had(l)).filter_map(|l| l.strip_prefix("- ")).collect()
 }
 
 /// The changes of the newest version that has any.
-fn newest(all: &str) -> Vec<Change> {
-    all.split("\n## ").skip(1).map(|s| s.lines().filter_map(change).collect::<Vec<_>>()).find(|v| !v.is_empty()).unwrap_or_default()
+fn newest(all: &str) -> Vec<&str> {
+    all.split("\n## ").skip(1).map(|s| s.lines().filter_map(|l| l.strip_prefix("- ")).collect::<Vec<_>>()).find(|v| !v.is_empty()).unwrap_or_default()
 }
 
-/// Reads "- What it is about. And more, with `code` and [links](https://...)."
-fn change(line: &str) -> Option<Change> {
-    let mut t = line.strip_prefix("- ")?.replace('`', "");
+/// Every line that was translated, by the code of the language. The English one is "en".
+fn translated() -> Vec<HashMap<String, String>> {
+    toml::from_str::<HashMap<String, Vec<HashMap<String, String>>>>(OTHERS).unwrap_or_default().remove("change").unwrap_or_default()
+}
+/// The changes in this language. What nobody has translated yet, or was worded anew since, stays English.
+fn told_in(l: Lang, lines: &[&str]) -> Vec<Change> {
+    let all = translated();
+    let own = |line: &str| all.iter().find(|c| c.get("en").is_some_and(|e| e == line))?.get(l.code());
+    lines.iter().map(|line| change(own(line).map_or(*line, |t| t))).collect()
+}
+
+/// Reads "What it is about. And more, with `code` and [links](https://...)."
+fn change(line: &str) -> Change {
+    let mut t = line.replace('`', "");
     while let Some((a, b)) = t.find("](").and_then(|m| Some((t[..m].rfind('[')?, m + t[m..].find(')')?))) {
         let words = t[a + 1..].split("](").next().unwrap_or("").to_string();
         t.replace_range(a..=b, &words);
     }
-    // Not the one of "e.g. this". A sentence may begin with the name of a command, so a small letter says nothing.
-    let ends = |i: &usize| t[i + 2..].starts_with(char::is_uppercase) || !t[..*i].rsplit(' ').next().unwrap_or("").contains('.');
-    let (what, more) = match t.match_indices(". ").map(|m| m.0).find(ends) {
-        Some(i) => (&t[..i], t[i + 2..].trim()),
-        None => (t.trim_end().trim_end_matches('.'), ""),
+    let ends = |(i, c): &(usize, char)| match c {
+        // Thai has no full stop, so there a new line begins after the first sentence.
+        '。' | '।' | '\n' => true,
+        // Not the one of "e.g. this". A sentence may begin with the name of a command, so a small letter says nothing.
+        '.' => t[i + 1..].strip_prefix(' ').is_some_and(|r| r.starts_with(char::is_uppercase) || !t[..*i].rsplit(' ').next().unwrap_or("").contains('.')),
+        _ => false,
     };
-    Some(Change { what: what.trim().into(), more: more.into() })
+    let (what, more) = t.char_indices().find(ends).map_or((t.as_str(), ""), |(i, c)| (&t[..i], &t[i + c.len_utf8()..]));
+    Change { what: what.trim().trim_end_matches('.').into(), more: more.trim().into() }
 }
 
 impl App {
     /// Says what is new, once the sessions are there.
     pub fn tell(&mut self) {
-        if !std::mem::take(&mut self.untold) {
+        let new = std::mem::take(&mut self.untold);
+        if new.is_empty() {
             return;
         }
+        self.changes = told_in(self.lang, &new);
         self.open(Card::Changes);
         keep();
     }
@@ -102,7 +121,7 @@ impl App {
         if self.card == Some(Card::Changes) {
             self.card = None;
         } else {
-            self.changes = newest(ALL);
+            self.changes = told_in(self.lang, &newest(ALL));
             self.open(Card::Changes);
         }
     }
@@ -132,7 +151,8 @@ impl App {
 
         let t = self.lang.t(T::whats_new).replace("{}", update::MINE);
         let t = self.t.fit(&self.b, &t, w - 90.0, 19.0, 650);
-        self.txt(r.x + 28.0, r.y + 38.0, &t, 19.0, 650, t1());
+        let x = if leftward(&t) { r.right() - 64.0 - self.t.width(&self.b, &t, 19.0, 650) } else { r.x + 28.0 };
+        self.txt(x, r.y + 38.0, &t, 19.0, 650, t1());
         self.round(r.right() - 34.0, r.y + 38.0, 40.0, icons::X, 17.0, Act::Changes);
 
         let view = Rect::new(r.x, r.y + head - 8.0, w, h - head - foot + 16.0);
@@ -146,16 +166,24 @@ impl App {
             if y + high > view.y && y < view.bottom() {
                 self.b.clip = view;
                 self.b.soft = edge;
-                self.b.boxed(Rect::new(r.x + 29.0, y + 8.0, 6.0, 6.0), 3.0, t2());
+                let back = t.0.iter().any(|l| leftward(l));
+                self.b.boxed(Rect::new(if back { r.right() - 35.0 } else { r.x + 29.0 }, y + 8.0, 6.0, 6.0), 3.0, t2());
                 let mut cy = y + 11.0;
-                for l in &t.0 {
-                    self.txt(r.x + 50.0, cy, l, 15.0, 600, t1());
-                    cy += 21.0;
-                }
-                cy += 3.0;
-                for l in &t.1 {
-                    self.txt(r.x + 50.0, cy, l, 14.0, 420, t2());
-                    cy += 20.0;
+                let lines = t.0.iter().map(|l| (l, 15.0, 600, 21.0)).chain(t.1.iter().map(|l| (l, 14.0, 420, 20.0)));
+                for (i, (l, size, weight, step)) in lines.enumerate() {
+                    if i == t.0.len() {
+                        cy += 3.0;
+                    }
+                    let ink = if i < t.0.len() { t1() } else { t2() };
+                    if back {
+                        // The mark keeps a line that begins with a command running to the left like the others.
+                        let l = if leftward(l) { format!("\u{200f}{l}") } else { l.clone() };
+                        let x = r.right() - 50.0 - self.t.width(&self.b, &l, size, weight);
+                        self.txt(x, cy, &l, size, weight, ink);
+                    } else {
+                        self.txt(r.x + 50.0, cy, l, size, weight, ink);
+                    }
+                    cy += step;
                 }
             }
             y += high;
@@ -191,20 +219,16 @@ mod tests {
 
     const OLD: &str = "# Changelog\n\n## 0.5.2\n\n- An old one.\n";
 
-    fn whats(v: &[Change]) -> Vec<&str> {
-        v.iter().map(|c| c.what.as_str()).collect()
-    }
-
     #[test]
     fn tells_only_what_the_version_before_did_not_have() {
         let new = "# Changelog\n\n## 0.6.0\n\n- Third.\n- Second.\n\n## 0.5.3\n\nA word.\n\n- First.\n\n## 0.5.2\n\n- An old one, said better.\n";
-        assert_eq!(whats(&since(new, OLD)), ["Third", "Second", "First"]);
+        assert_eq!(since(new, OLD), ["Third.", "Second.", "First."]);
         assert!(since(new, new).is_empty());
         // The small versions have their changes in one part, which gets a name later.
         let small = "# Changelog\n\n## Unreleased\n\n- First.\n\n## 0.5.2\n\n- An old one.\n";
         let next = "# Changelog\n\n## Unreleased\n\n- Second.\n- First.\n\n## 0.5.2\n\n- An old one.\n";
-        assert_eq!(whats(&since(small, OLD)), ["First"]);
-        assert_eq!(whats(&since(next, small)), ["Second"]);
+        assert_eq!(since(small, OLD), ["First."]);
+        assert_eq!(since(next, small), ["Second."]);
         assert!(since(&next.replace("Unreleased", "0.6.0"), next).is_empty());
         // Back to a version that was seen, and forth again.
         assert!(since(next, &joined(small, next)).is_empty());
@@ -213,17 +237,46 @@ mod tests {
 
     #[test]
     fn the_newest_version_with_changes() {
-        assert_eq!(whats(&newest("# Changelog\n\n## Unreleased\n\n## 0.5.2\n\n- One.\n- Two.\n\n## 0.5.0\n\n- Three.\n")), ["One", "Two"]);
-        // The real one can be read.
-        assert!(newest(ALL).iter().all(|c| !c.what.is_empty() && !c.what.contains(['`', '[']) && !c.more.contains("](")) && !newest(ALL).is_empty());
+        assert_eq!(newest("# Changelog\n\n## Unreleased\n\n## 0.5.2\n\n- One.\n- Two.\n\n## 0.5.0\n\n- Three.\n"), ["One.", "Two."]);
+        // The real one can be read, in every language.
+        for c in Lang::all().flat_map(|l| told_in(l, &newest(ALL))) {
+            assert!(!c.what.is_empty() && !c.what.contains(['`', '[']) && !c.more.contains("]("), "{c:?}");
+        }
+        assert!(!newest(ALL).is_empty());
     }
 
     #[test]
     fn splits_a_change_into_its_first_sentence_and_the_rest() {
-        let c = |l: &str| change(l).map(|c| (c.what, c.more));
-        assert_eq!(c("- `scode update` gets 0.5.2. Which one you have stands in the [settings](docs/settings.md)."), Some(("scode update gets 0.5.2".into(), "Which one you have stands in the settings.".into())));
-        assert_eq!(c("- Only this, e.g. here."), Some(("Only this, e.g. here".into(), String::new())));
-        assert_eq!(c("- Agents talk. `who` lists them."), Some(("Agents talk".into(), "who lists them.".into())));
-        assert_eq!(c("A word in between."), None);
+        let is = |l: &str, what: &str, more: &str| assert_eq!(change(l), Change { what: what.into(), more: more.into() });
+        is("`scode update` gets 0.5.2. Which one you have stands in the [settings](docs/settings.md).", "scode update gets 0.5.2", "Which one you have stands in the settings.");
+        is("Only this, e.g. here.", "Only this, e.g. here", "");
+        is("Agents talk. `who` lists them.", "Agents talk", "who lists them.");
+        is("新しい音。静かです。", "新しい音", "静かです。");
+        is("नई आवाज़ें। वे शांत हैं।", "नई आवाज़ें", "वे शांत हैं।");
+        is("เสียงใหม่\nเบาลง", "เสียงใหม่", "เบาลง");
+    }
+
+    #[test]
+    fn every_translated_change_fits() {
+        assert!(!translated().is_empty(), "assets/changes.toml cannot be read");
+        for c in translated() {
+            let en = c.get("en").expect("each change needs its English line, as in CHANGELOG.md");
+            for (l, t) in &c {
+                assert!(Lang::all().any(|k| k.code() == l), "{l} is no language: {en}");
+                // Commands, and what else has to be typed, are the same everywhere.
+                let code = |t: &str| { let mut v: Vec<String> = t.split('`').skip(1).step_by(2).map(String::from).collect(); v.sort(); v };
+                assert!(!t.trim().is_empty() && code(t) == code(en) && change(t).more.is_empty() == change(en).more.is_empty(), "{l}: {t}");
+            }
+        }
+    }
+
+    /// Before a release: cargo test every_word -- --ignored
+    #[test]
+    #[ignore]
+    fn every_word_of_the_newest_changes_is_translated() {
+        let all = translated();
+        let has = |line: &str, l: Lang| all.iter().any(|c| c.get("en").is_some_and(|e| e == line) && c.contains_key(l.code()));
+        let gaps: Vec<String> = newest(ALL).iter().flat_map(|t| Lang::all().skip(1).filter(|l| !has(t, *l)).map(move |l| format!("{} {t}", l.code()))).collect();
+        assert!(gaps.is_empty(), "{gaps:#?}");
     }
 }

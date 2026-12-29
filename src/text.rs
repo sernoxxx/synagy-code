@@ -102,7 +102,7 @@ fn sans_of(l: Lang) -> &'static [&'static str] {
 }
 
 /// Writing from right to left.
-fn leftward(s: &str) -> bool {
+pub fn leftward(s: &str) -> bool {
     s.chars().any(|c| matches!(c as u32, 0x590..=0x8FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
 }
 /// Writing whose characters change with their neighbours, so that only a whole line has the right places. That is all
