@@ -12,6 +12,8 @@
 | `Alt` `T` | Type straight into the terminal, and back |
 | `Ctrl` `1` to `9` | Send a [quick command](settings.md#quick-commands) |
 | `Shift` and a click on a quick command | Put it into the text field instead |
+| `/` in the empty text field | The agent's own commands. They are listed above the text field, and what you type stands in it |
+| `Shift` `Tab`, or a click on the mode | The next mode of the agent, such as plan or auto |
 | `Tab` | Go to the next session that waits for you |
 | `1` to `9` | Answer the question of the agent |
 | `Enter`, `Shift` `Enter` | Send, new line |

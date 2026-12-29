@@ -632,8 +632,8 @@ impl App {
         let (_, cw, ch, _) = cell;
         self.b.alpha = o * if mine || s.role != Role::Big { 1.0 } else { 0.8 };
         let top = self.text_top(s, ch / self.scale);
-        self.b.soft = [r.y + 40.0, r.y + if s.raw() { 52.0 } else { 72.0 }, 0.0, 0.0];
-        if !s.raw() {
+        self.b.soft = [r.y + 40.0, r.y + if s.bare() { 52.0 } else { 72.0 }, 0.0, 0.0];
+        if !s.bare() {
             let f = if mine { self.field.now().y } else { r.bottom() - foot + 14.0 };
             self.b.soft[2] = f - 10.0;
             self.b.soft[3] = f + 18.0;
@@ -641,8 +641,8 @@ impl App {
         let x = (r.x + self.pad(&r)) * self.scale;
         let y = (top * self.scale).round();
         let sel = self.select.as_ref().filter(|q| q.id == s.id()).map(|q| if q.a <= q.b { (q.a, q.b) } else { (q.b, q.a) });
-        self.grid(&s.screen, x, y, cell, s.end.max(1), sel, s.pane.agent.is_none());
-        if s.raw() && s.screen.cursor_on && mine {
+        self.grid(s.shown(), x, y, cell, s.end.max(1), sel, s.pane.agent.is_none());
+        if s.bare() && s.screen.cursor_on && mine {
             let (cx, cy) = s.screen.cursor;
             let px = [x + cx as f32 * cw, y + cy as f32 * ch, cw, ch];
             if self.window_focus {
@@ -1015,7 +1015,7 @@ impl App {
     /// The button for speaking. It swells with the voice while it listens.
     /// What the button for the model shows: session, model and effort. A narrow field only has room for the model.
     fn model_text(&mut self) -> Option<(String, String, String)> {
-        let s = self.focused().filter(|_| !self.making).filter(|s| !s.raw())?;
+        let s = self.focused().filter(|_| !self.making).filter(|s| !s.bare())?;
         crate::models::known(s.pane.agent.as_deref()?)?;
         let (id, used) = (s.id().to_string(), s.uses());
         let slim = self.field.goal().w < 600.0;
@@ -1024,13 +1024,23 @@ impl App {
         Some((id, name, if slim { String::new() } else { crate::models::label(&used.effort) }))
     }
 
-    /// Makes room for that button in the text field.
+    /// What the button for the mode shows, in the words of the agent.
+    fn mode_text(&mut self) -> Option<(String, String, f32)> {
+        let s = self.focused().filter(|_| !self.making && self.field.goal().w > 480.0).filter(|s| !s.bare())?;
+        let (id, mode) = (s.id().to_string(), s.mode.clone()?);
+        let mode = self.t.fit(&self.b, &mode, 130.0, 14.0, 420);
+        let w = self.t.width(&self.b, &mode, 14.0, 420) + 28.0;
+        Some((id, mode, w))
+    }
+
+    /// Makes room for both buttons in the text field.
     fn place_model(&mut self) {
+        self.mode_text = self.mode_text();
         self.pill_text = self.model_text();
         let pill = self.pill_text.clone().map_or(0.0, |(_, name, effort)| {
             let e = if effort.is_empty() { 0.0 } else { self.t.width(&self.b, &effort, 14.0, 420) + 7.0 };
             self.t.width(&self.b, &name, 14.0, 420) + e + 50.0
-        });
+        }) + self.mode_text.as_ref().map_or(0.0, |m| m.2);
         if (pill - self.pill).abs() > 0.5 {
             self.pill = pill;
             let h = self.field_h;
@@ -1042,10 +1052,20 @@ impl App {
     }
 
     fn model_button(&mut self, right: f32, cy: f32) {
+        let mut wide = self.pill;
+        if let Some((id, mode, w)) = self.mode_text.clone() {
+            let act = Act::Mode(id);
+            let k = self.warm(&act);
+            let r = Rect::new(right - self.pill + 8.0, cy - 17.0, w - 4.0, 34.0);
+            self.b.boxed(r, 17.0, veil(0.09 * k));
+            self.mid(r.cx(), cy, &mode, 14.0, 420, mix(t3(), t1(), k));
+            self.hot(r, act);
+            wide -= w;
+        }
         let Some((id, name, effort)) = self.pill_text.clone() else { return };
         let act = Act::Models(id);
         let k = if matches!(self.card, Some(Card::Models(_))) { 1.0 } else { self.warm(&act) };
-        let r = Rect::new(right - self.pill + 8.0, cy - 17.0, self.pill - 8.0, 34.0);
+        let r = Rect::new(right - wide + 8.0, cy - 17.0, wide - 8.0, 34.0);
         self.b.boxed(r, 17.0, veil(0.09 * k));
         let w = self.txt(r.x + 12.0, cy, &name, 14.0, 420, mix(t2(), t1(), k));
         self.txt(r.x + 19.0 + w, cy, &effort, 14.0, 420, mix(t3(), t2(), k));

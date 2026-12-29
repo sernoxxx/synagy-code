@@ -83,9 +83,16 @@ pub struct Session {
     /// Claude Code asks that while it still works.
     pub switch: bool,
     pub direct: bool,
-    /// The user began with "/": the agent's own box is shown with its suggestions until it is empty again.
+    /// The user began with "/": the keys go to the agent, which lists its commands, until its box is empty again.
     /// 1 while the command is being typed, 2 after Enter.
     pub slash: u8,
+    /// Meanwhile our text field shows what stands in the agent's box, and this is the screen without that box. None
+    /// when the agent has put something else in its place.
+    pub cut: Option<Screen>,
+    /// The mode the agent says it works in.
+    pub mode: Option<String>,
+    /// What stood below its box when that was last empty.
+    pub foot: Vec<String>,
     pub draft: String,
     pub boosted: Option<Boosted>,
     /// An error or a reached limit at the end of its text, and whether that is new. None before the first look.
@@ -180,6 +187,9 @@ impl Session {
             switch: false,
             direct: false,
             slash: 0,
+            cut: None,
+            mode: None,
+            foot: vec![],
             draft: String::new(),
             boosted: None,
             trouble: None,
@@ -221,6 +231,9 @@ impl Session {
         self.name = if p.id == crate::web::ID { p.title.clone() } else if p.agent.is_some() && own(&p.title) { p.title.trim().to_string() } else { folder.clone() };
         let changed = p.status != self.pane.status || p.agent != self.pane.agent;
         self.known &= p.agent == self.pane.agent;
+        if p.agent != self.pane.agent {
+            self.mode = None;
+        }
         if p.status != self.pane.status {
             if self.pane.status == Status::Blocked {
                 self.unasked();
@@ -290,6 +303,8 @@ impl Session {
             // While it is being wiped, parts of it may still be there.
             (Some(b), Some(l)) if l.tries == 0 && l.text != b.text => *l = Left { text: b.text, since: now, tries: 0 },
             (Some(b), l @ None) => *l = Some(Left { text: b.text, since: now, tries: 0 }),
+            // Its box is gone, so there is nothing to wipe: the keys would go to what stands there now.
+            (None, l) if l.as_ref().is_some_and(|l| l.tries == 0) => *l = None,
             _ => {}
         }
         None
@@ -325,6 +340,14 @@ impl Session {
     /// Keys go straight to the terminal: plain shells, or when the user wants it.
     pub fn raw(&self) -> bool {
         self.pane.agent.is_none() || self.direct || self.slash > 0
+    }
+    /// The terminal alone, without our text field.
+    pub fn bare(&self) -> bool {
+        self.raw() && self.cut.is_none()
+    }
+    /// The screen as the window shows it.
+    pub fn shown(&self) -> &Screen {
+        self.cut.as_ref().unwrap_or(&self.screen)
     }
     pub fn read(&mut self) {
         let s = if self.role == Role::Big && self.screen.rows > 0 { &self.screen } else { &self.source };
@@ -416,6 +439,15 @@ mod tests {
         // Text from elsewhere waits until nobody types any more.
         s.look(&agent("typed over there"), 20.0);
         assert!(!s.is_given("typed over there") && s.patience(20.1) > 1.0);
+    }
+
+    #[test]
+    fn nothing_is_wiped_when_the_box_is_gone() {
+        let mut s = session("a");
+        s.look(&agent("/models"), 20.0);
+        assert!(s.left.is_some());
+        s.look(&Screen::new(40, 6), 20.5);
+        assert!(s.left.is_none());
     }
 
     #[test]

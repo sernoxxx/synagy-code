@@ -96,6 +96,8 @@ pub enum Act {
     Runs(String),
     /// Shows the models of the agent.
     Models(String),
+    /// The next mode of the agent in this session.
+    Mode(String),
     /// Gives a session this model, by its id and source.
     Model(String, String, String),
     /// The lever for the effort of a session.
@@ -412,6 +414,8 @@ pub struct App {
     pub find: String,
     pub pill: f32,
     pub pill_text: Option<(String, String, String)>,
+    /// The mode beside it, with its session and its width.
+    pub mode_text: Option<(String, String, f32)>,
     pub note: Option<(String, f64)>,
     pub select: Option<Select>,
     pub agents: Vec<usize>,
@@ -550,6 +554,7 @@ impl App {
             find: String::new(),
             pill: 0.0,
             pill_text: None,
+            mode_text: None,
             note: None,
             select: None,
             agents,
@@ -1248,12 +1253,12 @@ impl App {
     }
 
     pub fn place_field(&mut self, snap: bool) {
-        let Some((r, raw)) = self.focused().map(|s| (s.r.goal(), s.raw())) else {
+        let Some((r, bare)) = self.focused().map(|s| (s.r.goal(), s.bare())) else {
             self.field_o.t = 0.0;
             return;
         };
         let f = Rect::new(r.x + G, r.bottom() - G - self.field_h, r.w - 2.0 * G, self.field_h);
-        self.field_o.t = if raw { 0.0 } else { 1.0 };
+        self.field_o.t = if bare { 0.0 } else { 1.0 };
         if snap || self.field_o.x < 0.02 { self.field.snap(f) } else { self.field.to(f) }
         self.rest_light();
         if snap && !self.light.busy() {
@@ -1433,6 +1438,11 @@ impl App {
     }
 
     fn submit(&mut self) {
+        // A command stands in the agent's box already.
+        if let Some(s) = self.focused_mut().filter(|s| s.slash > 0) {
+            s.slash = 2;
+            return self.typing(b"\r");
+        }
         let text = self.edit.text.trim().to_string();
         if !self.full() {
             return;
@@ -1519,7 +1529,8 @@ impl App {
     /// and the next message would be added to it.
     fn fetch(&mut self) {
         let (now, front) = (self.now, self.window_focus);
-        let Some(s) = self.focused_mut().filter(|s| front && s.live.is_some() && !s.raw() && !s.asks()) else { return };
+        // The command that changes the model stands there for a moment too, and is no message.
+        let Some(s) = self.focused_mut().filter(|s| front && s.live.is_some() && !s.raw() && !s.asks() && s.sent == 0) else { return };
         let Some(text) = s.left.as_ref().filter(|l| !l.stuck() && now - l.since > s.patience(now)).map(|l| l.text.clone()) else { return };
         let (n, ours) = s.length(&text);
         let Some(l) = &mut s.left else { return };
@@ -1562,7 +1573,7 @@ impl App {
 
     /// The buttons above the text, as (left edge, width, text). Those that find no room stand behind the plus.
     fn quick_row(&mut self) -> Vec<(f32, f32, String)> {
-        if self.cfg.quick.is_empty() || self.making || self.focused().is_none_or(|s| s.raw() || s.asks() || s.waiting().is_some()) {
+        if self.cfg.quick.is_empty() || self.making || self.focused().is_none_or(|s| s.bare() || s.asks() || s.waiting().is_some()) {
             return vec![];
         }
         let (room, mut x, mut out) = (self.field.goal().w - 24.0, 0.0, vec![]);
@@ -2054,25 +2065,62 @@ impl App {
         // What stands there now was said before: no box and no question of the agent.
         let away = s.place.up > 0;
         let went = std::mem::take(&mut s.went);
-        if s.slash > 0 && !away && now - self.slashed > 0.5 && n.input_box().is_some_and(|b| b.text.is_empty()) {
+        let own = if away { None } else { n.input_box() };
+        // The agent may not have drawn the first character yet.
+        if own.as_ref().is_some_and(|b| !b.text.is_empty()) {
+            self.slashed = -9.0;
+        }
+        let begun = now - self.slashed <= 0.5;
+        let (hid, was) = (s.cut.is_some(), s.cut.is_some() && s.slash > 0);
+        if s.slash > 0 && !begun && own.as_ref().is_some_and(|b| b.text.is_empty()) {
             s.slash = 0;
         }
         let raw = s.raw();
+        // While a command is typed, our text field shows it, and the box itself stays out of sight here too.
+        let echo = own.as_ref().filter(|b| s.slash > 0 && !s.direct && !(begun && b.text.is_empty()));
+        // The spaces behind the text are not in it, but the caret stands after them.
+        let typed = echo.map(|b| (b.text.clone() + &" ".repeat(b.at.saturating_sub(b.text.chars().count())), b.at));
+        let begins = begun && echo.is_none() && own.is_some();
+        // OpenCode's own list of models opens when one is picked here. Nobody has to see that.
+        let list = s.sent > 0 && !raw && !away && !s.asks() && s.pane.agent.as_deref() == Some("opencode") && own.as_ref().is_none_or(|b| !b.text.is_empty()) && s.shown().rows > 0;
+        if let Some(b) = own.as_ref().filter(|b| !raw && b.text.is_empty()) {
+            s.mode = n.mode(s.pane.agent.as_deref().unwrap_or(""), b);
+            s.foot = (b.low..b.to).map(|r| n.line(r)).collect();
+        }
         let mut shift = 0;
         if same {
-            shift = n.follow(&s.screen, now as f32, words && calm && !raw);
+            shift = n.follow(&s.screen, now as f32, words && calm && !raw && !hid);
             if went != 0 {
                 shift = went;
             }
         }
         let back = if away { None } else { s.look(&n, now) };
+        // What was in sight until now is another picture than the one before this.
+        if list || hid && !raw {
+            shift = 0;
+        }
+        s.cut = if list {
+            Some(s.shown().clone())
+        } else if begins && raw && !s.direct {
+            Some(n.clone())
+        } else {
+            echo.map(|b| n.without(b, &s.foot))
+        };
+        let bare = s.bare();
+        let shown = s.cut.as_ref().unwrap_or(&n);
         // The rows of the box stay out of sight, so that the text goes on without a jump.
-        let end = if raw { h } else if away { if same { s.end } else { h.saturating_sub(s.hide).max(1) } } else { s.end_of(&n).unwrap_or(n.last_row()) };
+        let end = match &own {
+            _ if list => s.end,
+            _ if bare => h,
+            _ if away => if same { s.end } else { h.saturating_sub(s.hide).max(1) },
+            Some(b) if begins => b.from,
+            _ if echo.is_some() => shown.last_row().max(1),
+            _ => s.end_of(&n).unwrap_or(n.last_row()),
+        };
         // One or two blank lines above the hidden box are only air. More of them belong to the layout of the
         // agent: cutting those would make everything jump whenever its status line comes and goes.
-        let blank = |r: usize| n.row(r).iter().all(|c| c.c == ' ');
-        let end = if raw || away { end } else { (0..2).fold(end, |e, _| if e > 1 && blank(e - 1) { e - 1 } else { e }) };
-        if same && (!raw || went != 0) {
+        let end = if bare || away || list { end } else { (0..2).fold(end, |e, _| if e > 1 && shown.blank(e - 1) { e - 1 } else { e }) };
+        if same && (!bare || went != 0) {
             let d = (end as i32 - s.end as i32 + shift) as f32 * ch;
             // A leap only slides in from the side that it came from.
             let slide = if went == 0 || held { 0.0 } else { went.signum() as f32 * h as f32 * ch * 0.1 };
@@ -2092,15 +2140,21 @@ impl App {
         }
         let mut again = asked != s.question;
         if let Some(b) = s.screen.input_box().filter(|b| !raw && !away && b.text.is_empty()) {
-            if b.to - b.from != s.hide && calm {
-                s.hide = b.to - b.from;
+            // An agent that begins in the middle of its screen leaves room below, which would only grow with this.
+            let rows = (b.from..b.to).take_while(|&r| !s.screen.blank(r)).count();
+            if rows != s.hide && calm {
+                s.hide = rows;
                 again = true;
             }
         }
-        again |= raw != (self.field_o.t < 0.5) && self.focus.as_deref() == Some(s.id());
+        again |= bare != (self.field_o.t < 0.5) && self.focus.as_deref() == Some(s.id());
         let had = !s.shots.is_empty();
         if let Some(t) = back {
             self.fetched(&id, t);
+        }
+        // It is gone from our field together with the command.
+        if let Some((text, at)) = typed.or_else(|| (was && !begins).then(Default::default)) {
+            self.echo(&id, text, at);
         }
         let new = self.find_shots(i);
         for p in new {
@@ -2112,6 +2166,22 @@ impl App {
         if again {
             self.fold();
             self.arrange(false);
+        }
+    }
+
+    /// Shows in the text field what the user types into the agent's own box.
+    fn echo(&mut self, id: &str, text: String, at: usize) {
+        if self.focus.as_deref() != Some(id) {
+            if let Some(i) = self.at(id) {
+                self.sessions[i].draft = text;
+            }
+            return;
+        }
+        let at = text.char_indices().nth(at).map_or(text.len(), |c| c.0);
+        if self.edit.text != text || self.edit.at != at || self.edit.mark.is_some() {
+            self.edit.set(&text);
+            self.edit.at = at;
+            self.typed();
         }
     }
 
@@ -2178,6 +2248,13 @@ impl App {
 
     pub fn act(&mut self, a: Act, x: f32, y: f32) {
         match a {
+            // While a command stands there, everything typed goes to the agent.
+            Act::Plus | Act::Voice | Act::Models(_) | Act::Mode(_) if self.focused().is_some_and(|s| s.slash > 0) => {}
+            Act::Mode(id) => {
+                if self.focus.as_deref() == Some(id.as_str()) {
+                    self.typing(b"\x1b[Z");
+                }
+            }
             Act::Nothing | Act::Field | Act::Divider(_) | Act::Lever(_) | Act::Side | Act::Shade(_) | Act::Full(_) => {}
             // The second click of a double click would send it twice.
             Act::Quick(_) if self.clicked.3 > 1 => {}
@@ -2363,6 +2440,9 @@ impl App {
                     self.sessions[i].fresh = true;
                     let s = &mut self.sessions[i];
                     s.end = if s.direct { s.screen.rows } else { s.end_of(&s.screen).unwrap_or(s.screen.last_row()) };
+                    if s.cut.take().is_some() {
+                        self.echo(&id, String::new(), 0);
+                    }
                 }
                 self.arrange(false);
             }
@@ -2458,10 +2538,10 @@ impl App {
     /// Height of the first terminal row in the window.
     pub fn text_top(&self, s: &Session, ch: f32) -> f32 {
         let r = s.r.now();
-        if s.slash > 0 {
+        if s.bare() && s.slash > 0 {
             return r.bottom() - 16.0 - s.end as f32 * ch;
         }
-        if s.raw() {
+        if s.bare() {
             return r.y + HEAD + 4.0 + s.off.x;
         }
         let mine = self.focus.as_deref() == Some(s.id());
@@ -2750,7 +2830,7 @@ impl App {
                         let mut s = Select { id: id.clone(), a: c, b: c, done: false };
                         if twice {
                             if let Some(t) = self.session(&id).filter(|s| c.0 >= 0 && (c.0 as usize) < s.screen.rows) {
-                                let row = t.screen.row(c.0 as usize);
+                                let row = t.shown().row(c.0 as usize);
                                 let word = |i: i32| i >= 0 && (i as usize) < row.len() && !(row[i as usize].c.is_whitespace() || "()[]{}\"'`│,;".contains(row[i as usize].c));
                                 let whole = self.clicked.3 > 2;
                                 while if whole { s.a.1 > 0 } else { word(s.a.1 - 1) } {
@@ -2867,7 +2947,7 @@ impl App {
     /// Opens a web address that was clicked in a terminal.
     fn follow_link(&mut self, id: &str, at: (i32, i32)) {
         let Some(s) = self.session(id).filter(|s| at.0 >= 0 && (at.0 as usize) < s.screen.rows) else { return };
-        let row = s.screen.row(at.0 as usize);
+        let row = s.shown().row(at.0 as usize);
         let Some(c) = usize::try_from(at.1).ok().and_then(|i| row.get(i)) else { return };
         let named = (c.link > 0).then(|| s.screen.links.get(c.link as usize - 1).cloned()).flatten();
         let plain = || {
@@ -2883,7 +2963,7 @@ impl App {
 
     pub fn selected_text(&self) -> Option<String> {
         let s = self.select.as_ref()?;
-        let t = &self.session(&s.id)?.screen;
+        let t = self.session(&s.id)?.shown();
         let (a, b) = if s.a <= s.b { (s.a, s.b) } else { (s.b, s.a) };
         let mut out = vec![];
         for r in a.0.max(0)..=b.0.min(t.rows as i32 - 1) {
@@ -2903,7 +2983,7 @@ impl App {
             return None;
         }
         let r = s.r.now();
-        let field = !s.raw() && self.focus.as_deref() == Some(s.id());
+        let field = !s.bare() && self.focus.as_deref() == Some(s.id());
         let (y, low) = (r.y + HEAD + 12.0, if field { self.field.now().y - 16.0 } else { r.bottom() - 24.0 });
         if low - y < 80.0 {
             return None;
@@ -3245,10 +3325,12 @@ impl App {
                 self.slashed = self.now;
                 if let Some(s) = self.focused_mut() {
                     s.slash = 1;
-                    s.end = s.screen.rows;
+                    s.cut = Some(s.screen.clone());
                 }
                 self.typing(b"/");
-                return self.arrange(false);
+                self.play(Sound::Key(0));
+                self.edit.set("/");
+                return self.typed();
             }
             if let Some(t) = text.filter(|t| !t.chars().any(char::is_control)) {
                 self.edit.insert(t);

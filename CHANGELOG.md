@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The agent's own input box is gone from the window for good, also in OpenCode and Gemini. When you type `/`, the text field stays, and the agent's commands are listed above it.
+- The mode of the agent stands beside the model: Auto, Plan, Accept edits, Build. A click changes it.
+- OpenCode 2: the list of models no longer says "Loading" forever, and the effort can be changed.
 - `synagy-talk`: the agents talk to each other. `who` lists them, `send` gives one a message with the address for an answer, `read` shows the end of its terminal. `scode talk` does the same.
 
 ## 0.5.2
