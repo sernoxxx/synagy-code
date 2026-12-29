@@ -1539,6 +1539,15 @@ impl App {
                     let c = Rect::new(a, y - 2.5, b - a, 5.0);
                     self.b.boxed(c, 2.5, veil(0.12));
                     self.b.boxed(Rect { w: c.w * p.min(100) as f32 / 100.0, ..c }, 2.5, if full { rgb(0xff5148, 1.0) } else { theme::glow(0x3d8bff, 1.0) });
+                    if c.w > 4.0 {
+                        if let Some(pace) = q.pace(now) {
+                            let mx = (c.x + c.w * pace).clamp(c.x + 1.0, c.right() - 1.0);
+                            let gx = (mx - 2.0).max(c.x);
+                            let gw = ((mx + 2.0).min(c.right()) - gx).max(0.0);
+                            self.b.boxed(Rect::new(gx, c.y, gw, c.h), 0.0, theme::smoke(0.85));
+                            self.b.boxed(Rect::new(mx - 1.0, y - 5.5, 2.0, 11.0), 1.0, t1());
+                        }
+                    }
                     let t = format!("{p} %");
                     let w = self.t.width(&self.b, &t, 14.0, 600);
                     self.txt(b + 54.0 - w, y, &t, 14.0, 600, if full { warning() } else { t1() });
