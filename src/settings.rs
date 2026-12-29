@@ -1186,10 +1186,13 @@ impl App {
             }
             self.hot(q, act);
         }
-        // The version, small below the list.
+        // The version, small below the list. A click shows what is new in it.
         let (v, size) = (format!("Vers. {}", update::MINE), if tight { 10.0 } else { 12.0 });
         let x = if tight { r.x + 3.0 + (nav - self.t.width(&self.b, &v, size, 420)) / 2.0 } else { r.x + 24.0 };
-        self.txt(x, r.bottom() - 22.0, &v, size, 420, t3());
+        let w = self.t.width(&self.b, &v, size, 420);
+        let k = self.warm(&Act::Changes);
+        self.txt(x, r.bottom() - 22.0, &v, size, 420, mix(t3(), t1(), k));
+        self.hot(Rect::new(x - 8.0, r.bottom() - 36.0, w + 16.0, 28.0), Act::Changes);
 
         let page = Rect::new(r.x + nav + 10.0, r.y, r.w - nav - 20.0, r.h);
         let cy = r.y + 35.0;

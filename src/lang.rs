@@ -276,6 +276,9 @@ words! {
     direct: "Type straight into the terminal", "Direkt ins Terminal tippen";
     field: "Use the text field", "Textfeld benutzen";
     close: "Close session", "Session schließen";
+    whats_new: "New in version {}", "Neu in Version {}";
+    got_it: "Got it", "Alles klar";
+    all_versions: "All versions", "Alle Versionen";
     close_sure: "Really close? It stops right away", "Wirklich schließen? Sie endet sofort";
     insert: "Insert", "Einfügen";
     change: "Change", "Ändern";

@@ -98,6 +98,11 @@ pub enum Act {
     Models(String),
     /// Gives a session this model, by its id and source.
     Model(String, String, String),
+    /// Shows what is new, or closes that again.
+    Changes,
+    Told,
+    /// The page with everything that ever changed.
+    Versions,
     /// The lever for the effort of a session.
     Lever(String),
     Close(String),
@@ -201,6 +206,8 @@ pub enum Card {
     Sure { id: String, x: f32, y: f32 },
     Runs { id: String, x: f32, y: f32 },
     Models(String),
+    /// What is new since the last update.
+    Changes,
 }
 
 /// What the window itself shall do. Only the main loop can reach it.
@@ -408,6 +415,9 @@ pub struct App {
     pub limits_to: Sender<Order>,
     running: runs::Agents,
     pub models: models::Lists,
+    /// What is new, and whether nobody was told yet.
+    pub changes: Vec<crate::changes::Change>,
+    pub untold: bool,
     /// What was typed to find a model, and the room that its button takes in the text field.
     pub find: String,
     pub pill: f32,
@@ -548,6 +558,8 @@ impl App {
             running,
             models,
             find: String::new(),
+            changes: vec![],
+            untold: false,
             pill: 0.0,
             pill_text: None,
             note: None,
@@ -864,6 +876,7 @@ impl App {
                 self.focus = saved.focus;
                 self.arrive();
             }
+            self.tell();
         }
         for id in self.big() {
             if !ids.contains(&id) {
@@ -2336,6 +2349,8 @@ impl App {
                 self.host.create(&self.send, cwd, what, with);
             }
             Act::Settings => self.toggle(Card::Settings),
+            Act::Changes | Act::Told => self.changes_do(),
+            Act::Versions => browse(crate::update::PAGE),
             Act::Missing => {
                 self.open(Card::Settings);
                 self.set(Act::Tab(Tab::Agents));

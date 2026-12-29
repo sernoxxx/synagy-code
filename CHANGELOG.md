@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `synagy-talk`: the agents talk to each other. `who` lists them, `send` gives one a message with the address for an answer, `read` shows the end of its terminal. `scode talk` does the same.
+- After an update a small window says what is new, right away or the next time you open Synagy Code. A click on the version at the bottom left of the settings shows it again.
 
 ## 0.5.2
 

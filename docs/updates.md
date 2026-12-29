@@ -6,7 +6,11 @@ It looks for a new version every half an hour by reading the version number of t
 
 `scode update` does the same without a window, for example over SSH or in a script. It says which version it has installed, or that you have the newest one, and ends with 1 if something went wrong. A window that is open shows the button afterwards.
 
-Which version you have stands at the bottom left of the settings, and `scode --version` prints it.
+After an update, a small window says what is new since the version you had: right away if you updated with the button, and the next time you open Synagy Code after `scode update` or `./install.sh`. You can go on typing while it is open. `Esc`, or a click beside it, closes it.
+
+![The window that says what is new](whats-new.webp)
+
+Which version you have stands at the bottom left of the settings, and `scode --version` prints it. A click on it there shows again what is new.
 
 On macOS and Windows the window closes and the new version opens in the same place.
 

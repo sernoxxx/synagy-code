@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 pub use hand::{arrive, change, wires, Hold, Wire};
 
 const REPO: &str = "sernoxxx/synagy-code";
+/// What every version has brought.
+pub const PAGE: &str = "https://github.com/sernoxxx/synagy-code/releases";
 /// The connection of the window that stays on the screen until the new version has drawn its own.
 #[cfg(target_os = "linux")]
 const HOLD: &str = "SCODE_HOLD";

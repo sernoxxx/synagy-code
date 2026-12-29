@@ -1300,7 +1300,7 @@ impl App {
                 v
             }
             // It has a window of its own, see settings.rs.
-            Card::Settings => vec![],
+            Card::Settings | Card::Changes => vec![],
             Card::Menu { id, .. } => {
                 let Some(s) = self.session(id) else { return vec![] };
                 let (agent, direct) = (s.agent().is_some(), s.direct);
@@ -1370,6 +1370,9 @@ impl App {
         if card == Card::Settings {
             return self.paint_settings();
         }
+        if card == Card::Changes {
+            return self.paint_changes();
+        }
         let rows = self.card_rows(&card);
         if rows.is_empty() {
             self.card = None;
@@ -1392,8 +1395,8 @@ impl App {
                 let r = self.session(id).map_or(self.stage, |s| s.r.now());
                 (r.cx() - w / 2.0, r.cy() - h / 2.0, true)
             }
-            Card::Limits | Card::Settings | Card::New { .. } if self.narrow() => (tools.right() - w, tools.bottom() + 10.0, false),
-            Card::Limits | Card::Settings | Card::New { .. } => (tools.right() - w, tools.y - 10.0 - h, true),
+            Card::Limits | Card::Settings | Card::Changes | Card::New { .. } if self.narrow() => (tools.right() - w, tools.bottom() + 10.0, false),
+            Card::Limits | Card::Settings | Card::Changes | Card::New { .. } => (tools.right() - w, tools.y - 10.0 - h, true),
             Card::Menu { x, y, .. } | Card::Sure { x, y, .. } | Card::Runs { x, y, .. } => (*x, *y, false),
         };
         let r = Rect::new(x.clamp(12.0, (self.w - w - 12.0).max(12.0)), y.clamp(12.0, (self.h - h - 12.0).max(12.0)), w, h);
