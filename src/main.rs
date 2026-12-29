@@ -4,6 +4,7 @@
 
 mod agents;
 mod app;
+mod changes;
 mod config;
 mod context;
 mod edit;
@@ -31,6 +32,7 @@ mod runs;
 mod server;
 mod session;
 mod settings;
+mod sherpa;
 mod spring;
 mod talk;
 mod term;
@@ -91,6 +93,8 @@ struct Main {
     /// The connection to the screen, and the window of the version before this one.
     wire: Vec<update::Wire>,
     before: Option<(update::Hold, update::Stood)>,
+    /// What is new since the version that ran before.
+    changes: Vec<&'static str>,
     /// Whether the window is maximized, or was when it closed. Desktops without title bars do not keep that themselves.
     large: bool,
     begun: Instant,
@@ -168,6 +172,7 @@ impl Main {
         let mut app = app::App::new(gfx, config::Config::load(), host::Host::new(self.session.clone()), send);
         let (size, scale) = (window.inner_size(), window.scale_factor() as f32);
         app.bare = tiled;
+        app.untold = std::mem::take(&mut self.changes);
         app.resize(size.width as f32 / scale, size.height as f32 / scale, scale);
         window.set_ime_allowed(true);
         window.request_redraw();
@@ -377,6 +382,7 @@ fn main() {
         let _ = host::Host::new(session).ask("stop", serde_json::json!({}));
         return;
     }
+    let changes = changes::unseen(before.is_some());
     let other = update::wires();
     let el = match EventLoop::<host::Msg>::with_user_event().build() {
         Ok(e) => e,
@@ -387,7 +393,7 @@ fn main() {
     };
     let wire = update::wires().into_iter().filter(|s| !other.contains(s)).collect();
     let frames = std::env::var_os("SCODE_FRAMES").map(|_| (Instant::now(), 0));
-    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, large: std::fs::read_to_string(large_file()).is_ok_and(|t| t.trim() == "yes"), begun: Instant::now(), shown: !cfg!(target_os = "linux") };
+    let mut m = Main { proxy: el.create_proxy(), session, gl: None, app: None, next: None, asked: false, failed: None, frames, last: Instant::now(), wire, before, changes, large: std::fs::read_to_string(large_file()).is_ok_and(|t| t.trim() == "yes"), begun: Instant::now(), shown: !cfg!(target_os = "linux") };
     let r = el.run_app(&mut m);
     notify::clear();
     if let Some(e) = m.failed.or(r.err().map(|e| e.to_string())) {

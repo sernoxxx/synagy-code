@@ -66,6 +66,8 @@ pub enum Msg {
     Picked(String, crate::last::Last),
     /// How full the memory of a session is, if its agent tells.
     Full(String, Option<crate::context::Full>),
+    /// The agent of a session has begun another conversation, or gone back to one.
+    Anew(String),
     /// A change of the model is over, whether it worked or not.
     Settled(String),
     /// An agent said which models it has.
@@ -77,6 +79,8 @@ pub enum Msg {
     /// A picture that was being made: its number, and the file or what went wrong.
     Made(u64, Result<PathBuf, String>),
     /// What was said: its number, and the text or what went wrong.
+    /// Live partial transcript of a local voice recording while still listening.
+    HeardPart(u64, String),
     Heard(u64, Result<String, crate::voice::Fail>),
     /// A message that was to be rewritten: its number, and the new version or what went wrong.
     Boosted(u64, Result<crate::boost::Out, String>),

@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 pub use hand::{arrive, change, wires, Hold, Wire};
 
 const REPO: &str = "sernoxxx/synagy-code";
+/// What every version has brought.
+pub const PAGE: &str = "https://github.com/sernoxxx/synagy-code/releases";
 /// The connection of the window that stays on the screen until the new version has drawn its own.
 #[cfg(target_os = "linux")]
 const HOLD: &str = "SCODE_HOLD";
@@ -61,17 +63,38 @@ const SCODE: &str = if cfg!(windows) { "scode.exe" } else { "scode" };
 const SYC: &str = if cfg!(windows) { "syc.exe" } else { "syc" };
 const TALK: &str = if cfg!(windows) { "synagy-talk.exe" } else { "synagy-talk" };
 
-/// Another repository that the versions come from, as owner/name. It may be a private one: those who build Synagy Code get
-/// every change from there right away, and not only what was published.
+/// Those who make Synagy Code get every change from a private repository right away, and not only what was published.
 fn other_repo() -> Option<String> {
-    std::fs::read_to_string(repo_file()).ok().map(|t| t.trim().to_string()).filter(|t| is_repo(t))
+    chosen().and_then(|(r, on)| on.then_some(r))
+}
+/// That repository, and whether the versions come from there now. It is kept while they do not.
+fn chosen() -> Option<(String, bool)> {
+    source(&std::fs::read_to_string(repo_file()).ok()?).filter(|(r, _)| ours(r))
+}
+fn source(file: &str) -> Option<(String, bool)> {
+    let mut l = file.lines().map(str::trim);
+    Some((l.next()?.into(), l.next() != Some(PUBLIC)))
+}
+const PUBLIC: &str = "public";
+/// There is only this one, so nobody else has a choice here. Its name does not have to stand in a public file.
+fn ours(repo: &str) -> bool {
+    sum(&repo.to_ascii_lowercase()) == 0x87e2_bf29_38a8_a9f7
+}
+/// FNV-1a.
+fn sum(t: &str) -> u64 {
+    t.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+}
+/// Whether the versions come from there. Nothing for everyone else, who has no choice.
+pub fn internal() -> Option<bool> {
+    chosen().map(|(_, on)| on)
+}
+fn set_internal(on: bool) {
+    if let Some((r, _)) = chosen() {
+        config::write(&repo_file(), &if on { r } else { format!("{r}\n{PUBLIC}") });
+    }
 }
 fn repo_file() -> PathBuf {
     config::state().join("updates")
-}
-fn is_repo(t: &str) -> bool {
-    let word = |w: &str| !w.is_empty() && !w.starts_with(['-', '.']) && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    t.split_once('/').is_some_and(|(a, b)| word(a) && word(b))
 }
 /// What loads a file of the newest version to a place, "-" for the output. From another repository gh does it, since it is
 /// signed in.
@@ -123,7 +146,12 @@ pub fn watch(send: Send) {
         let (mut seen, mut before, mut said) = (None, None, None);
         let (mut here, mut there) = (false, false);
         let mut asked: Option<Instant> = None;
+        let mut from = other_repo();
         loop {
+            let place = other_repo();
+            if place != from {
+                (from, asked) = (place, None);
+            }
             let now = std::fs::metadata(program()).ok().map(|m| (m.len(), m.modified().ok()));
             // Not while it is still being written.
             if now.is_some() && now == before && now != seen {
@@ -156,6 +184,25 @@ pub fn prepare(news: News, send: Send) {
         send(Msg::Built(r));
     });
 }
+/// Changes between the versions of the other repository and the published ones, and gets the newest from there. It is
+/// loaded in any case: the program on the disk may be another one already than the one that runs.
+pub fn switch(on: bool, send: Send) {
+    std::thread::spawn(move || {
+        let before = internal();
+        set_internal(on);
+        let r = newest().ok_or_else(silent).and_then(|_| fetch(&|p| send(Msg::Building(p))));
+        if let (Err(_), Some(b)) = (&r, before) {
+            set_internal(b);
+        }
+        send(Msg::Built(r));
+    });
+}
+fn silent() -> String {
+    match other_repo() {
+        Some(r) => format!("gh is not signed in, or may not read {r}"),
+        None => "GitHub does not say which version is the newest".into(),
+    }
+}
 /// Gets the new version from GitHub and puts it in its place.
 fn fetch(tell: &dyn Fn(u8)) -> Result<(), String> {
     let r = build(tell).and_then(|_| works());
@@ -169,16 +216,16 @@ fn fetch(tell: &dyn Fn(u8)) -> Result<(), String> {
     r
 }
 
-/// `scode update`: the same without a window. With "from owner/name" or "stable" it first changes where the versions come
-/// from. Returns what the command ends with.
+/// `scode update`: the same without a window. For those who make it, "from owner/name" and "stable" first change where the
+/// versions come from. Returns what the command ends with.
 pub fn command(args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let place = match args[..] {
         [] => None,
-        ["stable"] => Some(""),
-        ["from", r] if is_repo(r) => Some(r),
+        ["stable"] => Some(None),
+        ["from", r] if ours(r) => Some(Some(r)),
         _ => {
-            eprintln!("scode: there are scode update, scode update from <owner/repository>, and scode update stable.");
+            eprintln!("scode: update stands alone, there is nothing to add to it.");
             return 2;
         }
     };
@@ -188,14 +235,19 @@ pub fn command(args: &[String]) -> i32 {
     let r = if prefix().is_none() {
         Err(format!("{} was not installed, so there is nothing to update", program().display()))
     } else {
-        if let Some(r) = place {
-            config::write(&repo_file(), r);
+        let before = std::fs::read_to_string(repo_file()).unwrap_or_default();
+        match place {
+            Some(Some(r)) => config::write(&repo_file(), r),
+            Some(None) => set_internal(false),
+            None => {}
         }
-        let silent = match other_repo() {
-            Some(r) => format!("{r} does not say which version is the newest. Is gh signed in, and may it read there? {} goes back", "scode update stable"),
-            None => "GitHub does not say which version is the newest".into(),
-        };
-        newest().ok_or(silent).and_then(|t| {
+        let silent = || silent() + if other_repo().is_some() { ". scode update stable goes back to the published versions" } else { "" };
+        let new = newest().ok_or_else(silent);
+        // Whoever may not read there gets no choice either.
+        if new.is_err() && place.is_some() {
+            config::write(&repo_file(), &before);
+        }
+        new.and_then(|t| {
             if !newer(&t) {
                 return Ok(format!("Synagy Code {MINE} is the newest version"));
             }
@@ -545,9 +597,15 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_has_an_owner_and_a_name() {
-        assert!(["sernoxxx/synagy-code", "A-b/c.d_e"].iter().all(|t| is_repo(t)));
-        assert!(["", "stable", "/", "a/", "/b", "a/b/c", "-R/x", "a/--x", "a/b c", "https://x/y", "../x"].iter().all(|t| !is_repo(t)));
+    fn only_those_who_make_it_have_a_choice() {
+        assert_eq!((sum(""), sum("a")), (0xcbf2_9ce4_8422_2325, 0xaf63_dc4c_8601_ec8c));
+        assert!(["", "a/b", REPO, "stable", "-R/x"].iter().all(|r| !ours(r)));
+    }
+
+    #[test]
+    fn the_other_repository_is_kept_while_the_published_versions_run() {
+        let is = |on| Some(("a/b".to_string(), on));
+        assert_eq!((source("a/b"), source("a/b\n"), source("a/b\npublic\n"), source("")), (is(true), is(true), is(false), None));
     }
 
     #[test]

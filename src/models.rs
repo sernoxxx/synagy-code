@@ -12,6 +12,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
@@ -75,7 +76,11 @@ pub fn load(lists: &Lists, agent: &'static str, send: &Send) {
             "claude" => claude(),
             "codex" => limits::ask_codex("model/list").map(|v| codex(&v)).unwrap_or_default(),
             "agy" => agy(&output("agy", &["--log-file", "/dev/null", "models"])),
-            "opencode" => opencode(&output("opencode", &["models", "--verbose"])),
+            "opencode" => {
+                let l = opencode(&output("opencode", &["models", "--verbose"]));
+                // Version 2 has only the names there. The rest comes from its own server.
+                if l.is_empty() { opencode_2(&serde_json::from_str(&output("opencode", &["api", "model.list"])).unwrap_or_default()) } else { l }
+            }
             _ => hermes(),
         };
         if !got.is_empty() {
@@ -151,6 +156,19 @@ fn opencode(t: &str) -> Vec<Model> {
     out
 }
 
+fn opencode_2(v: &Value) -> Vec<Model> {
+    let l = v["data"].as_array().map_or(&[][..], Vec::as_slice);
+    l.iter()
+        .filter(|m| m["enabled"] != false)
+        .filter_map(|m| {
+            let e: Vec<&str> = m["variants"].as_array().map_or(vec![], |v| v.iter().filter_map(|e| e["id"].as_str()).collect());
+            let mut m = model(m["id"].as_str()?, m["name"].as_str()?, m["providerID"].as_str()?, &e);
+            m.efforts.sort_by_key(|e| LEVELS.iter().position(|l| l == e).map_or(0, |n| n + 1));
+            Some(m)
+        })
+        .collect()
+}
+
 /// Hermes keeps a list for each provider, and says in its settings which one it uses.
 fn hermes() -> Vec<Model> {
     let dir = std::env::var_os("HERMES_HOME").map(PathBuf::from).unwrap_or_else(|| config::home().join(".hermes"));
@@ -177,12 +195,14 @@ pub fn watch(h: Host, agents: Agents, lists: Lists, send: Send) {
         let mut notes: HashMap<String, Notes> = HashMap::new();
         let mut records: HashMap<String, context::Codex> = HashMap::new();
         let mut fulls: HashMap<String, Full> = HashMap::new();
+        let mut talks: HashMap<String, PathBuf> = HashMap::new();
         loop {
             let list = agents.lock().unwrap().clone();
             last.retain(|id, _| list.iter().any(|a| a.0 == *id));
             notes.retain(|id, _| list.iter().any(|a| a.0 == *id));
             records.retain(|id, _| list.iter().any(|a| a.0 == *id));
             fulls.retain(|id, _| list.iter().any(|a| a.0 == *id));
+            talks.retain(|id, _| list.iter().any(|a| a.0 == *id));
             for (id, agent) in list {
                 let Some(agent) = known(&agent) else { continue };
                 load(&lists, agent, &send);
@@ -197,8 +217,14 @@ pub fn watch(h: Host, agents: Agents, lists: Lists, send: Send) {
                     let list = of(&lists, agent);
                     let t = if list.is_empty() { String::new() } else { screen(&h, &id) };
                     let own = if agent == "codex" { records.entry(id.clone()).or_default().look(|| context::record(&h.front(&id).unwrap_or_default())) } else { None };
-                    (on_screen(&t, &list), own.or_else(|| context::on_screen(&t)))
+                    (if agent == "opencode" { in_box(&t, &list) } else { on_screen(&t, &list) }, own.or_else(|| context::on_screen(&t)))
                 };
+                let talk = if agent == "claude" { notes.get(&id).and_then(|n| n.talk.clone()) } else { records.get(&id).and_then(|r| r.file.clone()) };
+                if let Some(t) = talk {
+                    if talks.insert(id.clone(), t.clone()).is_some_and(|old| old != t) {
+                        send(Msg::Anew(id.clone()));
+                    }
+                }
                 if fulls.get(&id) != full.as_ref() {
                     match full {
                         Some(f) => fulls.insert(id.clone(), f),
@@ -256,6 +282,12 @@ fn on_screen(t: &str, list: &[Model]) -> Option<Used> {
     })
 }
 
+/// OpenCode shows it in its input box: "┃  Build · Claude Sonnet 5.5 Anthropic · low". Elsewhere on its screen may stand the
+/// models of older answers, or its whole list.
+fn in_box(t: &str, list: &[Model]) -> Option<Used> {
+    on_screen(t.lines().rev().find(|l| l.trim_start().starts_with('┃') && l.contains(" · "))?, list)
+}
+
 /// What a command of Claude Code answers begins with this in the record.
 const SAID: &str = "<local-command-stdout>";
 
@@ -263,6 +295,8 @@ const SAID: &str = "<local-command-stdout>";
 #[derive(Default)]
 struct Notes {
     pid: Option<(i32, Instant)>,
+    /// The conversation that is open. Its record is only there once something was said.
+    talk: Option<PathBuf>,
     file: PathBuf,
     read: u64,
     model: String,
@@ -292,6 +326,7 @@ impl Notes {
         }
         let dir = claude_dir();
         let name = format!("{}.jsonl", conversation(self.pid?.0)?);
+        self.talk = Some(PathBuf::from(&name));
         if !self.file.ends_with(&name) {
             // A new conversation goes on with what was picked before.
             match std::fs::read_dir(dir.join("projects")).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.is_file()) {
@@ -488,25 +523,26 @@ fn by_hand(h: &Host, id: &str, m: &Model, effort: &str, whole: bool) -> Result<(
         }
         press(&["enter"])?;
         // It may ask for the effort next.
-        if wait(&|t| t.contains("Select variant") || (!t.contains("Select model") && on_screen(t, one).is_some())) {
+        if wait(&|t| t.contains("Select variant") || (!t.contains("Select model") && in_box(t, one).is_some())) {
             std::thread::sleep(Duration::from_millis(250));
             if screen(h, id).contains("Select variant") {
                 press(&["esc"])?;
             }
         }
-        if !wait(&|t| on_screen(t, one).is_some()) {
+        if !wait(&|t| in_box(t, one).is_some()) {
             return Err(miss());
         }
     }
     if effort.is_empty() || !m.efforts.iter().any(|e| e == effort) {
         return Ok(());
     }
-    let there = |t: &str| on_screen(t, one).is_some_and(|u| u.effort == effort);
+    let there = |t: &str| in_box(t, one).is_some_and(|u| u.effort == effort);
     for _ in 0..m.efforts.len() + 2 {
         if there(&screen(h, id)) {
             return Ok(());
         }
-        press(&["ctrl+t"])?;
+        // Ctrl T
+        put("\x14")?;
         std::thread::sleep(Duration::from_millis(250));
     }
     if there(&screen(h, id)) { Ok(()) } else { Err(miss()) }
@@ -514,10 +550,20 @@ fn by_hand(h: &Host, id: &str, m: &Model, effort: &str, whole: bool) -> Result<(
 
 /// How many rows below the first result of the open list this model stands.
 fn row_of(t: &str, m: &Model) -> Option<usize> {
-    let mut rows = t.lines().skip_while(|l| !l.contains("Select model")).skip(1).filter(|l| !l.trim_matches([' ', '┃', '│']).is_empty());
+    // What stands to the left and right of the list belongs to the conversation behind it.
+    let title = t.lines().find(|l| l.contains("Select model"))?;
+    let cols = |s: &str| s.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+    let from = cols(&title[..title.find("Select model")?]).saturating_sub(4);
+    let to = title.rfind("esc").map_or(usize::MAX, |i| cols(&title[..i]) + 6);
+    let inside = |l: &str| {
+        let mut x = 0;
+        l.chars().filter(|c| { let at = x; x += c.width().unwrap_or(0); (from..to).contains(&at) }).collect::<String>()
+    };
+    let all: Vec<String> = t.lines().skip_while(|l| !l.contains("Select model")).skip(1).map(inside).collect();
+    let mut rows = all.iter().map(String::as_str).filter(|l| !l.trim_matches([' ', '┃', '│']).is_empty());
     // The first one holds what was typed.
     rows.next().filter(|l| l.contains(m.name.as_str()))?;
-    let l: Vec<&str> = rows.take_while(|l| !l.contains("Connect provider")).collect();
+    let l: Vec<&str> = rows.take_while(|l| !l.contains("Connect provider") && !l.contains("Connect an integration")).collect();
     let is = |l: &str| l.find(m.name.as_str()).is_some_and(|i| (l[..i].ends_with("  ") || l[..i].ends_with("● ")) && (l[i + m.name.len()..].starts_with("  ") || l[i + m.name.len()..].is_empty()));
     let by = m.by.to_lowercase();
     l.iter().position(|l| is(l) && l.to_lowercase().split_whitespace().any(|w| w == by)).or_else(|| {
@@ -540,6 +586,8 @@ mod tests {
         assert_eq!(agy(t), [model("gemini-4-neon", "Gemini Neon", "", &["low", "high", "xhigh"]), model("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "", &[])]);
         let t = "opencode/a\n{\n  \"id\": \"a\",\n  \"providerID\": \"opencode\",\n  \"name\": \"A 1\",\n  \"variants\": {\"max\": {}, \"low\": {}}\n}\nopencode/b\n{\n  \"id\": \"b\", \"providerID\": \"opencode\", \"name\": \"B\"\n}\n";
         assert_eq!(opencode(t), [model("a", "A 1", "opencode", &["low", "max"]), model("b", "B", "opencode", &[])]);
+        let v = json!({"location": {}, "data": [{"id": "a", "name": "A 1", "providerID": "opencode", "enabled": true, "variants": [{"id": "max"}, {"id": "none"}, {"id": "low"}]}, {"id": "b", "name": "B", "providerID": "x", "enabled": false, "variants": []}]});
+        assert_eq!(opencode_2(&v), [model("a", "A 1", "opencode", &["none", "low", "max"])]);
         let l = json!({"providers": {"openrouter": {"models": [{"id": "openai/gpt-6-luna"}]}}});
         let h = hermes_list("x: 1\nmodel:\n  default: own/tiny\n  provider: openrouter\nagent:\n  provider: no\n", &l);
         assert_eq!(h.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["tiny", "gpt-6-luna"]);
@@ -555,6 +603,15 @@ mod tests {
         assert_eq!(see("┃  Build · Claude Sonnet 5.5 Anthropic · low\n╹▀▀▀\n  tab agents"), is("Claude Sonnet 5.5", "low"));
         assert_eq!(see("┃  Build · Claude Sonnet 5 Anthropic\n"), is("Claude Sonnet 5", ""));
         assert_eq!(see("Gemini Neon · low\n1\n2\n3\n4\n5\n6"), None);
+    }
+
+    #[test]
+    fn sees_what_opencode_uses_behind_its_list() {
+        let l = [model("a", "Big Pickle", "opencode", &[]), model("b", "Iceman Free", "opencode", &["low", "max"])];
+        let see = |t: &str| in_box(t, &l).map(|u| (u.model, u.effort));
+        let list = "   Select model      esc\n   Iceman Free      Free\n   Big Pickle       Free\n   ctrl+a\n";
+        assert_eq!(see(&format!("  ┃  Build · Iceman Free Personal / OpenCode · max\n  ╹▀▀▀\n{list}")), Some(("Iceman Free".into(), "max".into())));
+        assert_eq!(see(&format!("     Build · Iceman Free · 7.0s\n  ┃  Buil{list}")), None);
     }
 
     #[test]
@@ -605,9 +662,22 @@ mod tests {
 
     #[test]
     fn finds_the_row_in_opencode() {
-        let t = "   Select model          esc\n\n   Claude Sonnet 5       \n\n   Claude Sonnet 5.5              Anthropic\n ┃ Claude Sonnet 5.6    Other\n   Claude Sonnet 5                Other\n ● Claude Sonnet 5                Anthropic\n\n   Connect provider ctrl+a\n";
+        let t = "   Select model                                esc\n\n   Claude Sonnet 5       \n\n   Claude Sonnet 5.5              Anthropic\n ┃ Claude Sonnet 5.6    Other\n   Claude Sonnet 5                Other\n ● Claude Sonnet 5                Anthropic\n\n   Connect provider ctrl+a\n";
         assert_eq!(row_of(t, &model("x", "Claude Sonnet 5", "anthropic", &[])), Some(3));
         assert_eq!(row_of(t, &model("x", "Claude Sonnet 5", "nobody", &[])), None);
         assert_eq!(row_of(t, &model("x", "Claude Sonnet 5.5", "nobody", &[])), None);
+        // Version 2, with a conversation to both sides of the list.
+        let line = |l: &str, mid: &str, r: &str| format!("{l:10}    {mid:52}{r}\n");
+        let t = [
+            line("12. The", "Select model                               esc", "of the sea"),
+            line("goes on", "", "and on"),
+            line("13. The", "B 2", "ends"),
+            line("14. And", "", "another"),
+            line("so", "A B 2                           Personal / Own", "B 2"),
+            line("it", "B 2                             Personal / Own", "B 2"),
+            line("15. It", "Connect an integration    Usage", "ends"),
+        ]
+        .concat();
+        assert_eq!(row_of(&t, &model("x", "B 2", "own", &[])), Some(1));
     }
 }
