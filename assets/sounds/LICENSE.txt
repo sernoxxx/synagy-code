@@ -1,2 +1,2 @@
-Built from recordings by Kenney (www.kenney.nl): Impact Sounds, UI Audio and Casino Audio.
-Creative Commons Zero, http://creativecommons.org/publicdomain/zero/1.0/
+Made in code, without recordings, with earshot by Leon Lin (https://github.com/Leonxlnx/earshot), MIT License.
+Notes of its kalimba (pluck/kalimba_soft), and tap/soft, click/soft, toggle/micro and typing_key/light, put together for Synagy Code.
