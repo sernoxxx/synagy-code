@@ -61,8 +61,29 @@ const SCODE: &str = if cfg!(windows) { "scode.exe" } else { "scode" };
 const SYC: &str = if cfg!(windows) { "syc.exe" } else { "syc" };
 const TALK: &str = if cfg!(windows) { "synagy-talk.exe" } else { "synagy-talk" };
 
-fn latest(file: &str) -> String {
-    format!("https://github.com/{REPO}/releases/latest/download/{file}")
+/// Another repository that the versions come from, as owner/name. It may be a private one: those who build Synagy Code get
+/// every change from there right away, and not only what was published.
+fn other_repo() -> Option<String> {
+    std::fs::read_to_string(repo_file()).ok().map(|t| t.trim().to_string()).filter(|t| is_repo(t))
+}
+fn repo_file() -> PathBuf {
+    config::state().join("updates")
+}
+fn is_repo(t: &str) -> bool {
+    let word = |w: &str| !w.is_empty() && !w.starts_with(['-', '.']) && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    t.split_once('/').is_some_and(|(a, b)| word(a) && word(b))
+}
+/// What loads a file of the newest version to a place, "-" for the output. From another repository gh does it, since it is
+/// signed in.
+fn load_file(file: &str, to: &str, secs: u32) -> std::process::Command {
+    if let Some(r) = other_repo() {
+        let mut c = limits::program("gh");
+        c.args(["release", "download", "internal-build", "--clobber", "-R", &r, "-p", file, "-O", to]);
+        return c;
+    }
+    let mut c = curl(secs);
+    c.args(["-o", to]).arg(format!("https://github.com/{REPO}/releases/latest/download/{file}"));
+    c
 }
 fn curl(secs: u32) -> std::process::Command {
     let mut c = limits::program("curl");
@@ -70,21 +91,29 @@ fn curl(secs: u32) -> std::process::Command {
     c
 }
 
-pub const MINE: &str = env!("CARGO_PKG_VERSION");
+/// What is built on GitHub is told its version there.
+pub const MINE: &str = match option_env!("SCODE_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
-/// "0.4.0" as numbers.
+/// "0.4.0" as numbers. An internal version has a fourth one that counts the builds.
 fn version(t: &str) -> Option<Vec<u32>> {
     let v: Vec<u32> = t.trim().split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-    (v.len() == 3).then_some(v)
+    matches!(v.len(), 3 | 4).then_some(v)
 }
 /// The version on GitHub, if it says one.
 fn newest() -> Option<String> {
-    let mut c = curl(20);
-    c.arg(latest("version.txt"));
-    limits::run(c, "", 25).ok().map(|t| t.trim().to_string()).filter(|t| version(t).is_some())
+    let file = if other_repo().is_some() { format!("{}.version", PACKAGE?) } else { "version.txt".into() };
+    limits::run(load_file(&file, "-", 20), "", 25).ok().map(|t| t.trim().to_string()).filter(|t| version(t).is_some())
 }
 fn newer(t: &str) -> bool {
-    version(t) > version(MINE)
+    other(t, MINE, other_repo().is_some())
+}
+/// Whether this version shall take the place of the one that runs. From and to the internal ones, any other one does.
+fn other(t: &str, mine: &str, elsewhere: bool) -> bool {
+    let (t, mine) = (version(t), version(mine));
+    if elsewhere || mine.as_ref().is_some_and(|m| m.len() == 4) { t != mine } else { t > mine }
 }
 
 pub fn watch(send: Send) {
@@ -103,7 +132,7 @@ pub fn watch(send: Send) {
                 here = matches!((std::fs::read(program()), &mine), (Ok(a), Some(b)) if a != *b);
             }
             before = now;
-            if !here && prefix().is_some() && asked.is_none_or(|a| a.elapsed() > Duration::from_secs(1800)) {
+            if !here && prefix().is_some() && asked.is_none_or(|a| a.elapsed() > Duration::from_secs(if other_repo().is_some() { 300 } else { 1800 })) {
                 asked = Some(Instant::now());
                 there = newest().map_or(there, |t| newer(&t));
             }
@@ -140,15 +169,33 @@ fn fetch(tell: &dyn Fn(u8)) -> Result<(), String> {
     r
 }
 
-/// `scode update`: the same without a window. Returns what the command ends with.
-pub fn command() -> i32 {
+/// `scode update`: the same without a window. With "from owner/name" or "stable" it first changes where the versions come
+/// from. Returns what the command ends with.
+pub fn command(args: &[String]) -> i32 {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let place = match args[..] {
+        [] => None,
+        ["stable"] => Some(""),
+        ["from", r] if is_repo(r) => Some(r),
+        _ => {
+            eprintln!("scode: there are scode update, scode update from <owner/repository>, and scode update stable.");
+            return 2;
+        }
+    };
     tidy();
     // Read now, as long as its file is still the running program.
     own();
     let r = if prefix().is_none() {
         Err(format!("{} was not installed, so there is nothing to update", program().display()))
     } else {
-        newest().ok_or("GitHub does not say which version is the newest".to_string()).and_then(|t| {
+        if let Some(r) = place {
+            config::write(&repo_file(), r);
+        }
+        let silent = match other_repo() {
+            Some(r) => format!("{r} does not say which version is the newest. Is gh signed in, and may it read there? {} goes back", "scode update stable"),
+            None => "GitHub does not say which version is the newest".into(),
+        };
+        newest().ok_or(silent).and_then(|t| {
             if !newer(&t) {
                 return Ok(format!("Synagy Code {MINE} is the newest version"));
             }
@@ -245,10 +292,11 @@ fn build(tell: &dyn Fn(u8)) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let r = ready_made(&dir, to, tell).or_else(|e| {
         // The finished program does not run everywhere. Whoever has Rust can build it here.
-        if !cfg!(target_os = "linux") || config::find("cargo").is_none() {
+        if !cfg!(target_os = "linux") || other_repo().is_some() || config::find("cargo").is_none() {
             return Err(e);
         }
-        load(&dir).and_then(|_| install(&dir, to, tell))
+        let t = newest().ok_or(e)?;
+        load(&dir, &t).and_then(|_| install(&dir, to, &t, tell))
     });
     let _ = std::fs::remove_dir_all(&dir);
     r
@@ -260,7 +308,7 @@ fn ready_made(dir: &Path, to: &Path, tell: &dyn Fn(u8)) -> Result<(), String> {
     let says = |e: std::io::Error| e.to_string();
     let get = |file: &str, secs: u32| -> Result<PathBuf, String> {
         let p = dir.join(file);
-        let o = curl(secs).arg("-o").arg(&p).arg(latest(file)).stdin(Stdio::null()).output().map_err(|_| "curl is missing")?;
+        let o = load_file(file, &p.to_string_lossy(), secs).stdin(Stdio::null()).output().map_err(|_| if other_repo().is_some() { "gh is missing" } else { "curl is missing" })?;
         if o.status.success() { Ok(p) } else { Err(last(&String::from_utf8_lossy(&o.stderr))) }
     };
     tell(10);
@@ -298,7 +346,8 @@ fn ready_made(dir: &Path, to: &Path, tell: &dyn Fn(u8)) -> Result<(), String> {
         return Ok(());
     }
     starts(&new.join(SCODE)).map_err(|_| "The new version does not start here")?;
-    for f in [TALK, SYC, SCODE] {
+    // An older version may not have all of them.
+    for f in [TALK, SYC, SCODE].into_iter().filter(|f| new.join(f).exists()) {
         // First beside its place, since the cache may be on another disk.
         let (near, at) = (to.join("bin").join(f).with_extension("new"), to.join("bin").join(f));
         std::fs::copy(new.join(f), &near).and_then(|_| fits(&near)).and_then(|_| put(&near, &at)).map_err(says)?;
@@ -306,18 +355,18 @@ fn ready_made(dir: &Path, to: &Path, tell: &dyn Fn(u8)) -> Result<(), String> {
     Ok(())
 }
 
-fn load(dir: &Path) -> Result<(), String> {
+fn load(dir: &Path, version: &str) -> Result<(), String> {
     let step = |name: &str, args: &[&str]| -> Result<(), String> {
         let o = limits::program(name).current_dir(dir).args(args).stdin(Stdio::null()).output().map_err(|_| format!("{name} is missing"))?;
         if o.status.success() { Ok(()) } else { Err(last(&String::from_utf8_lossy(&o.stderr))) }
     };
-    step("curl", &["-fsSL", "--connect-timeout", "20", "-m", "300", "-o", "source.tar.gz", &format!("https://github.com/{REPO}/archive/refs/heads/main.tar.gz")])?;
+    step("curl", &["-fsSL", "--connect-timeout", "20", "-m", "300", "-o", "source.tar.gz", &format!("https://github.com/{REPO}/archive/refs/tags/v{version}.tar.gz")])?;
     step("tar", &["xzf", "source.tar.gz", "--strip-components=1"])
 }
 
-fn install(dir: &Path, to: &Path, tell: &dyn Fn(u8)) -> Result<(), String> {
+fn install(dir: &Path, to: &Path, version: &str, tell: &dyn Fn(u8)) -> Result<(), String> {
     // Gently, the agents need the processor too.
-    let mut c = os::command("sh").args(["-c", "exec nice sh install.sh 2>&1"]).current_dir(dir).env("PREFIX", to).env_remove("CARGO_TARGET_DIR").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let mut c = os::command("sh").args(["-c", "exec nice sh install.sh 2>&1"]).current_dir(dir).env("PREFIX", to).env("SCODE_VERSION", version).env_remove("CARGO_TARGET_DIR").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let (mut n, mut text) = (0, String::new());
     if let Some(o) = c.stdout.take() {
         for l in BufReader::new(o).lines().map_while(Result::ok) {
@@ -482,8 +531,23 @@ mod tests {
         assert!(version("0.10.0\n") > version("0.9.3"));
         assert!(version("1.0.0") > version("0.99.0"));
         assert_eq!(version("0.1.0"), Some(vec![0, 1, 0]));
-        assert!(["soon", "", "404: Not Found", "1.2"].iter().all(|t| version(t).is_none()));
-        assert!(version(env!("CARGO_PKG_VERSION")).is_some());
+        assert!(["soon", "", "404: Not Found", "1.2", "1.2.3.4.5"].iter().all(|t| version(t).is_none()));
+        assert!(version(MINE).is_some());
+    }
+
+    #[test]
+    fn the_team_gets_what_was_built_last_and_everyone_else_what_is_newer() {
+        assert!(other("0.5.3", "0.5.2", false) && !other("0.5.2", "0.5.2", false) && !other("0.5.1", "0.5.2", false));
+        // The one from the other repository may have a lower number than the published one, and still has more in it.
+        assert!(other("0.5.2.48", "0.5.3", true) && other("0.5.2.48", "0.5.2.47", true) && !other("0.5.2.48", "0.5.2.48", true));
+        // Back to the published ones.
+        assert!(other("0.5.2", "0.5.2.48", false));
+    }
+
+    #[test]
+    fn a_repository_has_an_owner_and_a_name() {
+        assert!(["sernoxxx/synagy-code", "A-b/c.d_e"].iter().all(|t| is_repo(t)));
+        assert!(["", "stable", "/", "a/", "/b", "a/b/c", "-R/x", "a/--x", "a/b c", "https://x/y", "../x"].iter().all(|t| !is_repo(t)));
     }
 
     #[test]

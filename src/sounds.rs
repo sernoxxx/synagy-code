@@ -30,7 +30,7 @@ pub enum Sound {
 pub const ALL: [(&str, T, bool, Sound); 11] = [
     ("done", T::sound_done, true, Sound::Done),
     ("asks", T::sound_asks, true, Sound::Asks),
-    ("sent", T::sound_sent, true, Sound::Sent),
+    ("sent", T::sound_sent, false, Sound::Sent),
     ("voice", T::sound_voice, true, Sound::MicOn),
     ("error", T::sound_error, true, Sound::Error),
     ("limit", T::sound_limit, true, Sound::Limit),
@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn only_the_needed_ones_are_on() {
         let mut c = Sounds::default();
-        assert_eq!(ALL.iter().filter(|s| on(&c, s.0)).count(), 6);
+        assert_eq!(ALL.iter().filter(|s| on(&c, s.0)).count(), 5);
         c.each.insert("typing".into(), true);
         c.each.insert("done".into(), false);
         assert!(on(&c, "typing") && !on(&c, "done") && !on(&c, "button"));
