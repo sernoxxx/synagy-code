@@ -1,4 +1,21 @@
+<!-- Write nothing in here: a change gets a file of its own in changes/, and comes in here with the next version. The window shows these lines after an update, in its own language. -->
+
 # Changelog
+
+## 0.5.4
+
+- The window speaks 31 languages, also those that run from right to left. It starts in the language of the computer. General in the settings has the list.
+- Speaking works in all of them. For languages that the local model does not know, such as Chinese, Japanese, Hindi, Arabic and Turkish, there is now another one to load.
+- You can choose the language you speak. Then nothing has to be guessed, neither on this computer nor by a service.
+- Quiet words are no longer lost, and a short pause no longer cuts a sentence in two.
+- The agent's own input box is gone from the window for good, also in OpenCode and Gemini. When you type `/`, the text field stays, and the agent's commands are listed above it.
+- The mode of the agent stands beside the model: Auto, Plan, Accept edits, Build. A click changes it.
+- OpenCode 2: the list of models no longer says "Loading" forever, and the effort can be changed.
+- Each timed limit bar now has a small mark showing how far the window has already run, so you can see at a glance whether you are ahead of or behind pace.
+- After an update a small window says what is new, right away or the next time you open Synagy Code. A click on the version at the bottom left of the settings shows it again.
+- When an agent begins a new conversation, for example with `/clear`, the pictures of the old one go away too. Until now they stayed beside the session.
+- Local voice input with Parakeet v3 writes along while you speak. It no longer stops after 10 minutes, the text is there right after you finish, and the model frees its memory when you do not need it.
+- The end of what you say is no longer cut off. A short dropout of the microphone no longer ends the recording.
 
 ## 0.5.3
 

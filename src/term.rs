@@ -259,72 +259,178 @@ impl Screen {
 
     /// The agent's own input box, if it is there.
     pub fn input_box(&self) -> Option<Input> {
-        let last = (0..self.rows).rev().find(|&r| self.row(r).iter().any(|c| c.c != ' '))?;
-        let low = last.saturating_sub(14);
-        let first = |r: usize| self.row(r).iter().find(|c| !c.c.is_whitespace()).map(|c| c.c);
-        // A pale hint is no text.
-        let empty = |r: usize, marks: &[char]| {
-            let row = self.row(r);
-            let Some(i) = row.iter().position(|c| marks.contains(&c.c)) else { return false };
-            row[i + 1..].iter().all(|c| matches!(c.c, ' ' | '\u{a0}' | '│' | '┃' | '█') || pale(c))
-        };
-        // Two rules with a prompt between them.
-        if let Some(b) = (low..=last).rev().find(|&r| rule(self.row(r))) {
-            if let Some(a) = (b.saturating_sub(TALL)..b).rev().find(|&r| rule(self.row(r))) {
-                if b - a > 1 && matches!(first(a + 1), Some('❯' | '>' | '›' | '│')) {
-                    let marks = ['❯', '>', '›'];
-                    let text = if b - a < 9 && empty(a + 1, &marks) { String::new() } else { self.typed(a + 1, b, &marks)? };
-                    return Some(Input { from: a, to: last + 1, text });
-                }
-            }
-        }
+        let last = (0..self.rows).rev().find(|&r| !self.blank(r))?;
         // A line that starts with a prompt, with a status line below.
-        if let Some(r) = (last.saturating_sub(5)..=last).rev().find(|&r| first(r) == Some('›')) {
+        let bare = || {
+            let r = (last.saturating_sub(5)..=last).rev().find(|&r| self.first(r) == Some('›'))?;
             let text = self.line(r);
             let numbered = text.trim_start_matches(['›', ' ']).starts_with(|c: char| c.is_ascii_digit());
-            if !numbered && empty(r, &['›']) {
-                let ruled = r > 0 && rule(self.row(r - 1));
-                return Some(Input { from: r - ruled as usize, to: last + 1, text: String::new() });
-            }
+            let ruled = r > 0 && rule(self.row(r - 1));
+            (!numbered && self.typed(r, r + 1, &['›'])?.is_empty()).then(|| Input { from: r - ruled as usize, low: r + 1, to: last + 1, text: String::new(), at: 0 })
+        };
+        self.ruled(last).or_else(|| self.tinted(last)).or_else(bare).or_else(|| self.barred(last))
+    }
+
+    /// A field of another colour with a prompt in it, as Codex has it where it knows the colour behind its text. Its
+    /// commands are listed above it, and what was said before looks the same, but the cursor is not in that.
+    fn tinted(&self, last: usize) -> Option<Input> {
+        let own = |r: usize| {
+            let row = self.row(r);
+            let wide = row.iter().rposition(|c| c.bg != DEFAULT || c.c != ' ')? + 1;
+            Some(row[0].bg).filter(|&bg| bg != DEFAULT && wide > 20 && row.iter().filter(|c| c.bg == bg).count() * 10 > wide * 9)
+        };
+        let b = (last.saturating_sub(5)..=last).rev().find(|&r| own(r).is_some())? + 1;
+        let bg = own(b - 1);
+        let a = (b.saturating_sub(TALL)..b).rev().take_while(|&r| own(r) == bg).last()?;
+        let r = (a..b).find(|&r| !self.blank(r) && self.first(r) == Some('›'))?;
+        let start = self.row(r).iter().position(|c| c.c == '›')? + 2;
+        let text = self.typed(r, b, &['›'])?;
+        let here = self.cursor_on && (r..b).contains(&self.cursor.1);
+        (text.is_empty() || here).then(|| Input { from: a, low: b, to: last.max(b - 1) + 1, at: self.caret(&text, r, b, start), text })
+    }
+
+    /// Two rules with a prompt between them.
+    fn ruled(&self, last: usize) -> Option<Input> {
+        const MARKS: [char; 3] = ['❯', '>', '›'];
+        let b = (0..=last).rev().find(|&r| edge(self.row(r), '▀'))?;
+        let a = (b.saturating_sub(TALL)..b).rev().find(|&r| edge(self.row(r), '▄'))?;
+        if b - a < 2 || !matches!(self.first(a + 1), Some('❯' | '>' | '›' | '│')) {
+            return None;
         }
-        // A bar on the left that ends in a corner.
-        if let Some(b) = (low..=last).rev().find(|&r| first(r) == Some('╹')) {
-            let mut a = b;
-            while a > 0 && first(a - 1) == Some('┃') {
-                a -= 1;
-            }
-            let quiet = |r: usize| self.row(r).iter().skip_while(|c| c.c != '┃').skip(1).all(|c| c.c == ' ' || pale(c));
-            if b > a + 1 && quiet(a) && quiet(a + 1) {
-                return Some(Input { from: a, to: last + 1, text: String::new() });
-            }
+        let start = self.row(a + 1).iter().position(|c| MARKS.contains(&c.c))? + 2;
+        let empty = b - a < 9 && self.joined(a + 1, a + 2, start, self.cols).is_empty();
+        let text = if empty { String::new() } else { self.typed(a + 1, b, &MARKS)? };
+        // Only a list of commands takes more room below it than a few lines about the state.
+        if last - b > 14 && !text.starts_with(['/', '@', '$', '#']) {
+            return None;
         }
-        None
+        // Gemini says between a rule and the box what it may do by itself.
+        let from = if a > 1 && !rule(self.row(a)) && rule(self.row(a - 2)) { a - 2 } else { a };
+        Some(Input { from, low: b + 1, to: last + 1, at: self.caret(&text, a + 1, b, start), text })
+    }
+
+    /// A bar on the left that ends in a corner, as OpenCode has it: some room, the text, some room, and a line with the
+    /// agent and its model.
+    fn barred(&self, last: usize) -> Option<Input> {
+        let b = (0..=last).rev().find(|&r| self.first(r) == Some('╹') && self.row(r).iter().any(|c| c.c == '▀'))?;
+        let x = self.row(b).iter().position(|c| c.c == '╹')?;
+        let wide = self.row(b)[x + 1..].iter().take_while(|c| c.c == '▀').count();
+        let own = self.row(b.checked_sub(1)?).get(x + 1)?.bg;
+        let mut a = b;
+        // The list of commands above it has a bar on both sides.
+        while a > 0 && self.first(a - 1) == Some('┃') && self.row(a - 1)[x].c == '┃' && self.row(a - 1)[x + 1].bg == own && !self.row(a - 1)[x + 1..].iter().any(|c| c.c == '┃') {
+            a -= 1;
+        }
+        // What lies over it is no text, and the keys are for that.
+        if b < a + 4 || (a..b).any(|r| self.row(r)[x + 1..x + 1 + wide].iter().any(|c| c.bg != own)) || self.covered() {
+            return None;
+        }
+        let text = self.joined(a + 1, b - 2, x + 3, x + 1 + wide);
+        Some(Input { from: a, low: last + 1, to: last + 1, at: self.caret(&text, a + 1, b - 2, x + 3), text })
+    }
+
+    /// Whether a window of OpenCode is open: a field of another colour, with a title and "esc" at its upper edge.
+    fn covered(&self) -> bool {
+        (1..self.rows.saturating_sub(1)).any(|r| {
+            let row = self.row(r);
+            let titled = |e: usize| {
+                let bg = row[e].bg;
+                let from = row[..e].iter().rposition(|c| c.bg != bg).map_or(0, |i| i + 1);
+                let to = row[e..].iter().position(|c| c.bg != bg).map_or(self.cols, |i| i + e);
+                let plain = |r: usize| self.row(r)[from..to].iter().all(|c| c.c == ' ' && c.bg == bg);
+                from > 0 && to < self.cols && to - from > 30 && row[from..e].iter().any(|c| c.c != ' ') && row[to - 1].c == ' ' && plain(r - 1) && plain(r + 1)
+            };
+            row.windows(5).enumerate().any(|(i, w)| w.iter().map(|c| c.c).eq(" esc ".chars()) && titled(i + 1))
+        })
+    }
+
+    pub fn blank(&self, r: usize) -> bool {
+        self.row(r).iter().all(|c| c.c == ' ')
+    }
+    fn first(&self, r: usize) -> Option<char> {
+        self.row(r).iter().find(|c| !c.c.is_whitespace()).map(|c| c.c)
     }
 
     /// What stands in an input box, with its folded lines joined. None if it is a list to choose from.
     fn typed(&self, from: usize, to: usize, marks: &[char]) -> Option<String> {
         let at = self.row(from).iter().position(|c| marks.contains(&c.c))? + 2;
+        let out = self.joined(from, to, at, self.cols);
+        let numbered = out.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(". ") && !out.starts_with('.');
+        (!numbered).then_some(out)
+    }
+    fn joined(&self, from: usize, to: usize, at: usize, right: usize) -> String {
         let line = |r: usize| {
-            let row = self.row(r);
-            // A hint behind the text is not part of it.
+            let row = &self.row(r)[..right.min(self.cols)];
+            // A hint, pale or behind the text, is not part of it.
             let end = row.iter().rposition(|c| !matches!(c.c, ' ' | '\u{a0}' | '│' | '┃' | '█') && !pale(c)).map_or(at, |i| i + 1).max(at.min(row.len()));
-            row.get(at..end).unwrap_or(&[]).iter().map(|c| c.c).collect::<String>()
+            row.get(at..end).unwrap_or(&[]).iter().filter(|c| c.at & TAIL == 0).map(|c| c.c).collect::<String>()
         };
         let mut out = line(from);
-        if out.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(". ") && !out.starts_with('.') {
-            return None;
-        }
         let mut len = out.chars().count();
         for r in from + 1..to {
             let next = line(r);
             // It was folded if its next word had no room any more.
             let word = next.split(' ').next().map_or(0, |w| w.chars().count());
-            let folded = word > 0 && len > 0 && at + len + word + 4 > self.cols;
+            let folded = word > 0 && len > 0 && at + len + word + 4 > right;
             out.push(if folded { ' ' } else { '\n' });
             out.push_str(&next);
             len = next.chars().count();
         }
-        Some(out.trim().into())
+        out.trim().into()
+    }
+    /// How many characters are before the caret, with the spaces behind the text. Some agents paint one of their own.
+    fn caret(&self, text: &str, from: usize, to: usize, start: usize) -> usize {
+        let own = (from..to).find_map(|r| self.row(r).iter().position(|c| c.at & INVERSE != 0).map(|x| (x, r)));
+        let all = text.chars().count();
+        match own.or(Some(self.cursor).filter(|c| self.cursor_on && (from..to).contains(&c.1))) {
+            Some((x, r)) if r == from && !text.contains('\n') => self.row(r)[start.min(self.cols)..x.clamp(start.min(self.cols), self.cols)].iter().filter(|c| c.at & TAIL == 0).count(),
+            _ => all,
+        }
+    }
+
+    /// The mode that an agent says it works in, beside its input box and in its own words.
+    pub fn mode(&self, agent: &str, b: &Input) -> Option<String> {
+        let below = (b.low..b.to).map(|r| self.line(r));
+        let word = match agent {
+            // "⏵⏵ auto mode on (shift+tab to cycle)"
+            "claude" => below.filter_map(|l| Some(l.trim().strip_prefix(['⏵', '⏸'])?.trim_start_matches('⏵').split(" on").next()?.to_string())).next()?,
+            // "Plan mode (shift+tab to cycle)", and nothing at all while it is not planning.
+            "codex" => if below.into_iter().any(|l| l.contains("Plan mode")) { "plan".into() } else { "default".into() },
+            // "plan · Gemini Neon · high" on the right, where a model begins with a capital letter.
+            "agy" => {
+                let l = below.filter(|l| l.contains(" · ")).last()?;
+                let first = l.rsplit("  ").next()?.split(" · ").next()?.trim().to_string();
+                if first.starts_with(char::is_lowercase) { first } else { "manual".into() }
+            }
+            // "plan Shift+Tab to manual", and only the second half while everything is asked for.
+            "gemini" => {
+                let l = (b.from..b.low).map(|r| self.line(r)).find(|l| l.contains("Shift+Tab to"))?;
+                let w = l.split("Shift+Tab to").next()?.trim().trim_start_matches("auto-").to_string();
+                if w.is_empty() { "manual".into() } else { w }
+            }
+            // "Build · Claude Sonnet 5.5 Anthropic · low"
+            "opencode" | "kilo" => {
+                let r = (b.from..b.to).find(|&r| self.first(r) == Some('╹'))?;
+                self.line(r - 1).trim_start_matches([' ', '┃']).split_once(" · ")?.0.to_string()
+            }
+            _ => return None,
+        };
+        let word = word.trim().trim_end_matches(" mode").replace('-', " ");
+        let mut c = word.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect())
+    }
+
+    /// The screen without the input box, while a command is typed there. What the agent lists for it stays. `known` is
+    /// what stood below the box before.
+    pub fn without(&self, b: &Input, known: &[String]) -> Screen {
+        let old = |r: usize| {
+            let l = self.line(r);
+            l.split_whitespace().all(|w| known.iter().any(|k| k.split_whitespace().any(|o| o == w)))
+        };
+        let keep = (0..b.from).chain((b.low..b.to).filter(|&r| !old(r)));
+        let mut out = Screen { cells: keep.flat_map(|r| self.row(r).to_vec()).collect(), cursor_on: false, ..self.clone() };
+        out.cells.resize(self.cells.len(), BLANK);
+        out
     }
 
     pub fn last_row(&self) -> usize {
@@ -339,8 +445,12 @@ const TALL: usize = 30;
 #[derive(Clone, PartialEq, Debug)]
 pub struct Input {
     pub from: usize,
+    /// Where the box itself ends. The rows from there on tell about the state, or list commands.
+    pub low: usize,
     pub to: usize,
     pub text: String,
+    /// The characters before the caret.
+    pub at: usize,
 }
 
 fn pale(c: &Cell) -> bool {
@@ -361,6 +471,12 @@ fn pale(c: &Cell) -> bool {
 fn rule(r: &[Cell]) -> bool {
     let bars = r.iter().filter(|c| matches!(c.c, '─' | '━' | '╌')).count();
     bars >= 8 && bars * 10 >= r.iter().filter(|c| c.c != ' ').count() * 6
+}
+
+/// The upper or lower edge of an input box: a rule, or half blocks.
+fn edge(r: &[Cell], half: char) -> bool {
+    let n = r.iter().filter(|c| c.c == half).count();
+    rule(r) || n > 20 && n * 10 > r.iter().filter(|c| c.c != ' ').count() * 9
 }
 
 /// The column from which a line is new: after the part it shares with the line that stood there before.
@@ -640,7 +756,7 @@ mod tests {
     fn finds_the_input_box_and_what_stands_in_it() {
         let rules = "────────────";
         let s = screen(20, &format!("● Done\n\n{rules}\n❯\u{a0}\n{rules}\n  status"));
-        assert_eq!(s.input_box(), Some(Input { from: 2, to: 6, text: String::new() }));
+        assert_eq!(s.input_box(), Some(Input { from: 2, low: 5, to: 6, text: String::new(), at: 0 }));
         let typed = |cols, mark: &str, text: &str| screen(cols, &format!("● Done\n\n{rules}\n{mark} {text}\n{rules}\n  status")).input_box().map(|b| (b.from, b.text));
         assert_eq!(typed(20, "❯", "hello"), Some((2, "hello".into())));
         assert_eq!(typed(40, "›", "hello\x1b[2m there"), Some((2, "hello".into())));
@@ -676,5 +792,92 @@ mod tests {
     fn folds_long_lines() {
         let s = small(&screen(60, "● one two three four five six seven"), 16, true);
         assert_eq!((s.line(0).as_str(), s.line(1).as_str()), ("● one two three", "  four five six"));
+    }
+
+    /// OpenCode with this text in its box, and something above it.
+    fn opencode(above: &str, text: &str) -> Screen {
+        let bar = |t: &str| format!("  \x1b[34m┃\x1b[39;48;5;236m  {t:32}\x1b[49m\n");
+        let box_ = [bar(""), bar(text), bar(""), bar("Build · Iceman Free Own · low")].concat();
+        screen(44, &format!("{above}{box_}  ╹{}\n  ~/app   ctrl+p commands", "▀".repeat(34)))
+    }
+
+    #[test]
+    fn finds_the_box_of_opencode() {
+        let find = |above: &str, text: &str| opencode(above, text).input_box().map(|b| (b.from, b.text, b.at));
+        assert_eq!(find("Done\n\n", ""), Some((2, String::new(), 0)));
+        assert_eq!(find("Done\n\n", "\x1b[2mAsk anything                    \x1b[22m"), Some((2, String::new(), 0)));
+        assert_eq!(find("Done\n\n", "/mod"), Some((2, "/mod".into(), 4)));
+        // Its commands stand right above the box, between two bars.
+        assert_eq!(find("Done\n  ┃ /models   Switch model       ┃\n", "/mod"), Some((2, "/mod".into(), 4)));
+        // On its first screen there is a lot of room below.
+        let mut s = opencode("", "");
+        s.cells.extend(vec![BLANK; 44 * 30]);
+        s.rows += 30;
+        assert_eq!(s.input_box().map(|b| b.from), Some(0));
+        // While a window of its own is open, the keys are for that.
+        let line = |t: &str| format!("    \x1b[48;5;234m  {t:32}\x1b[49m\n");
+        let list = [line(""), line("Select model               esc"), line(""), line("Iceman Free")].concat();
+        assert_eq!(find(&list, ""), None);
+    }
+
+    #[test]
+    fn finds_the_box_of_gemini_and_long_lists_of_commands() {
+        let rule = "─".repeat(30);
+        let s = screen(30, &format!("Hi\n{rule}\n plan   Shift+Tab to manual\n{}\n > \x1b[2mType here\x1b[22m\n{}\n /model\n Auto", "▄".repeat(30), "▀".repeat(30)));
+        let b = s.input_box().unwrap();
+        assert_eq!((b.from, b.low, b.to, b.text.as_str(), s.mode("gemini", &b)), (1, 6, 8, "", Some("Plan".into())));
+        // The text of a small session has more columns than the agent uses.
+        assert!(screen(90, &format!("Hi\n{}\n > \x1b[2mType here\x1b[22m\n{}\n Auto", "▄".repeat(30), "▀".repeat(30))).input_box().is_some());
+        let with = |text: &str| screen(30, &format!("Hi\n{rule}\n❯ {text}\n{rule}\n{}", "  /command\n".repeat(25))).input_box();
+        assert_eq!(with("/c").map(|b| (b.from, b.low, b.to)), Some((1, 4, 29)));
+        assert_eq!(with("said before"), None);
+    }
+
+    #[test]
+    fn finds_the_box_of_codex_by_its_colour() {
+        let on = |t: &str| format!("\x1b[48;2;30;30;30m{t:40}\x1b[49m\n");
+        let with = |text: &str, cursor: Option<(usize, usize)>| {
+            let mut s = screen(60, &format!("{}Fine\n› /model  choose\n{}{}{}  GPT-6.3 high · ~/app", on("› said before"), on(""), on(text), on("")));
+            (s.cursor, s.cursor_on) = (cursor.unwrap_or_default(), cursor.is_some());
+            s.input_box().map(|b| (b.from, b.low, b.to, b.text, b.at))
+        };
+        assert_eq!(with("› \x1b[2mAsk Codex to do anything\x1b[22m", None), Some((3, 6, 7, String::new(), 0)));
+        assert_eq!(with("› /mod", Some((6, 4))), Some((3, 6, 7, "/mod".into(), 4)));
+        // Something said before, or an answer to choose.
+        assert_eq!(with("› said before", None), None);
+        assert_eq!(with("› 1. Yes", Some((0, 4))), None);
+    }
+
+    #[test]
+    fn reads_the_mode_of_each_agent() {
+        let rule = "─".repeat(60);
+        let mode = |agent: &str, below: &str| {
+            let s = screen(60, &format!("Hi\n{rule}\n❯\n{rule}\n{below}"));
+            s.mode(agent, &s.input_box().unwrap())
+        };
+        assert_eq!(mode("claude", "  Opus 5.6\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents").as_deref(), Some("Auto"));
+        assert_eq!(mode("claude", "  ⏸ manual mode on").as_deref(), Some("Manual"));
+        assert_eq!(mode("claude", "  ⏵⏵ accept edits on (shift+tab to cycle)").as_deref(), Some("Accept edits"));
+        assert_eq!(mode("claude", "  ? for shortcuts"), None);
+        assert_eq!(mode("agy", "? for shortcuts      accept-edits · Gemini Neon · high").as_deref(), Some("Accept edits"));
+        assert_eq!(mode("agy", "? for shortcuts      Gemini Neon · high").as_deref(), Some("Manual"));
+        assert_eq!(mode("codex", "  GPT-6.3 high · ~/app\n  ? for shortcuts    Plan mode (shift+tab to cycle)").as_deref(), Some("Plan"));
+        assert_eq!(mode("codex", "  GPT-6.3 high · ~/app").as_deref(), Some("Default"));
+        assert_eq!(mode("hermes", "  ready"), None);
+        let s = opencode("", "");
+        assert_eq!(s.mode("opencode", &s.input_box().unwrap()).as_deref(), Some("Build"));
+    }
+
+    #[test]
+    fn a_command_leaves_the_box_but_not_its_list() {
+        let rule = "─".repeat(30);
+        let known = ["  ⏵⏵ auto mode on".to_string()];
+        let s = screen(30, &format!("Hi\n{rule}\n❯ /mo\n{rule}\n  /model\n  ⏵⏵ auto mode on"));
+        let k = s.without(&s.input_box().unwrap(), &known);
+        assert_eq!((k.line(0).as_str(), k.line(1).as_str(), k.last_row(), k.rows), ("Hi", "  /model", 2, s.rows));
+        // The space behind a command counts, although nobody sees it.
+        let mut s = screen(30, &format!("{rule}\n❯ /model \n{rule}"));
+        (s.cursor, s.cursor_on) = ((9, 1), true);
+        assert_eq!(s.input_box().map(|b| (b.text, b.at)), Some(("/model".into(), 7)));
     }
 }

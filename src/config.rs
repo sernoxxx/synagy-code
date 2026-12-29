@@ -220,7 +220,7 @@ pub struct Own {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// "en", or "de" for German.
+    /// The language of the window, "de" for German, see lang.rs. Empty: that of the computer.
     pub language: String,
     /// Strength of the light: 0 off, 0.55 calm, 1 strong.
     pub glow: f32,
@@ -242,6 +242,8 @@ pub struct Config {
     pub openrouter_model: String,
     /// Who writes down speech: "local", "openrouter", "openai", "groq", "deepgram", or "" for not chosen yet.
     pub voice: String,
+    /// The language that is spoken, like the one above. Empty: it is recognised.
+    pub spoken: String,
     /// The model of each provider, where it is not the standard one.
     pub voice_models: BTreeMap<String, String>,
     /// What this was called before there was one for each.
@@ -262,7 +264,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            language: "en".into(),
+            language: String::new(),
             glow: 1.0,
             words: true,
             text: 13.0,
@@ -274,6 +276,7 @@ impl Default for Config {
             pictures: "chatgpt".into(),
             openrouter_model: "google/gemini-nano-banana-3".into(),
             voice: String::new(),
+            spoken: String::new(),
             voice_models: BTreeMap::new(),
             openrouter_voice_model: String::new(),
             colors: Colors::default(),

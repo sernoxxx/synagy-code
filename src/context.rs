@@ -61,7 +61,7 @@ pub fn of_answer(usage: &Value) -> u64 {
 /// Codex keeps the record of its conversation open, and counts in it.
 #[derive(Default)]
 pub struct Codex {
-    file: Option<PathBuf>,
+    pub file: Option<PathBuf>,
     size: u64,
     last: Option<Full>,
 }

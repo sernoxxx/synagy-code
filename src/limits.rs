@@ -8,6 +8,7 @@
 
 use crate::config::{self, Config};
 use crate::host::{Msg, Send};
+use crate::lang::Lang;
 use crate::os;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -32,6 +33,20 @@ pub struct Bar {
     /// Percent used.
     pub used: u32,
     pub again: When,
+    /// Length of the reset window in seconds, when known.
+    pub window: Option<i64>,
+}
+
+impl Bar {
+    /// Where ideal linear usage stands in the current reset window (0.0 at start, 1.0 at reset).
+    pub fn pace(&self, now: i64) -> Option<f32> {
+        let window = self.window.filter(|&w| w > 0)?;
+        let left = self.again.left(now)?;
+        if left <= 0 || left > window + window / 10 {
+            return None;
+        }
+        Some(((window - left) as f32 / window as f32).clamp(0.0, 1.0))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -348,7 +363,26 @@ fn percent(v: f64) -> u32 {
     v.round().clamp(0.0, 999.0) as u32
 }
 fn bar(label: &str, used: f64, again: When) -> Bar {
-    Bar { label: label.into(), used: percent(used), again }
+    Bar { label: label.into(), used: percent(used), again, window: window_of(label) }
+}
+/// Length of a reset window in seconds, derived from a label such as "5h", "Week", "Month" or "2d".
+fn window_of(label: &str) -> Option<i64> {
+    let l = label.trim().to_lowercase();
+    match l.as_str() {
+        "week" | "woche" | "weekly" => return Some(7 * 86400),
+        "month" | "monat" | "monthly" => return Some(30 * 86400),
+        "day" | "tag" | "daily" => return Some(86400),
+        _ => {}
+    }
+    let mut chars = l.chars();
+    let unit = chars.next_back()?;
+    let n: i64 = chars.as_str().parse().ok().filter(|&n| n > 0)?;
+    match unit {
+        'd' => Some(n * 86400),
+        'h' => Some(n * 3600),
+        'm' => Some(n * 60),
+        _ => None,
+    }
 }
 /// "5h", "Week", or a number of days.
 fn span(minutes: i64) -> String {
@@ -366,14 +400,18 @@ fn claude(t: &str) -> Limit {
     for line in t.lines() {
         let Some((label, rest)) = line.split_once(':').filter(|l| l.0.starts_with("Current ")) else { continue };
         let Some(b) = sentence(rest) else { continue };
-        let label = match label {
-            "Current session" => "5h".to_string(),
-            "Current week (all models)" => "Week".to_string(),
+        let (label, window) = match label {
+            "Current session" => ("5h".to_string(), Some(5 * 3600)),
+            "Current week (all models)" => ("Week".to_string(), Some(7 * 86400)),
             // A limit for one model only matters once that model is used.
             _ if b.used == 0 => continue,
-            _ => label.rsplit_once('(').map_or(label, |p| p.1).trim_end_matches(')').to_string(),
+            _ => {
+                let name = label.rsplit_once('(').map_or(label, |p| p.1).trim_end_matches(')').to_string();
+                let window = if label.starts_with("Current week") { Some(7 * 86400) } else { window_of(&name) };
+                (name, window)
+            }
         };
-        l.bars.push(Bar { label, ..b });
+        l.bars.push(Bar { label, window, ..b });
     }
     l
 }
@@ -395,7 +433,8 @@ fn codex(v: &Value) -> Limit {
     let r = &v["rateLimits"];
     let bars = ["primary", "secondary"].iter().filter_map(|k| {
         let w = &r[*k];
-        Some(bar(&span(w["windowDurationMins"].as_i64()?), w["usedPercent"].as_f64()?, w["resetsAt"].as_i64().map_or(When::Unknown, When::At)))
+        let mins = w["windowDurationMins"].as_i64()?;
+        Some(Bar { window: Some(mins * 60), ..bar(&span(mins), w["usedPercent"].as_f64()?, w["resetsAt"].as_i64().map_or(When::Unknown, When::At)) })
     });
     Limit { bars: bars.collect(), ..Default::default() }
 }
@@ -429,13 +468,13 @@ fn zai(v: &Value) -> Limit {
         .iter()
         .filter_map(|l| {
             let n = l["number"].as_i64().unwrap_or(1);
-            let label = match l["unit"].as_i64() {
-                Some(3) => format!("{n}h"),
-                Some(5) => "Month".into(),
-                Some(6) => "Week".into(),
-                _ => String::new(),
+            let (label, window) = match l["unit"].as_i64() {
+                Some(3) => (format!("{n}h"), Some(n * 3600)),
+                Some(5) => ("Month".into(), Some(n * 30 * 86400)),
+                Some(6) => ("Week".into(), Some(n * 7 * 86400)),
+                _ => (String::new(), None),
             };
-            Some(bar(&label, l["percentage"].as_f64()?, again(l)))
+            Some(Bar { window, ..bar(&label, l["percentage"].as_f64()?, again(l)) })
         })
         .collect();
     bars.extend(of(&["TIME_LIMIT"]).iter().filter_map(|l| l["percentage"].as_f64().filter(|p| *p > 0.0).map(|p| bar("Tools", p, again(l)))));
@@ -484,7 +523,7 @@ fn own(name: &str, text: &str) -> Limit {
             Some(b) => {
                 let before = l.split('%').next().unwrap_or("");
                 let label = before.trim_end().rsplit_once([' ', ':']).map_or("", |p| p.0).trim().trim_end_matches(':');
-                lim.bars.push(Bar { label: label.into(), ..b });
+                lim.bars.push(Bar { label: label.into(), window: window_of(label), ..b });
             }
             None => parts(l, &mut lim),
         }
@@ -549,46 +588,103 @@ fn iso(v: &Value) -> When {
     read().map_or(When::Unknown, When::At)
 }
 
-/// "Dec 27, 2:40am (Europe/Berlin)" or "Jan 2, 2027, 1am", in the time of this computer.
+/// "Dec 27, 2:40am (Europe/Berlin)", "Jan 2, 2027, 1am" or "4:20am", in the time of this computer.
 fn date(t: &str, now: i64) -> When {
     let t = t.split('(').next().unwrap_or(t).trim();
-    let read = || {
-        let mut p = t.split([' ', ',']).filter(|w| !w.is_empty());
-        let m = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| p.clone().next().is_some_and(|w| w.to_lowercase().starts_with(m)))? as i64 + 1;
-        p.next();
-        let d: i64 = p.next()?.parse().ok()?;
-        let mut w = p.next()?;
-        let mut y = None;
-        if let Some(n) = w.parse::<i64>().ok().filter(|n| *n > 1970) {
-            (y, w) = (Some(n), p.next()?);
-        }
+    let clock = |w: &str| -> Option<(i64, i64)> {
         let w = w.to_lowercase();
-        let (clock, late) = (w.trim_end_matches(['a', 'p', 'm']), w.ends_with("pm"));
-        let (h, min) = clock.split_once(':').unwrap_or((clock, "0"));
+        let meridiem = w.ends_with("am") || w.ends_with("pm");
+        if !meridiem && !w.contains(':') {
+            return None;
+        }
+        let late = w.ends_with("pm");
+        let s = w.trim_end_matches(['a', 'p', 'm']);
+        let (h, min) = s.split_once(':').unwrap_or((s, "0"));
         let (h, min): (i64, i64) = (h.parse().ok()?, min.parse().ok()?);
-        let h = if w.ends_with('m') { h % 12 + if late { 12 } else { 0 } } else { h };
+        if !(0..=59).contains(&min) || (meridiem && !(1..=12).contains(&h)) || (!meridiem && !(0..=23).contains(&h)) {
+            return None;
+        }
+        let h = if meridiem { h % 12 + if late { 12 } else { 0 } } else { h };
+        Some((h, min))
+    };
+    let read = || {
         let zone = ZONE.load(Relaxed);
-        let at = |y: i64| days(y, m, d) * 86400 + h * 3600 + min * 60 - zone;
-        let here = year(now + zone);
-        // Without a year it is the next such day, so in December "Jan 2" belongs to the year after.
-        Some(y.map_or_else(|| if at(here) < now - 86400 { at(here + 1) } else { at(here) }, at))
+        let mut p = t.split([' ', ',']).filter(|w| !w.is_empty());
+        let first = p.next()?;
+        if let Some(m) = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| first.to_lowercase().starts_with(m)) {
+            let m = m as i64 + 1;
+            let d: i64 = p.next()?.parse().ok()?;
+            let mut w = p.next()?;
+            let mut y = None;
+            if let Some(n) = w.parse::<i64>().ok().filter(|n| *n > 1970) {
+                (y, w) = (Some(n), p.next()?);
+            }
+            let (h, min) = clock(w)?;
+            let at = |y: i64| days(y, m, d) * 86400 + h * 3600 + min * 60 - zone;
+            let here = year(now + zone);
+            // Without a year it is the next such day, so in December "Jan 2" belongs to the year after.
+            return Some(y.map_or_else(|| if at(here) < now - 86400 { at(here + 1) } else { at(here) }, at));
+        }
+        if p.next().is_none() {
+            let (h, min) = clock(first)?;
+            let day_start = (now + zone).div_euclid(86400) * 86400 - zone;
+            let at = day_start + h * 3600 + min * 60;
+            return Some(if at <= now { at + 86400 } else { at });
+        }
+        None
     };
     read().map_or_else(|| When::Text(t.into()), When::At)
 }
 
-/// In English and German, from the day on which 1970 began.
-const DAYS: [[&str; 7]; 2] = [["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"], ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"]];
+/// Parses a compact remaining duration such as "3h02", "45m" or "1h 30m" into seconds.
+fn duration(t: &str) -> Option<i64> {
+    let s = t.trim().to_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((h, m)) = s.split_once('h') {
+        if !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()) {
+            let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+            return Some(h * 3600 + m * 60);
+        }
+    }
+    let mut total = 0i64;
+    let mut any = false;
+    for part in s.split_whitespace() {
+        let mut chars = part.chars();
+        let unit = chars.next_back()?;
+        let n: i64 = chars.as_str().parse().ok()?;
+        total += match unit {
+            'd' => n * 86400,
+            'h' => n * 3600,
+            'm' => n * 60,
+            _ => return None,
+        };
+        any = true;
+    }
+    any.then_some(total)
+}
 
+/// In English and German, from the day on which 1970 began.
 impl When {
+    /// Seconds left until reset, when known.
+    pub fn left(&self, now: i64) -> Option<i64> {
+        match self {
+            When::Unknown => None,
+            When::At(at) => Some(at - now),
+            When::Text(t) => duration(t),
+        }
+    }
+
     /// "2h10" within a day, "Sat 01:00" after that.
-    pub fn show(&self, now: i64, german: bool) -> String {
+    pub fn show(&self, now: i64, l: Lang) -> String {
         let at = match self {
             When::Unknown => return String::new(),
             // A command of the user may name the day in another language than the window.
             When::Text(t) => {
                 let day = t.split_once(' ').and_then(|(d, rest)| {
-                    let i = DAYS.iter().flat_map(|l| l.iter().enumerate()).find(|(_, n)| **n == d)?.0;
-                    Some(format!("{} {rest}", DAYS[german as usize][i]))
+                    let i = Lang::all().find_map(|l| (0..7).find(|i| l.day(*i) == d))?;
+                    Some(format!("{} {rest}", l.day(i)))
                 });
                 return day.unwrap_or_else(|| t.clone());
             }
@@ -603,7 +699,7 @@ impl When {
         }
         // Rounded up to the minute, because some clocks say 00:59:59.
         let here = (at + 30).div_euclid(60) * 60 + ZONE.load(Relaxed);
-        format!("{} {:02}:{:02}", DAYS[german as usize][here.div_euclid(86400).rem_euclid(7) as usize], here.div_euclid(3600).rem_euclid(24), here.div_euclid(60).rem_euclid(60))
+        format!("{} {:02}:{:02}", l.day(here.div_euclid(86400).rem_euclid(7) as usize), here.div_euclid(3600).rem_euclid(24), here.div_euclid(60).rem_euclid(60))
     }
 }
 
@@ -620,8 +716,8 @@ mod tests {
         let l = parse("Claude 5h 17% (3h02) · Woche 16% (Sa 01:00)\nOpenRouter $18.82 · heute $0.10\nnothing here");
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].bars, [bar("5h", 17.0, text("3h02")), bar("Week", 16.0, text("Sa 01:00"))]);
-        assert_eq!((l[0].bars[1].again.show(0, false), l[0].bars[1].again.show(0, true)), ("Sat 01:00".into(), "Sa 01:00".into()));
-        assert_eq!((text("Sun 02:27").show(0, true), text("in 3 days").show(0, false)), ("So 02:27".into(), "in 3 days".into()));
+        assert_eq!((l[0].bars[1].again.show(0, Lang::En), l[0].bars[1].again.show(0, Lang::De)), ("Sat 01:00".into(), "Sa 01:00".into()));
+        assert_eq!((text("Sun 02:27").show(0, Lang::De), text("in 3 days").show(0, Lang::En)), ("So 02:27".into(), "in 3 days".into()));
         assert_eq!(l[1].money.as_deref(), Some("$18.82"));
     }
 
@@ -648,9 +744,9 @@ mod tests {
         assert_eq!(date("soon", now), text("soon"));
         assert_eq!(iso(&json!("2027-01-02T21:52:13Z")), When::At(days(2027, 1, 2) * 86400 + 21 * 3600 + 52 * 60 + 13));
         assert_eq!(iso(&json!("2027-01-02T01:00:00.5+01:00")), When::At(days(2027, 1, 2) * 86400));
-        assert_eq!(When::At(now + 7800).show(now, false), "2h10");
-        assert_eq!(When::At(days(2027, 1, 2) * 86400 - 1).show(now, true), "Sa 00:00");
-        assert_eq!(When::At(now - 5).show(now, false), "");
+        assert_eq!(When::At(now + 7800).show(now, Lang::En), "2h10");
+        assert_eq!(When::At(days(2027, 1, 2) * 86400 - 1).show(now, Lang::De), "Sa 00:00");
+        assert_eq!(When::At(now - 5).show(now, Lang::En), "");
     }
 
     #[test]
@@ -672,5 +768,42 @@ mod tests {
         let k = kimi(&json!({"usages": {"limit_5h": {"used_ratio": 0.25, "reset_time": "2027-01-02T00:00:00Z"}, "limit_7d": {"used_ratio": 0.5}}}));
         assert_eq!(k.bars, [bar("5h", 25.0, When::At(days(2027, 1, 2) * 86400)), bar("Week", 50.0, When::Unknown)]);
         assert_eq!(kimi(&json!({"usage": {"limit": "200", "remaining": "150"}})).bars, [bar("Week", 25.0, When::Unknown)]);
+    }
+
+    #[test]
+    fn pace_and_time_only_dates() {
+        let now = days(2026, 12, 29) * 86400 + 3600; // 01:00 UTC (ZONE=0 in tests)
+        // 3h21m left of 5h -> 1h39m elapsed -> 99/300 = 0.33
+        let b5 = bar("5h", 8.0, When::At(now + 3 * 3600 + 21 * 60));
+        assert!((b5.pace(now).unwrap() - 0.33).abs() < 0.001);
+
+        // 1.5 days left of 7 days -> 5.5/7 elapsed
+        let bw = bar("Week", 78.0, When::At(now + 36 * 3600));
+        assert!((bw.pace(now).unwrap() - (5.5 / 7.0)).abs() < 0.001);
+
+        // Model-specific Claude weekly bar keeps its 7-day window.
+        let c = claude("Current week (Sonnet): 15% used · resets Jan 2, 2027, 1am (Europe/Berlin)");
+        assert_eq!(c.bars.len(), 1);
+        assert_eq!(c.bars[0].label, "Sonnet");
+        assert_eq!(c.bars[0].window, Some(7 * 86400));
+        assert!(c.bars[0].pace(now).is_some());
+
+        // Compact text duration from custom limits_command works too.
+        let custom = parse("Claude 5h 17% (3h00) · Week 16% (Sa 01:00)");
+        assert!((custom[0].bars[0].pace(now).unwrap() - 0.4).abs() < 0.001);
+        assert_eq!(custom[0].bars[1].pace(now), None);
+
+        // Unknown window, unknown reset, expired reset, or mismatched reset yield None.
+        assert_eq!(bar("Free tier", 20.0, When::At(now + 3600)).pace(now), None);
+        assert_eq!(bar("5h", 20.0, When::Unknown).pace(now), None);
+        assert_eq!(bar("5h", 20.0, When::At(now - 10)).pace(now), None);
+        assert_eq!(bar("5h", 20.0, When::At(now + 48 * 3600)).pace(now), None);
+
+        // Slight clock rounding past window start clamps to 0.0.
+        assert_eq!(bar("5h", 0.0, When::At(now + 5 * 3600 + 45)).pace(now), Some(0.0));
+
+        // Time-only reset later today vs wrapped to tomorrow.
+        assert_eq!(date("4:20am (Europe/Berlin)", now), When::At(days(2026, 12, 29) * 86400 + 4 * 3600 + 20 * 60));
+        assert_eq!(date("0:30", now), When::At(days(2026, 12, 30) * 86400 + 30 * 60));
     }
 }

@@ -22,16 +22,18 @@
 | `src/notify.rs` | notifications of the desktop |
 | `src/os.rs` | what the systems do differently: folders, programs, shells |
 | `src/update.rs` | finds and gets a new version, and changes into it |
+| `src/changes.rs` | what is new after an update, read from `CHANGELOG.md` and [`changes`](../changes/README.md), and in the other languages from `assets/changes.toml` |
 | `src/check.rs` | the visual check: its page, and what it hands to an agent |
 | `src/measure.rs` | compares two pictures, finds what stands out in how a video moves |
 | `src/film.rs` | reads videos picture by picture, with ffmpeg |
 | `src/web.rs` | the browser behind the dopamine break: starts it, gets its pictures, passes on mouse and keys |
-| `src/voice.rs` | the microphone, the local speech model and the providers |
+| `src/voice.rs`, `src/sherpa.rs` | the microphone, the local streaming TEN VAD + Parakeet worker, other local models and the providers |
 | `src/boost.rs` | decides which messages are rewritten, and has it done |
 | `src/sounds.rs` | the sounds, and finding errors and limits on the screen |
-| `src/gfx.rs`, `src/text.rs` | the shader, glyphs and labels |
+| `src/gfx.rs`, `src/text.rs` | the shader, glyphs and labels, also in writing that runs from right to left |
+| `src/lang.rs`, `assets/lang` | every text of the window, in all its languages |
 
-`cargo test` runs the tests.
+`cargo test` runs the tests. `cargo test every_word -- --ignored` lists the texts that a language still lacks, also those of the newest changes; the window shows them in English until then.
 
 ## Releases
 

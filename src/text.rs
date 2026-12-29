@@ -1,11 +1,13 @@
 //! Fonts, glyphs and labels. Two fonts are built in, everything else comes from the system when it is needed.
 
 use crate::gfx::{Batch, Gfx, Rgba, ATLAS};
+use crate::lang::Lang;
+use harfrust::{Buffer, Direction, Language, ShaperFont};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use swash::scale::{image::Content, Render, ScaleContext, Source, StrikeWith};
-use swash::shape::ShapeContext;
+use swash::text::{ClusterBreak, Codepoint, Script};
 use swash::zeno::{Cap, Format, Join, Mask, Stroke, Transform, Vector};
 use swash::{CacheKey, FontRef};
 
@@ -43,6 +45,7 @@ type Bytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 struct Face {
     data: Bytes,
+    index: u32,
     offset: u32,
     key: CacheKey,
 }
@@ -51,7 +54,7 @@ impl Face {
     fn new(data: Bytes, index: usize) -> Option<Self> {
         let f = FontRef::from_index((*data).as_ref(), index)?;
         let (offset, key) = (f.offset, f.key);
-        Some(Self { data, offset, key })
+        Some(Self { data, index: index as u32, offset, key })
     }
     fn font(&self) -> FontRef<'_> {
         FontRef { data: (*self.data).as_ref(), offset: self.offset, key: self.key }
@@ -74,10 +77,56 @@ enum Key {
     Icon { path: *const u8, size: u16, line: u16 },
 }
 
-/// A shaped label: glyphs with their place, and the whole width.
+/// A shaped label: glyphs with their face and place, and the whole width.
 pub struct Label {
-    glyphs: Vec<(u16, u16, f32)>,
+    glyphs: Vec<(u16, u16, f32, f32)>,
     pub width: f32,
+    /// Only with writing from right to left: where the caret stands before each piece of the text.
+    stops: Vec<(usize, f32)>,
+}
+
+/// Fonts of the systems for writing that the built-in ones lack, the best first. Those of the language of the window go
+/// before them, since Chinese, Japanese and Korean share characters that each of them draws in its own way.
+const SANS: [&str; 34] = [
+    "Segoe UI Variable Text", "Segoe UI", ".SF NS", ".AppleSystemUIFont", "Helvetica Neue", "Inter", "Noto Sans", "Open Sans", "Roboto", "Ubuntu", "Cantarell", "Noto Sans Arabic", "Vazirmatn", "Geeza Pro", "Noto Sans Hebrew", "Arial Hebrew", "Noto Sans Devanagari", "Noto Sans Bengali",
+    "Nirmala UI", "Nirmala Text", "Kohinoor Devanagari", "Kohinoor Bangla", "Lohit Devanagari", "Lohit Bengali", "Noto Sans Thai", "Leelawadee UI", "Thonburi", "Loma", "DejaVu Sans", "Liberation Sans", "Arial", "FreeSans", "Noto Sans CJK SC", "Droid Sans Fallback",
+];
+fn sans_of(l: Lang) -> &'static [&'static str] {
+    match l.code() {
+        "zh-Hans" => &["Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei"],
+        "zh-Hant" => &["Microsoft JhengHei UI", "Microsoft JhengHei", "PingFang TC", "Heiti TC", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC", "WenQuanYi Zen Hei"],
+        "ja" => &["Yu Gothic UI", "Meiryo UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic", "IPAPGothic", "TakaoPGothic", "IPAGothic"],
+        "ko" => &["Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Noto Sans KR", "NanumGothic", "UnDotum"],
+        _ => &[],
+    }
+}
+
+/// Writing from right to left.
+pub fn leftward(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x590..=0x8FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
+}
+/// Writing whose characters change with their neighbours, so that only a whole line has the right places. That is all
+/// from Hebrew to Thai.
+fn woven(s: &str) -> bool {
+    leftward(s) || s.chars().any(|c| matches!(c as u32, 0x900..=0xEFF))
+}
+/// Characters of writing without spaces, where a line may end almost anywhere.
+fn solid(c: char) -> bool {
+    matches!(c as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
+}
+/// Whether a line may end between these two.
+pub fn may_break(a: char, b: char) -> bool {
+    let closes = |c| "、。，．・：；！？）］｝〉》」』】〕’”ー々ぁぃぅぇぉっゃゅょァィゥェォッャュョ,.:;!?)]}%…".contains(c);
+    let opens = |c| "（［｛〈《「『【〔‘“([{".contains(c);
+    a == ' ' && b != ' ' || (solid(a) || solid(b)) && !closes(b) && !opens(a) && b != ' '
+}
+/// One long piece that has to be cut somewhere.
+fn solid_run(s: &str) -> bool {
+    !s.trim_end().contains(' ')
+}
+/// Belongs to the character before it.
+fn clings(c: char) -> bool {
+    matches!(c.cluster_break(), ClusterBreak::EX | ClusterBreak::SM | ClusterBreak::ZWJ)
 }
 
 const MONO: u16 = 0;
@@ -89,17 +138,23 @@ pub struct Text {
     system: Arc<Mutex<Option<fontdb::Database>>>,
     seen_system: bool,
     scale: ScaleContext,
-    shape: ShapeContext,
+    /// The fonts once more, for putting letters together: by face and weight.
+    shapers: HashMap<(u16, u16), harfrust::Font>,
     glyphs: FastMap<Key, Option<Glyph>>,
     chars: FastMap<(char, bool), Option<(u16, u16)>>,
-    ui_chars: FastMap<char, (u16, u16)>,
+    ui_chars: FastMap<(char, bool), (u16, u16)>,
+    lang: Lang,
+    /// The fonts of the system for the window, normal and heavy: which ones, in order, and those that are loaded.
+    sans: [Vec<fontdb::ID>; 2],
+    loaded: HashMap<fontdb::ID, u16>,
     labels: HashMap<(String, u16, u16), Rc<Label>>,
     shelf: (i32, i32, i32),
     pub full: bool,
 }
 
 fn variations(face: u16, weight: u16) -> Vec<(&'static str, f32)> {
-    if face == UI || face == UI + 1 { vec![("wght", weight as f32), ("wdth", 104.0)] } else { vec![] }
+    // The terminal has no weight. A font that cannot change it does not mind.
+    if face >= UI && weight > 0 { vec![("wght", weight as f32), ("wdth", 104.0)] } else { vec![] }
 }
 
 impl Text {
@@ -122,10 +177,13 @@ impl Text {
             system,
             seen_system: false,
             scale: ScaleContext::new(),
-            shape: ShapeContext::new(),
+            shapers: HashMap::new(),
             glyphs: FastMap::default(),
             chars: FastMap::default(),
             ui_chars: FastMap::default(),
+            lang: Lang::En,
+            sans: [vec![], vec![]],
+            loaded: HashMap::new(),
             labels: HashMap::new(),
             shelf: (1, 1, 0),
             full: false,
@@ -168,6 +226,61 @@ impl Text {
         None
     }
 
+    /// Some characters look different from language to language.
+    pub fn speak(&mut self, l: Lang) {
+        if self.lang != l {
+            self.lang = l;
+            self.sans = [vec![], vec![]];
+            self.ui_chars.clear();
+            self.labels.clear();
+        }
+    }
+
+    /// Whether there is a font for all of it.
+    pub fn can(&mut self, s: &str) -> bool {
+        s.chars().all(|c| c == ' ' || clings(c) || self.ui_char(c, false).1 != 0)
+    }
+
+    /// Whether the system is known to have no font for it.
+    pub fn lacks(&mut self, s: &str) -> bool {
+        self.seen_system && !self.can(s)
+    }
+
+    /// Finds a font for the window, where the one of a terminal would look out of place.
+    fn sans_face(&mut self, c: char, heavy: bool) -> Option<(u16, u16)> {
+        let mut slot = self.system.lock().unwrap();
+        let db = slot.as_mut()?;
+        if self.sans[heavy as usize].is_empty() {
+            let liked: Vec<&str> = sans_of(self.lang).iter().chain(&SANS).copied().collect();
+            let want = if heavy { 650 } else { 400 };
+            let mut ids: Vec<_> = db
+                .faces()
+                .filter(|f| f.style == fontdb::Style::Normal && f.stretch == fontdb::Stretch::Normal)
+                .map(|f| {
+                    let known = liked.iter().position(|l| f.families.iter().any(|n| n.0 == *l));
+                    let sans = f.families.iter().any(|n| n.0.contains("Sans") || n.0.contains("Gothic"));
+                    (known.unwrap_or(liked.len() + if f.monospaced { 2 } else { !sans as usize }), f.weight.0.abs_diff(want), f.id)
+                })
+                .collect();
+            ids.sort_by_key(|i| (i.0, i.1));
+            self.sans[heavy as usize] = ids.into_iter().map(|i| i.2).collect();
+        }
+        for &id in &self.sans[heavy as usize] {
+            let hit = db.with_face_data(id, |d, i| FontRef::from_index(d, i as usize).map_or(0, |f| f.charmap().map(c))).unwrap_or(0);
+            if hit == 0 {
+                continue;
+            }
+            if let Some(f) = self.loaded.get(&id) {
+                return Some((*f, hit));
+            }
+            let (data, index) = unsafe { db.make_shared_face_data(id) }?;
+            self.faces.push(Face::new(data, index as usize)?);
+            self.loaded.insert(id, self.faces.len() as u16 - 1);
+            return Some((self.faces.len() as u16 - 1, hit));
+        }
+        None
+    }
+
     /// Call once a frame: characters that had no font are looked up again when the system fonts are known.
     pub fn tick(&mut self) -> bool {
         if !self.seen_system && self.system.lock().unwrap().is_some() {
@@ -200,22 +313,18 @@ impl Text {
         v
     }
 
-    fn ui_char(&mut self, c: char) -> (u16, u16) {
-        if let Some(v) = self.ui_chars.get(&c) {
+    fn ui_char(&mut self, c: char, heavy: bool) -> (u16, u16) {
+        if let Some(v) = self.ui_chars.get(&(c, heavy)) {
             return *v;
         }
-        let mut v = (UI, 0);
-        for f in [UI, UI + 1, MONO] {
-            let g = self.faces[f as usize].font().charmap().map(c);
-            if g != 0 {
-                v = (f, g);
-                break;
-            }
+        let of = |t: &Self, l: &[u16]| l.iter().map(|&f| (f, t.faces[f as usize].font().charmap().map(c))).find(|v| v.1 != 0);
+        let writing = matches!(c as u32, 0x370..=0x1FFF | 0x2E80..=0x1EFFF | 0x20000..=0x3FFFF);
+        let mut v = of(self, &[UI, UI + 1]);
+        if v.is_none() && writing {
+            v = self.sans_face(c, heavy);
         }
-        if v.1 == 0 {
-            v = self.system_face(c).unwrap_or((UI, 0));
-        }
-        self.ui_chars.insert(c, v);
+        let v = v.or_else(|| of(self, &[MONO])).or_else(|| self.system_face(c)).unwrap_or((UI, 0));
+        self.ui_chars.insert((c, heavy), v);
         v
     }
 
@@ -306,28 +415,119 @@ impl Text {
         if let Some(l) = self.labels.get(&key) {
             return l.clone();
         }
-        let mut runs: Vec<(u16, String)> = vec![];
-        for c in s.chars().filter(|c| !c.is_control()) {
-            let f = if c == ' ' { runs.last().map_or(UI, |r| r.0) } else { self.ui_char(c).0 };
-            match runs.last_mut() {
-                Some(r) if r.0 == f => r.1.push(c),
-                _ => runs.push((f, c.to_string())),
-            }
-        }
-        let (mut glyphs, mut x) = (vec![], 0.0);
-        for (f, run) in runs {
-            let mut sh = self.shape.builder(self.faces[f as usize].font()).size(q as f32 / 8.0).variations(variations(f, weight).iter().copied()).build();
-            sh.add_str(&run);
-            sh.shape_with(|c| {
-                for g in c.glyphs {
-                    glyphs.push((f, g.id, x + g.x));
-                    x += g.advance;
+        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+        let mut l = Label { glyphs: vec![], width: 0.0, stops: vec![] };
+        if leftward(&clean) {
+            let info = unicode_bidi::BidiInfo::new(&clean, None);
+            for p in &info.paragraphs {
+                let (levels, runs) = info.visual_runs(p, p.range.clone());
+                for r in runs {
+                    let back = levels[r.start].is_rtl();
+                    self.shape(&mut l, &clean, r, back, q, weight);
                 }
-            });
+            }
+            // After the last character: the side of it that the writing runs to.
+            if let Some(back) = info.levels.last().map(|l| l.is_rtl()) {
+                let last = l.stops.iter().max_by_key(|s| s.0).copied().unwrap_or_default();
+                let edges = l.stops.iter().map(|s| s.1).chain([0.0, l.width]);
+                let x = if back { edges.filter(|x| *x < last.1).fold(0.0, f32::max) } else { edges.filter(|x| *x > last.1).fold(l.width, f32::min) };
+                l.stops.push((clean.len(), x));
+            }
+        } else {
+            self.shape(&mut l, &clean, 0..clean.len(), false, q, weight);
+            l.stops.push((clean.len(), l.width));
         }
-        let l = Rc::new(Label { glyphs, width: x });
+        let l = Rc::new(l);
         self.labels.insert(key, l.clone());
         l
+    }
+
+    fn shaper(&mut self, face: u16, weight: u16) -> Option<harfrust::Font> {
+        if let Some(f) = self.shapers.get(&(face, weight)) {
+            return Some(f.clone());
+        }
+        let Face { data, index, .. } = &self.faces[face as usize];
+        let f = harfrust::Font::new(data.clone(), *index)?.instance_builder().variations(variations(face, weight)).build();
+        self.shapers.insert((face, weight), f.clone());
+        Some(f)
+    }
+
+    /// Adds a piece of text that runs in one direction, font by font.
+    fn shape(&mut self, l: &mut Label, s: &str, range: std::ops::Range<usize>, back: bool, q: u16, weight: u16) {
+        let mut runs: Vec<(u16, Script, std::ops::Range<usize>)> = vec![];
+        for (i, c) in s[range.clone()].char_indices() {
+            let (at, end) = (range.start + i, range.start + i + c.len_utf8());
+            let last = runs.last().map(|r| r.0);
+            let f = match last {
+                Some(f) if c == ' ' || clings(c) && self.faces[f as usize].font().charmap().map(c) != 0 => f,
+                _ => self.ui_char(c, weight >= 600).0,
+            };
+            // A space or a comma belongs to the writing around it.
+            let script = match c.script() {
+                Script::Common | Script::Inherited | Script::Unknown => None,
+                s => Some(s),
+            };
+            match runs.last_mut() {
+                Some(r) if r.0 == f && (script.is_none() || r.1 == Script::Common || script == Some(r.1)) => {
+                    r.2.end = end;
+                    r.1 = script.unwrap_or(r.1);
+                }
+                _ => runs.push((f, script.unwrap_or(Script::Common), at..end)),
+            }
+        }
+        if back {
+            runs.reverse();
+        }
+        for (f, _, r) in runs {
+            let dir = if back { Direction::RightToLeft } else { Direction::LeftToRight };
+            let Some(font) = self.shaper(f, weight) else { continue };
+            let k = q as f32 / 8.0 / font.units_per_em().max(1) as f32;
+            let mut out = Buffer::new();
+            out.push_str(&s[r.clone()]);
+            out.set_direction(dir);
+            out.set_language(Language::new(self.lang.code()));
+            // Finds the script.
+            out.guess_segment_properties();
+            if harfrust::shape(&ShaperFont::new(&font), &mut out, Default::default()).is_err() {
+                continue;
+            }
+            // Glyphs of one cluster belong together, and the caret only stands between clusters.
+            let glyphs: Vec<_> = out.glyph_infos().iter().zip(out.glyph_positions()).collect();
+            for piece in glyphs.chunk_by(|a, b| a.0.cluster == b.0.cluster) {
+                let from = l.width;
+                for (g, p) in piece {
+                    l.glyphs.push((f, g.glyph_id as u16, l.width + p.x_offset as f32 * k, p.y_offset as f32 * k));
+                    l.width += p.x_advance as f32 * k;
+                }
+                l.stops.push((r.start + piece[0].0.cluster as usize, if back { l.width } else { from }));
+            }
+        }
+    }
+
+    /// Where the caret stands before the byte `at` of a line, in logical pixels.
+    pub fn caret(&mut self, b: &Batch, s: &str, at: usize, size: f32, weight: u16) -> f32 {
+        if !woven(s) {
+            return self.width(b, &s[..at], size, weight);
+        }
+        let l = self.label(s, size * b.s, weight);
+        l.stops.iter().filter(|p| p.0 <= at).max_by_key(|p| p.0).map_or(0.0, |p| p.1) / b.s
+    }
+
+    /// The byte of a line whose caret is the nearest to `x`.
+    pub fn nearest(&mut self, b: &Batch, s: &str, x: f32, size: f32, weight: u16) -> usize {
+        if woven(s) {
+            let l = self.label(s, size * b.s, weight);
+            return l.stops.iter().min_by(|p, q| (p.1 / b.s - x).abs().total_cmp(&(q.1 / b.s - x).abs())).map_or(0, |p| p.0);
+        }
+        let mut left = 0.0;
+        for (i, c) in s.char_indices() {
+            let w = self.advance(b, c, size, weight);
+            if x < left + w / 2.0 {
+                return i;
+            }
+            left += w;
+        }
+        s.len()
     }
 
     /// Width of a label in logical pixels.
@@ -348,12 +548,12 @@ impl Text {
         let l = self.label(s, px, weight);
         let base = (cy * b.s + px * 0.345).round();
         let q = (px * 8.0).round() as u16;
-        for &(face, id, gx) in &l.glyphs {
+        for &(face, id, gx, gy) in &l.glyphs {
             let at = x * b.s + gx;
             let sub = ((at.fract() + 1.0).fract() * 4.0) as u8;
             if let Some(g) = self.glyph(gfx, Key::Glyph { face, id, size: q, weight, blur: 0, sub }) {
                 let k = if g.colored { px / g.h } else { 1.0 };
-                b.glyph([at.floor() + g.left * k, base - g.top * k, g.w * k, g.h * k], g.uv, color, g.colored);
+                b.glyph([at.floor() + g.left * k, base - g.top * k - gy.round(), g.w * k, g.h * k], g.uv, color, g.colored);
             }
         }
         l.width / b.s
@@ -375,17 +575,36 @@ impl Text {
     }
 
     pub fn wrap(&mut self, b: &Batch, s: &str, max: f32, size: f32, weight: u16) -> Vec<String> {
-        let (mut out, mut line) = (vec![], String::new());
-        for w in s.split_whitespace() {
-            let t = if line.is_empty() { w.to_string() } else { format!("{line} {w}") };
-            if !line.is_empty() && self.width(b, &t, size, weight) > max {
-                out.push(std::mem::replace(&mut line, w.to_string()));
-            } else {
-                line = t;
+        let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (mut out, mut line, mut last) = (vec![], String::new(), ' ');
+        // The end of the last piece that still fits.
+        let mut fits = 0;
+        for c in clean.chars().chain(['\n']) {
+            let end = c == '\n';
+            if !line.is_empty() && (end || may_break(last, c)) {
+                if self.width(b, line.trim_end(), size, weight) > max && fits > 0 {
+                    let rest = line.split_off(fits);
+                    out.push(std::mem::replace(&mut line, rest).trim_end().to_string());
+                }
+                // Thai has no spaces between words, and a path has none at all.
+                while solid_run(&line) && self.width(b, line.trim_end(), size, weight) > max {
+                    let l = line.clone();
+                    let cut = l.char_indices().skip(1).filter(|(_, c)| !clings(*c)).map(|i| i.0).take_while(|i| self.width(b, &l[..*i], size, weight) <= max).last().unwrap_or(0);
+                    if cut == 0 {
+                        break;
+                    }
+                    let rest = line.split_off(cut);
+                    out.push(std::mem::replace(&mut line, rest));
+                }
+                fits = line.len();
+            }
+            if !end {
+                line.push(c);
+                last = c;
             }
         }
-        if !line.is_empty() {
-            out.push(line);
+        if !line.trim().is_empty() {
+            out.push(line.trim_end().to_string());
         }
         out
     }
@@ -444,4 +663,59 @@ fn soften(d: &[u8], w: usize, h: usize, r: usize) -> (Vec<u8>, usize, usize) {
         }
     }
     (a.iter().map(|v| (v * 1.6).min(255.0) as u8).collect(), w2, h2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_end_where_the_writing_allows_it() {
+        let breaks = |s: &str| s.chars().zip(s.chars().skip(1)).map(|(a, b)| may_break(a, b)).collect::<Vec<_>>();
+        assert_eq!(breaks("a bc"), [false, true, false]);
+        // No line begins with a full stop or ends with an opening bracket.
+        assert_eq!(breaks("保存。「次"), [true, false, true, false]);
+        assert_eq!(breaks("한국 어"), [false, false, true]);
+    }
+
+    #[test]
+    fn everything_fits_into_the_width_and_nothing_is_lost() {
+        let (mut t, b) = (Text::new(), Batch::new());
+        for s in ["Der Agent fragt etwas und wartet auf dich", "エージェントが質問しています。返事を待っています。", "เอเจนต์กำลังรอคำตอบจากคุณอยู่ตอนนี้", "الوكيل يسأل شيئًا وينتظر إجابتك", "/home/someone/a/path/that/has/no/spaces/at/all/and/goes/on"] {
+            let lines = t.wrap(&b, s, 90.0, 14.0, 400);
+            assert!(lines.len() > 1 && lines.iter().all(|l| t.width(&b, l, 14.0, 400) <= 90.0), "{lines:?}");
+            let bare = |s: &str| s.chars().filter(|c| *c != ' ').collect::<String>();
+            assert_eq!(bare(&lines.concat()), bare(s));
+        }
+    }
+
+    /// Every text of the window in every language, one after the other as in the window. The library before this one
+    /// crashed on some words.
+    #[test]
+    fn every_text_can_be_put_together() {
+        let (mut t, b) = (Text::new(), Batch::new());
+        while !t.tick() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for l in Lang::all() {
+            t.speak(l);
+            for s in l.words() {
+                assert!(s.is_empty() || t.width(&b, s, 14.0, 400) > 0.0, "{} {s}", l.code());
+            }
+        }
+    }
+
+    #[test]
+    fn the_caret_runs_with_the_writing() {
+        let (mut t, b) = (Text::new(), Batch::new());
+        let (ar, th) = ("مرحبا", "ที่นี่");
+        assert!(t.caret(&b, ar, 0, 14.0, 400) > t.caret(&b, ar, ar.len(), 14.0, 400));
+        assert_eq!((t.nearest(&b, ar, 1000.0, 14.0, 400), t.nearest(&b, ar, -1.0, 14.0, 400)), (0, ar.len()));
+        assert!(t.caret(&b, th, 0, 14.0, 400) == 0.0 && t.caret(&b, th, th.len(), 14.0, 400) > 0.0);
+        assert_eq!(t.nearest(&b, th, 1000.0, 14.0, 400), th.len());
+        // Latin inside of Hebrew keeps its own direction.
+        let mixed = "שלום ab";
+        let at = |t: &mut Text, w: &str| t.caret(&b, mixed, mixed.find(w).unwrap(), 14.0, 400);
+        assert!(at(&mut t, "b") > at(&mut t, "a"));
+    }
 }
