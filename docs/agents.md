@@ -18,6 +18,8 @@ What you pick last is what new sessions start with, for each agent by itself. It
 
 Beside the model stands the mode the agent works in, in its own words: Auto, Plan, Accept edits, or the agent of OpenCode. A click or `Shift` `Tab` goes on to the next one. It is read from the line below the agent's own input box, which stays out of sight. Claude Code, Codex, Antigravity, Gemini, OpenCode and Kilo Code show one.
 
+![A command of OpenCode in the text field, its list above, and the mode beside the model](mode.webp)
+
 ## Context
 
 The ring in the head of a session shows how full its context is, for Claude Code and Codex. It turns red at 80 %. Rest the mouse on it for the number of tokens. The number comes from the files these agents write themselves, so nothing is asked and nothing is paid.
