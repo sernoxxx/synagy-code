@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Each timed limit bar now has a small mark showing how far the window has already run, so you can see at a glance whether you are ahead of or behind pace.
 - `synagy-talk`: the agents talk to each other. `who` lists them, `send` gives one a message with the address for an answer, `read` shows the end of its terminal. `scode talk` does the same.
 
 ## 0.5.2
