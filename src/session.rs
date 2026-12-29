@@ -64,6 +64,8 @@ pub struct Session {
     pub doing: Option<(String, String)>,
     pub question: Option<term::Question>,
     pub shots: Vec<Shot>,
+    /// When another conversation began here.
+    pub anew: f64,
     /// Commands of the agent that have not ended yet, and how far their line is there.
     pub runs: Vec<Run>,
     pub runs_o: Spring,
@@ -83,9 +85,16 @@ pub struct Session {
     /// Claude Code asks that while it still works.
     pub switch: bool,
     pub direct: bool,
-    /// The user began with "/": the agent's own box is shown with its suggestions until it is empty again.
+    /// The user began with "/": the keys go to the agent, which lists its commands, until its box is empty again.
     /// 1 while the command is being typed, 2 after Enter.
     pub slash: u8,
+    /// Meanwhile our text field shows what stands in the agent's box, and this is the screen without that box. None
+    /// when the agent has put something else in its place.
+    pub cut: Option<Screen>,
+    /// The mode the agent says it works in.
+    pub mode: Option<String>,
+    /// What stood below its box when that was last empty.
+    pub foot: Vec<String>,
     pub draft: String,
     pub boosted: Option<Boosted>,
     /// An error or a reached limit at the end of its text, and whether that is new. None before the first look.
@@ -142,6 +151,9 @@ pub fn without_notes(text: &str) -> String {
     out + rest
 }
 
+/// How long the screen may take to show the new conversation, in seconds.
+const ANEW: f64 = 3.0;
+
 impl Session {
     pub fn new(pane: Pane) -> Self {
         let mut s = Self {
@@ -168,6 +180,7 @@ impl Session {
             doing: None,
             question: None,
             shots: vec![],
+            anew: f64::MIN,
             runs: vec![],
             runs_o: Spring::unit(0.0, 190.0, 1.0),
             used: None,
@@ -180,6 +193,9 @@ impl Session {
             switch: false,
             direct: false,
             slash: 0,
+            cut: None,
+            mode: None,
+            foot: vec![],
             draft: String::new(),
             boosted: None,
             trouble: None,
@@ -221,6 +237,9 @@ impl Session {
         self.name = if p.id == crate::web::ID { p.title.clone() } else if p.agent.is_some() && own(&p.title) { p.title.trim().to_string() } else { folder.clone() };
         let changed = p.status != self.pane.status || p.agent != self.pane.agent;
         self.known &= p.agent == self.pane.agent;
+        if p.agent != self.pane.agent {
+            self.mode = None;
+        }
         if p.status != self.pane.status {
             if self.pane.status == Status::Blocked {
                 self.unasked();
@@ -290,6 +309,8 @@ impl Session {
             // While it is being wiped, parts of it may still be there.
             (Some(b), Some(l)) if l.tries == 0 && l.text != b.text => *l = Left { text: b.text, since: now, tries: 0 },
             (Some(b), l @ None) => *l = Some(Left { text: b.text, since: now, tries: 0 }),
+            // Its box is gone, so there is nothing to wipe: the keys would go to what stands there now.
+            (None, l) if l.as_ref().is_some_and(|l| l.tries == 0) => *l = None,
             _ => {}
         }
         None
@@ -325,6 +346,14 @@ impl Session {
     /// Keys go straight to the terminal: plain shells, or when the user wants it.
     pub fn raw(&self) -> bool {
         self.pane.agent.is_none() || self.direct || self.slash > 0
+    }
+    /// The terminal alone, without our text field.
+    pub fn bare(&self) -> bool {
+        self.raw() && self.cut.is_none()
+    }
+    /// The screen as the window shows it.
+    pub fn shown(&self) -> &Screen {
+        self.cut.as_ref().unwrap_or(&self.screen)
     }
     pub fn read(&mut self) {
         let s = if self.role == Role::Big && self.screen.rows > 0 { &self.screen } else { &self.source };
@@ -376,6 +405,29 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Another conversation began, so the pictures of the one before go. Only one that is still being made stays.
+    pub fn begin_anew(&mut self, now: f64) {
+        self.anew = now;
+        self.shots.retain(|q| q.making.is_some());
+    }
+
+    /// Puts each picture beside the line that names it, and takes those out of `seen`.
+    pub fn place_shots(&mut self, seen: &mut Vec<(PathBuf, usize)>, now: f64) {
+        // The screen may have shown the conversation before for a moment longer.
+        let anew = now - self.anew < ANEW;
+        self.shots.retain_mut(|q| {
+            if q.row.is_none() {
+                return true;
+            }
+            let k = seen.iter().position(|p| p.0 == q.path);
+            // When its line has scrolled away, the picture stays where it was until others need the room.
+            q.row = Some(k.map_or(0, |k| seen.remove(k).1));
+            k.is_some() || !anew
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +459,29 @@ mod tests {
     }
 
     #[test]
+    fn pictures_go_with_their_conversation() {
+        let shot = |p: &str, row, making| Shot { path: p.into(), row, making, shape: 1.0, at: None, o: Spring::unit(0.0, 120.0, 1.0) };
+        let names = |s: &Session| s.shots.iter().map(|q| q.path.to_string_lossy().to_string()).collect::<Vec<_>>();
+        let mut s = session("a");
+        s.shots = vec![shot("/a.png", Some(4), None), shot("/made.png", None, None), shot("", None, Some(1))];
+        // Its line scrolls away: it stays.
+        s.place_shots(&mut vec![], 20.0);
+        assert_eq!((names(&s), s.shots[0].row), (vec!["/a.png".into(), "/made.png".into(), String::new()], Some(0)));
+        s.begin_anew(21.0);
+        assert_eq!(names(&s), [""]);
+        // The old text was still on the screen, and leaves it a moment later.
+        s.shots.push(shot("/a.png", Some(4), None));
+        s.place_shots(&mut vec![("/a.png".into(), 2)], 21.1);
+        assert_eq!(s.shots.len(), 2);
+        s.place_shots(&mut vec![], 21.4);
+        assert_eq!(names(&s), [""]);
+        // From then on everything is as before.
+        s.shots.push(shot("/b.png", Some(1), None));
+        s.place_shots(&mut vec![], 30.0);
+        assert_eq!(names(&s), ["", "/b.png"]);
+    }
+
+    #[test]
     fn a_message_on_its_way_is_left_alone() {
         let mut s = session("Go on");
         s.look(&agent("Go on"), 10.1);
@@ -416,6 +491,15 @@ mod tests {
         // Text from elsewhere waits until nobody types any more.
         s.look(&agent("typed over there"), 20.0);
         assert!(!s.is_given("typed over there") && s.patience(20.1) > 1.0);
+    }
+
+    #[test]
+    fn nothing_is_wiped_when_the_box_is_gone() {
+        let mut s = session("a");
+        s.look(&agent("/models"), 20.0);
+        assert!(s.left.is_some());
+        s.look(&Screen::new(40, 6), 20.5);
+        assert!(s.left.is_none());
     }
 
     #[test]

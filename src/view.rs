@@ -5,7 +5,7 @@ use crate::check::Do;
 use crate::gfx::{fade, mix, rgb, Rgba, Shine};
 use crate::host::Status;
 use crate::icons;
-use crate::lang::{Lang, T};
+use crate::lang::T;
 use crate::pictures;
 use crate::session::{Role, Session};
 use crate::settings::{Field, Hue, Page, Slide};
@@ -78,6 +78,12 @@ pub fn item(icon: &'static str, text: &str, act: Act) -> Row {
 }
 
 impl App {
+    /// Text that ends with "…" where there is no more room for it. Returns its width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn short(&mut self, x: f32, cy: f32, s: &str, max: f32, size: f32, weight: u16, c: Rgba) -> f32 {
+        let s = self.t.fit(&self.b, s, max, size, weight);
+        self.txt(x, cy, &s, size, weight, c)
+    }
     pub fn txt(&mut self, x: f32, cy: f32, s: &str, size: f32, weight: u16, c: Rgba) -> f32 {
         self.t.draw(&self.g, &mut self.b, x, cy, s, size, weight, c)
     }
@@ -634,8 +640,8 @@ impl App {
         let (_, cw, ch, _) = cell;
         self.b.alpha = o * if mine || s.role != Role::Big { 1.0 } else { 0.8 };
         let top = self.text_top(s, ch / self.scale);
-        self.b.soft = [r.y + 40.0, r.y + if s.raw() { 52.0 } else { 72.0 }, 0.0, 0.0];
-        if !s.raw() {
+        self.b.soft = [r.y + 40.0, r.y + if s.bare() { 52.0 } else { 72.0 }, 0.0, 0.0];
+        if !s.bare() {
             let f = if mine { self.field.now().y } else { r.bottom() - foot + 14.0 };
             self.b.soft[2] = f - 10.0;
             self.b.soft[3] = f + 18.0;
@@ -643,8 +649,8 @@ impl App {
         let x = (r.x + self.pad(&r)) * self.scale;
         let y = (top * self.scale).round();
         let sel = self.select.as_ref().filter(|q| q.id == s.id()).map(|q| if q.a <= q.b { (q.a, q.b) } else { (q.b, q.a) });
-        self.grid(&s.screen, x, y, cell, s.end.max(1), sel, s.pane.agent.is_none());
-        if s.raw() && s.screen.cursor_on && mine {
+        self.grid(s.shown(), x, y, cell, s.end.max(1), sel, s.pane.agent.is_none());
+        if s.bare() && s.screen.cursor_on && mine {
             let (cx, cy) = s.screen.cursor;
             let px = [x + cx as f32 * cw, y + cy as f32 * ch, cw, ch];
             if self.window_focus {
@@ -970,7 +976,13 @@ impl App {
             let p = match &self.voice {
                 Voice::Listening(r) => {
                     let s = r.since.elapsed().as_secs();
-                    format!("{}  {}:{:02}", self.lang.t(T::listening), s / 60, s % 60)
+                    if r.preview.is_empty() {
+                        format!("{}  {}:{:02}", self.lang.t(T::listening), s / 60, s % 60)
+                    } else {
+                        let tail: String = r.preview.chars().rev().take(64).collect::<Vec<_>>().into_iter().rev().collect();
+                        let prefix = if r.preview.chars().count() > 64 { "…" } else { "" };
+                        format!("{}  {}:{:02}  ·  {prefix}{}", self.lang.t(T::listening), s / 60, s % 60, tail.trim_start())
+                    }
                 }
                 Voice::Writing(_) => self.lang.t(T::writes).into(),
                 _ => p.to_string(),
@@ -996,8 +1008,9 @@ impl App {
             let (a, b) = self.lines[i];
             let cy = top + 12.0 + 24.0 * (i - self.first_line) as f32;
             if let Some((p, q)) = picked.filter(|(p, q)| *p <= b && *q > a) {
-                let from = self.t.width(&self.b, &self.edit.text[a..p.clamp(a, b)], 16.0, 420);
-                let to = self.t.width(&self.b, &self.edit.text[a..q.clamp(a, b)], 16.0, 420) + if q > b { 5.0 } else { 0.0 };
+                let [from, to] = [p, q].map(|i| self.t.caret(&self.b, &self.edit.text[a..b], i.clamp(a, b) - a, 16.0, 420));
+                // Writing from right to left ends on the left.
+                let (from, to) = (from.min(to), from.max(to) + if q > b { 5.0 } else { 0.0 });
                 self.b.boxed(Rect::new(left + from, cy - 12.0, to - from, 24.0), 4.0, theme::glow(0x1a6dff, 0.5));
             }
             self.t.draw(&self.g, &mut self.b, left, cy, &self.edit.text[a..b], 16.0, 420, if boosting { t2() } else { t1() });
@@ -1017,7 +1030,7 @@ impl App {
     /// The button for speaking. It swells with the voice while it listens.
     /// What the button for the model shows: session, model and effort. A narrow field only has room for the model.
     fn model_text(&mut self) -> Option<(String, String, String)> {
-        let s = self.focused().filter(|_| !self.making).filter(|s| !s.raw())?;
+        let s = self.focused().filter(|_| !self.making).filter(|s| !s.bare())?;
         crate::models::known(s.pane.agent.as_deref()?)?;
         let (id, used) = (s.id().to_string(), s.uses());
         let slim = self.field.goal().w < 600.0;
@@ -1026,13 +1039,23 @@ impl App {
         Some((id, name, if slim { String::new() } else { crate::models::label(&used.effort) }))
     }
 
-    /// Makes room for that button in the text field.
+    /// What the button for the mode shows, in the words of the agent.
+    fn mode_text(&mut self) -> Option<(String, String, f32)> {
+        let s = self.focused().filter(|_| !self.making && self.field.goal().w > 480.0).filter(|s| !s.bare())?;
+        let (id, mode) = (s.id().to_string(), s.mode.clone()?);
+        let mode = self.t.fit(&self.b, &mode, 130.0, 14.0, 420);
+        let w = self.t.width(&self.b, &mode, 14.0, 420) + 28.0;
+        Some((id, mode, w))
+    }
+
+    /// Makes room for both buttons in the text field.
     fn place_model(&mut self) {
+        self.mode_text = self.mode_text();
         self.pill_text = self.model_text();
         let pill = self.pill_text.clone().map_or(0.0, |(_, name, effort)| {
             let e = if effort.is_empty() { 0.0 } else { self.t.width(&self.b, &effort, 14.0, 420) + 7.0 };
             self.t.width(&self.b, &name, 14.0, 420) + e + 50.0
-        });
+        }) + self.mode_text.as_ref().map_or(0.0, |m| m.2);
         if (pill - self.pill).abs() > 0.5 {
             self.pill = pill;
             let h = self.field_h;
@@ -1044,10 +1067,20 @@ impl App {
     }
 
     fn model_button(&mut self, right: f32, cy: f32) {
+        let mut wide = self.pill;
+        if let Some((id, mode, w)) = self.mode_text.clone() {
+            let act = Act::Mode(id);
+            let k = self.warm(&act);
+            let r = Rect::new(right - self.pill + 8.0, cy - 17.0, w - 4.0, 34.0);
+            self.b.boxed(r, 17.0, veil(0.09 * k));
+            self.mid(r.cx(), cy, &mode, 14.0, 420, mix(t3(), t1(), k));
+            self.hot(r, act);
+            wide -= w;
+        }
         let Some((id, name, effort)) = self.pill_text.clone() else { return };
         let act = Act::Models(id);
         let k = if matches!(self.card, Some(Card::Models(_))) { 1.0 } else { self.warm(&act) };
-        let r = Rect::new(right - self.pill + 8.0, cy - 17.0, self.pill - 8.0, 34.0);
+        let r = Rect::new(right - wide + 8.0, cy - 17.0, wide - 8.0, 34.0);
         self.b.boxed(r, 17.0, veil(0.09 * k));
         let w = self.txt(r.x + 12.0, cy, &name, 14.0, 420, mix(t2(), t1(), k));
         self.txt(r.x + 19.0 + w, cy, &effort, 14.0, 420, mix(t3(), t2(), k));
@@ -1239,17 +1272,18 @@ impl App {
                 })
                 .collect(),
             Card::Voice => {
-                let here = voice::installed();
+                let here = voice::ready(voice::LOCAL, self.speaks());
                 let mut v = vec![Row::Title(l.t(T::voice_how).into())];
                 let (sub, right) = match &self.loading {
-                    Some((p, _)) if *p >= 98 => (T::voice_unpacking, "98 %".into()),
-                    Some((p, _)) => (T::voice_loading, format!("{p} %")),
-                    None => (if here { T::voice_local } else { T::voice_get }, String::new()),
+                    Some((p, _)) if *p >= 98 => (l.t(T::voice_unpacking).into(), "98 %".into()),
+                    Some((p, _)) => (l.t(T::voice_loading).into(), format!("{p} %")),
+                    None if here => (l.t(T::voice_local).into(), String::new()),
+                    None => (l.t(T::voice_get).replace("{}", &voice::best(self.speaks()).size().to_string()), String::new()),
                 };
-                v.push(Row::Item { icon: Some(icons::COMPUTER), logo: None, text: l.t(T::this_computer).into(), sub: l.t(sub).into(), right, tick: here && self.cfg.voice == voice::LOCAL, act: Act::VoiceUse(voice::LOCAL) });
+                v.push(Row::Item { icon: Some(icons::COMPUTER), logo: None, text: l.t(T::this_computer).into(), sub, right, tick: here && self.cfg.voice == voice::LOCAL, act: Act::VoiceUse(voice::LOCAL) });
                 v.push(Row::Title(l.t(T::by_key).into()));
                 for a in &voice::APIS {
-                    let ready = voice::ready(a.id);
+                    let ready = voice::ready(a.id, l);
                     let tick = ready && self.cfg.voice == a.id;
                     v.push(Row::Item { icon: None, logo: icons::logo(a.logo).or(Some("")), text: a.name.into(), sub: l.t(if tick { T::other_key } else { T::per_minute }).into(), right: if ready { String::new() } else { l.t(T::needs_key).into() }, tick, act: Act::VoiceUse(a.id) });
                 }
@@ -1302,7 +1336,7 @@ impl App {
                 v
             }
             // It has a window of its own, see settings.rs.
-            Card::Settings => vec![],
+            Card::Settings | Card::Changes => vec![],
             Card::Menu { id, .. } => {
                 let Some(s) = self.session(id) else { return vec![] };
                 let (agent, direct) = (s.agent().is_some(), s.direct);
@@ -1372,6 +1406,9 @@ impl App {
         if card == Card::Settings {
             return self.paint_settings();
         }
+        if card == Card::Changes {
+            return self.paint_changes();
+        }
         let rows = self.card_rows(&card);
         if rows.is_empty() {
             self.card = None;
@@ -1394,8 +1431,8 @@ impl App {
                 let r = self.session(id).map_or(self.stage, |s| s.r.now());
                 (r.cx() - w / 2.0, r.cy() - h / 2.0, true)
             }
-            Card::Limits | Card::Settings | Card::New { .. } if self.narrow() => (tools.right() - w, tools.bottom() + 10.0, false),
-            Card::Limits | Card::Settings | Card::New { .. } => (tools.right() - w, tools.y - 10.0 - h, true),
+            Card::Limits | Card::Settings | Card::Changes | Card::New { .. } if self.narrow() => (tools.right() - w, tools.bottom() + 10.0, false),
+            Card::Limits | Card::Settings | Card::Changes | Card::New { .. } => (tools.right() - w, tools.y - 10.0 - h, true),
             Card::Menu { x, y, .. } | Card::Sure { x, y, .. } | Card::Runs { x, y, .. } => (*x, *y, false),
         };
         let r = Rect::new(x.clamp(12.0, (self.w - w - 12.0).max(12.0)), y.clamp(12.0, (self.h - h - 12.0).max(12.0)), w, h);
@@ -1436,7 +1473,7 @@ impl App {
         match row {
             Row::Title(t) if t.is_empty() => self.b.boxed(Rect::new(left, r.cy(), r.w - 28.0, 1.0), 0.0, veil(0.08)),
             Row::Title(t) => {
-                self.txt(left, r.y + 22.0, &t, 14.0, 600, t3());
+                self.short(left, r.y + 22.0, &t, r.w - 28.0, 14.0, 600, t3());
             }
             Row::Note(t) => {
                 for (i, l) in self.t.wrap(&self.b, &t, r.w - 28.0, 13.0, 420).iter().enumerate() {
@@ -1461,7 +1498,8 @@ impl App {
                     }
                     x += 30.0;
                 }
-                let room = r.right() - x - 44.0;
+                let end = if right.is_empty() { 0.0 } else { self.t.width(&self.b, &right, 13.0, 420) };
+                let room = r.right() - x - if end > 0.0 { end + 26.0 } else { 44.0 };
                 if sub.is_empty() {
                     let t = self.t.fit(&self.b, &text, room, 15.0, 420);
                     self.txt(x, r.cy(), &t, 15.0, 420, if tick { t1() } else { ink });
@@ -1489,7 +1527,7 @@ impl App {
                     }
                     x += 28.0;
                 }
-                self.txt(x, r.cy(), &text, 15.0, 420, tx());
+                self.short(x, r.cy(), &text, r.right() - 72.0 - x, 15.0, 420, tx());
                 let mut hs = std::collections::hash_map::DefaultHasher::new();
                 format!("switch{act:?}").hash(&mut hs);
                 let s = self.slide.entry(hs.finish()).or_insert((Spring::unit(on as u8 as f32, 380.0, 0.75), Spring::unit(0.0, 1.0, 1.0)));
@@ -1506,7 +1544,7 @@ impl App {
             }
             Row::Choice { text, options } => {
                 let two = r.h > 60.0;
-                self.txt(left, if two { r.y + 20.0 } else { r.cy() }, &text, 15.0, 420, tx());
+                self.short(left, if two { r.y + 20.0 } else { r.cy() }, &text, r.w - 28.0, 15.0, 420, tx());
                 let key = text.clone();
                 self.choice(options, r.right() - 8.0, if two { r.y + 58.0 } else { r.cy() }, 34.0, 14.0, &key);
             }
@@ -1525,27 +1563,41 @@ impl App {
                     self.txt(r.right() - 14.0 - w, y, &t, 15.0, 650, t1());
                 }
                 let now = crate::limits::now();
+                let lang = self.lang;
+                let named = |q: &str| match q {
+                    "Week" => lang.t(T::week).to_string(),
+                    "Month" => lang.t(T::month).to_string(),
+                    "Tools" => lang.t(T::tools).to_string(),
+                    n => n.to_string(),
+                };
+                // The bars begin and end where the longest words on both sides leave room.
+                let mut widest = |t: String| self.t.width(&self.b, &t, 14.0, 420);
+                let before = l.bars.iter().map(|q| widest(named(&q.label))).fold(0.0, f32::max).clamp(60.0, 100.0);
+                let after = l.bars.iter().map(|q| widest(q.again.show(now, lang))).fold(0.0, f32::max).clamp(86.0, 124.0);
                 for (i, q) in l.bars.iter().enumerate() {
                     let p = q.used;
-                    let name = match q.label.as_str() {
-                        "Week" => self.lang.t(T::week),
-                        "Month" => self.lang.t(T::month),
-                        "Tools" => self.lang.t(T::tools),
-                        n => n,
-                    };
+                    let name = named(&q.label);
                     let y = r.y + 48.0 + 24.0 * i as f32;
                     let full = p >= 80;
-                    let name = self.t.fit(&self.b, name, 60.0, 14.0, 420);
-                    self.txt(left, y, &name, 14.0, 420, t3());
-                    let (a, b) = (left + 66.0, r.right() - 14.0 - 146.0);
+                    self.short(left, y, &name, before, 14.0, 420, t3());
+                    let (a, b) = (left + before + 6.0, r.right() - 74.0 - after);
                     let c = Rect::new(a, y - 2.5, b - a, 5.0);
                     self.b.boxed(c, 2.5, veil(0.12));
                     self.b.boxed(Rect { w: c.w * p.min(100) as f32 / 100.0, ..c }, 2.5, if full { rgb(0xff5148, 1.0) } else { theme::glow(0x3d8bff, 1.0) });
+                    if c.w > 4.0 {
+                        if let Some(pace) = q.pace(now) {
+                            let mx = (c.x + c.w * pace).clamp(c.x + 1.0, c.right() - 1.0);
+                            let gx = (mx - 2.0).max(c.x);
+                            let gw = ((mx + 2.0).min(c.right()) - gx).max(0.0);
+                            self.b.boxed(Rect::new(gx, c.y, gw, c.h), 0.0, theme::smoke(0.85));
+                            self.b.boxed(Rect::new(mx - 1.0, y - 5.5, 2.0, 11.0), 1.0, t1());
+                        }
+                    }
                     let t = format!("{p} %");
                     let w = self.t.width(&self.b, &t, 14.0, 600);
                     self.txt(b + 54.0 - w, y, &t, 14.0, 600, if full { warning() } else { t1() });
-                    let when = q.again.show(now, self.lang == Lang::De);
-                    let when = self.t.fit(&self.b, &when, 86.0, 14.0, 420);
+                    let when = q.again.show(now, self.lang);
+                    let when = self.t.fit(&self.b, &when, after, 14.0, 420);
                     let w = self.t.width(&self.b, &when, 14.0, 420);
                     self.txt(r.right() - 14.0 - w, y, &when, 14.0, 420, t3());
                 }

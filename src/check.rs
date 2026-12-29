@@ -832,7 +832,7 @@ impl App {
         let gap = c.gap();
         let same = gap.map(|g| g.same).or_else(|| c.study.as_ref().filter(|_| c.both() && c.play)?.same.get(c.at as usize).copied());
         if let Some(same) = same {
-            let n = format!("{same:.1}").replace('.', if l == Lang::De { "," } else { "." });
+            let n = format!("{same:.1}").replace('.', l.point().encode_utf8(&mut [0; 4]));
             let w = self.txt(r.x, y + 22.0, &n, 44.0, 650, t1());
             self.txt(r.x + w + 8.0, y + 30.0, "%", 20.0, 550, t2());
             y += 52.0;
@@ -951,7 +951,7 @@ impl App {
         self.txt(r.x + 126.0 + w + 14.0, cy, &format!("{} {}", self.lang.t(T::check_frame), at + 1), 14.0, 420, t3());
         let act = Act::Check(Do::Pace);
         let warm = self.warm(&act);
-        let t = format!("{} ×", c.pace).replace('.', if self.lang == Lang::De { "," } else { "." });
+        let t = format!("{} ×", c.pace).replace('.', self.lang.point().encode_utf8(&mut [0; 4]));
         let w = self.t.width(&self.b, &t, 14.0, 600) + 24.0;
         let b = Rect::new(r.right() - w, cy - 16.0, w, 32.0);
         self.b.boxed(b, 16.0, veil(0.06 + 0.06 * warm));

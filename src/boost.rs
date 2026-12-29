@@ -119,18 +119,29 @@ pub fn by_itself(agent: &str) -> bool {
 
 /// Commands of the agent, and words like "yes" and "go on", are never touched.
 pub fn plain(t: &str) -> bool {
-    const SHORT: [&str; 40] = [
-        "ok", "okay", "ja", "jup", "jo", "yes", "yep", "yeah", "no", "nope", "nein", "nee", "sure", "klar", "genau", "stimmt", "passt", "gut", "super", "perfekt", "perfect", "nice", "cool", "top", "weiter", "mach weiter", "go", "go on", "continue", "danke", "thanks", "thx", "stop", "stopp", "warte", "wait", "fertig", "done", "y", "n",
-    ];
-    let t = t.trim().trim_end_matches(['.', '!', '?', ',', ' ']).to_lowercase();
-    t.is_empty() || t.starts_with(['/', '!']) || SHORT.contains(&t.as_str())
+    /// Yes, no, thanks, go on, wait, stop, done in the languages of the window.
+    const SHORT: &str = "ok okay|ja jup jo yes yep yeah no nope nein nee|sure klar genau stimmt passt gut super perfekt perfect nice cool top|weiter mach_weiter go go_on continue|danke thanks thx|stop stopp warte wait fertig done y n|\
+        sí si vale claro sigue continúa gracias espera listo para|oui non d'accord ouais continue merci attends stop parfait|sì certo continua grazie aspetta fatto fermo perfetto|sim não claro continua obrigado obrigada espera pronto pare|\
+        nee prima ga_door bedankt wacht klaar|tak nie jasne dalej kontynuuj dzięki czekaj gotowe|ano ne jo jasně pokračuj díky počkej hotovo|nej fortsätt tack vänta klar klart|fortsæt tak vent færdig|fortsett takk ferdig|\
+        joo kyllä ei selvä jatka kiitos odota valmis|da nu sigur continuă mulțumesc așteaptă gata|igen nem jó persze folytasd köszi köszönöm várj kész|ναι όχι εντάξει συνέχισε ευχαριστώ περίμενε έτοιμο|\
+        так ні добре гаразд далі продовжуй дякую чекай стоп готово|да нет хорошо ладно дальше продолжай спасибо подожди стоп готово|evet hayır tamam olur devam devam_et teşekkürler bekle dur bitti|\
+        نعم لا حسنا حسنًا تمام أكمل استمر شكرا شكرًا انتظر توقف|بله نه باشه خوبه ادامه_بده مرسی ممنون صبر_کن|כן לא בסדר סבבה תמשיך המשך תודה חכה עצור|हाँ हां नहीं ठीक ठीक_है जारी_रखो धन्यवाद रुको|\
+        হ্যাঁ না ঠিক_আছে চালিয়ে_যাও ধন্যবাদ থামো|ใช่ ไม่ โอเค ได้ ทำต่อ ต่อเลย ขอบคุณ รอก่อน หยุด|có không được ừ tiếp tiếp_tục cảm_ơn chờ_đã dừng|ya tidak oke baik lanjut lanjutkan makasih terima_kasih tunggu berhenti|\
+        はい いいえ うん 了解 お願いします 続けて 続けてください ありがとう 待って 止めて|네 예 응 아니요 아니 좋아 계속 계속해 고마워 감사합니다 잠깐 멈춰|是 不 不是 好 好的 可以 行 对 继续 谢谢 等等 停|對 繼續 謝謝";
+    let t = t.trim().trim_start_matches(['¡', '¿']).trim_end_matches(['.', '!', '?', ',', ' ', '。', '！', '？', '、', '，', '؟', '।']).to_lowercase();
+    let one = t.split_whitespace().collect::<Vec<_>>().join("_");
+    t.is_empty() || t.starts_with(['/', '!']) || SHORT.split(['|', ' ']).any(|w| w == one)
 }
 
 /// Without a model that decides: long ones, several sentences, and dictated ones.
 fn rough(t: &str) -> bool {
+    const FILLERS: [&str; 21] = ["äh", "ähm", "halt", "irgendwie", "quasi", "sozusagen", "uh", "um", "uhm", "euh", "eh", "ehm", "öh", "öhm", "ээ", "эм", "типа", "えっと", "あの", "음", "那个"];
     let words: Vec<String> = t.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).collect();
-    let ends = t.split(['.', '!', '?']).filter(|s| !s.trim().is_empty()).count();
-    words.len() > 8 || t.trim().contains('\n') || ends > 1 || t.matches(',').count() > 1 || t.contains("...") || words.iter().any(|w| ["äh", "ähm", "halt", "irgendwie", "quasi", "sozusagen", "uh", "um", "uhm"].contains(&w.as_str()))
+    // Chinese, Japanese and Thai put no spaces between words: about two signs are one.
+    let tight = t.chars().filter(|c| matches!(c, '\u{e00}'..='\u{e7f}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}')).count();
+    let ends = t.split(['.', '!', '?', '。', '！', '？', '؟', '।']).filter(|s| !s.trim().is_empty()).count();
+    let commas = t.matches([',', '、', '，', '،']).count();
+    words.len() + tight / 2 > 8 || t.trim().contains('\n') || ends > 1 || commas > 1 || t.contains("...") || t.contains('…') || words.iter().any(|w| FILLERS.contains(&w.as_str()))
 }
 
 /// Asks the model that decides. Returns how much the message needs it, and how odd it seems, both 0 to 1.
@@ -320,13 +331,14 @@ mod tests {
 
     #[test]
     fn short_words_and_commands_stay() {
-        assert!(["", "ok", "Ja!", "mach weiter", "/model opus", "!ls", "Danke."].iter().all(|t| plain(t)));
+        assert!(["", "ok", "Ja!", "mach weiter", "/model opus", "!ls", "Danke.", "はい。", "Да!", "terima kasih", "ठीक है", "继续", "¡Sí!", "نعم"].iter().all(|t| plain(t)));
         assert!(!plain("fix the login") && !plain("okay but make it green"));
     }
 
     #[test]
     fn the_rule_finds_what_is_long_or_dictated() {
-        assert!(!rough("fix the login") && !rough("Run the tests."));
+        assert!(!rough("fix the login") && !rough("Run the tests.") && !rough("ログインを直して。") && !rough("修复登录"));
+        assert!(rough("ログイン画面のボタンが押せないので直してからテストを実行してください") && rough("先修复登录。然后运行测试。"));
         assert!(rough("äh mach das grün") && rough("Fix it. Then test it.") && rough("a, b, c") && rough("one two three four five six seven eight nine"));
     }
 

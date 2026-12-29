@@ -1,2 +1,2 @@
-# Every change adds a line there, and all of them stay.
+# For branches that still have lines of their own there. New ones go into changes/. GitHub does not know this rule.
 CHANGELOG.md merge=union
