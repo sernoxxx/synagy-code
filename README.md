@@ -104,7 +104,7 @@ Every light and surface, the text, all sixteen terminal colours and a colour for
 - **Running commands** stand in the session with their time, also those in the background.
 - **Pictures** show up beside the line that mentions them. Click one for large, drag it into the text field, or [make new ones](docs/pictures.md).
 - **One text field** for every agent. It writes into the real agent, and `/` opens the agent's own commands.
-- **24 agents it knows by itself**, and your own by [name and command](docs/agents.md).
+- **34 agents it knows by itself**, and your own by [name and command](docs/agents.md).
 - **31 languages.** The window speaks yours, from العربية to 中文, and you can [speak to it](docs/speaking.md) in all of them.
 - **Sounds** when an agent is done, asks something, or runs into an error or a limit. [Each one can be switched](docs/settings.md#sounds).
 - **A visual check.** Lay a screenshot or a video over the one it should look like. It marks what differs, finds stutter and flicker, and [hands it to the agent](docs/check.md).

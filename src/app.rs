@@ -14,7 +14,7 @@ use crate::light::Light;
 use crate::links::Link;
 use crate::limits::{self, Limit, Order, Plan, Problem, Source};
 use crate::last::{self, Last};
-use crate::models::{self, Model, Used};
+use crate::models::{self, Extra, Model, Used};
 use crate::notify;
 use crate::os::browse;
 use crate::parts::{Bar, Part};
@@ -51,7 +51,7 @@ pub const FOOT: f32 = 56.0 + G + 22.0;
 pub const EDGE: f32 = 19.0;
 pub const SHAPES: [(T, &str, f32); 3] = [(T::wide, "3:2", 1.5), (T::square, "1:1", 1.0), (T::tall, "2:3", 2.0 / 3.0)];
 /// Agents that can be started: (name, its program, shown name).
-pub const AGENTS: [(&str, &str, &str); 24] = [
+pub const AGENTS: [(&str, &str, &str); 34] = [
     ("claude", "claude", "Claude Code"),
     ("codex", "codex", "Codex"),
     ("agy", "agy", "Antigravity"),
@@ -59,20 +59,30 @@ pub const AGENTS: [(&str, &str, &str); 24] = [
     ("opencode", "opencode", "OpenCode"),
     ("cursor", "cursor-agent", "Cursor"),
     ("copilot", "copilot", "Copilot"),
+    ("aider", "aider", "Aider"),
     ("amp", "amp", "Amp"),
+    ("auggie", "auggie", "Auggie"),
     ("cline", "cline", "Cline"),
+    ("codebuddy", "codebuddy", "CodeBuddy"),
+    ("command-code", "command-code", "Command Code"),
+    ("continue", "cn", "Continue"),
+    ("crush", "crush", "Crush"),
     ("devin", "devin", "Devin"),
     ("droid", "droid", "Droid"),
+    ("goose", "goose", "Goose"),
     ("grok", "grok", "Grok"),
     ("hermes", "hermes", "Hermes"),
+    ("junie", "junie", "Junie"),
     ("kilo", "kilo", "Kilo Code"),
     ("kimi", "kimi", "Kimi"),
     ("kiro", "kiro-cli", "Kiro"),
     ("letta", "letta", "Letta Code"),
     ("maki", "maki", "Maki"),
     ("mastracode", "mastracode", "Mastra Code"),
+    ("vibe", "vibe", "Mistral Vibe"),
     ("muse", "muse", "Muse"),
     ("omp", "omp", "Oh My Pi"),
+    ("openhands", "openhands", "OpenHands"),
     ("pi", "pi", "Pi"),
     ("qodercli", "qodercli", "Qoder"),
     ("qwen", "qwen", "Qwen Code"),
@@ -114,6 +124,8 @@ pub enum Act {
     Versions,
     /// The lever for the effort of a session.
     Lever(String),
+    /// Turns something on or off that the agent has beside its levels.
+    Extra(String, Extra),
     Close(String),
     Answer(String, u8),
     /// Goes on to the next question of an agent, or sends what was chosen.
@@ -1125,17 +1137,37 @@ impl App {
         let e = effort.unwrap_or(used.effort.clone());
         let e = if m.efforts.contains(&e) { e } else { String::new() };
         let s = &mut self.sessions[i];
-        let new = Used { model: if whole { m.name.clone() } else { used.model }, effort: e.clone(), ultra: used.ultra };
+        let new = Used { model: if whole { m.name.clone() } else { used.model.clone() }, effort: e.clone(), persistent: false, ..used };
         if whole {
             s.wanted = Some((new.clone(), s.uses()));
         }
+        self.tell_agent(i, new, move |h, id| models::change(h, id, agent, &m, &e, whole));
+    }
+
+    /// Turns something of the agent on or off, whichever it is not.
+    fn use_extra(&mut self, id: &str, x: Extra) {
+        let Some(i) = self.at(id) else { return };
+        if self.sessions[i].asks() {
+            self.card = None;
+            self.note = Some((self.lang.t(T::answer_first).into(), self.now + 5.0));
+            return;
+        }
+        let used = self.sessions[i].uses();
+        let Some(m) = self.models_of(id).into_iter().find(|m| models::same(m, &used.model) && m.extras.contains(&x)) else { return };
+        let on = !used.has(x);
+        self.tell_agent(i, used.with(x, on), move |h, id| models::turn(h, id, &m, x, on));
+    }
+
+    /// Shows what was picked right away, while the agent is told.
+    fn tell_agent(&mut self, i: usize, new: Used, how: impl FnOnce(&Host, &str) -> Result<(), String> + std::marker::Send + 'static) {
+        let s = &mut self.sessions[i];
         s.picked = Some(new);
         s.held = s.busy();
         s.sent += 1;
-        let (h, send, id, way) = (self.host.clone(), self.send.clone(), id.to_string(), self.host.way());
+        let (h, send, id, way) = (self.host.clone(), self.send.clone(), s.id().to_string(), self.host.way());
         std::thread::spawn(move || {
             let _way = way;
-            if let Err(e) = models::change(&h, &id, agent, &m, &e, whole) {
+            if let Err(e) = how(&h, &id) {
                 send(Msg::Note(e));
             } else {
                 std::thread::sleep(std::time::Duration::from_secs(5));
@@ -2525,6 +2557,7 @@ impl App {
                 self.toggle(Card::Models(id))
             }
             Act::Model(id, m, by) => self.use_model(&id, Some((m, by)), None),
+            Act::Extra(id, x) => self.use_extra(&id, x),
             Act::Close(id) => {
                 self.card = None;
                 self.host.tell(&self.send, "close", json!({"id": id}));

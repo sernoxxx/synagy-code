@@ -21,6 +21,18 @@ pub struct Model {
     /// Who offers it, for agents with several sources.
     pub by: String,
     pub efforts: Vec<String>,
+    pub extras: Vec<Extra>,
+}
+
+/// What an agent can turn on and off beside its levels, under its own name for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Extra {
+    /// Claude Code works with several agents on every task.
+    Ultracode,
+    /// Codex answers faster, and takes more of the limit for it.
+    Fast,
+    /// Codex keeps going by itself. It shows this in the place of a level.
+    Persistent,
 }
 
 /// What a session uses. An empty effort means that the agent decides, or that the model has none.
@@ -30,6 +42,32 @@ pub struct Used {
     pub effort: String,
     /// Claude Code works with several agents on every task.
     pub ultra: bool,
+    pub fast: bool,
+    pub persistent: bool,
+}
+
+impl Used {
+    pub fn has(&self, x: Extra) -> bool {
+        match x {
+            Extra::Ultracode => self.ultra,
+            Extra::Fast => self.fast,
+            Extra::Persistent => self.persistent,
+        }
+    }
+    /// The same with one of them turned on or off.
+    pub fn with(mut self, x: Extra, on: bool) -> Self {
+        match x {
+            Extra::Ultracode => self.ultra = on,
+            Extra::Fast => self.fast = on,
+            Extra::Persistent => (self.persistent, self.effort) = (on, String::new()),
+        }
+        self
+    }
+    /// The effort and all that is turned on, in a few words.
+    pub fn short(&self) -> String {
+        let on = [Extra::Ultracode, Extra::Persistent, Extra::Fast].into_iter().filter(|x| self.has(*x)).map(|x| format!("{x:?}"));
+        Some(label(&self.effort)).filter(|e| !e.is_empty()).into_iter().chain(on).collect::<Vec<_>>().join(" · ")
+    }
 }
 
 /// The models of each agent, and when they were asked for.
@@ -38,6 +76,7 @@ pub type Lists = Arc<Mutex<HashMap<String, (Instant, Vec<Model>)>>>;
 /// Agents whose model can be changed while they run.
 pub const AGENTS: [&str; 5] = ["claude", "codex", "agy", "opencode", "hermes"];
 const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const HERMES: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// The name an agent is known by here.
 pub fn known(agent: &str) -> Option<&'static str> {
@@ -97,12 +136,12 @@ fn output(name: &str, args: &[&str]) -> String {
 }
 
 fn model(id: &str, name: &str, by: &str, efforts: &[&str]) -> Model {
-    Model { id: id.into(), name: name.into(), by: by.into(), efforts: efforts.iter().map(|e| e.to_string()).collect() }
+    Model { id: id.into(), name: name.into(), by: by.into(), efforts: efforts.iter().map(|e| e.to_string()).collect(), extras: vec![] }
 }
 
 /// Claude Code has no list to ask for. These names always mean the newest version of each.
 fn claude() -> Vec<Model> {
-    [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")].map(|(i, n)| model(i, n, "", &LEVELS)).into()
+    [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")].map(|(i, n)| Model { extras: vec![Extra::Ultracode], ..model(i, n, "", &LEVELS) }).into()
 }
 
 fn codex(v: &Value) -> Vec<Model> {
@@ -111,8 +150,10 @@ fn codex(v: &Value) -> Vec<Model> {
         .filter(|m| m["hidden"] != true)
         .filter_map(|m| {
             // "persistent" is a way of working with a command of its own, not a level.
-            let e: Vec<&str> = m["supportedReasoningEfforts"].as_array()?.iter().filter_map(|e| e["reasoningEffort"].as_str()).filter(|e| *e != "persistent").collect();
-            Some(model(m["model"].as_str()?, m["displayName"].as_str()?, "", &e))
+            let (on, e): (Vec<&str>, Vec<&str>) = m["supportedReasoningEfforts"].as_array()?.iter().filter_map(|e| e["reasoningEffort"].as_str()).partition(|e| *e == "persistent");
+            let fast = m["serviceTiers"].as_array().is_some_and(|l| l.iter().any(|t| t["name"] == "Fast"));
+            let extras = [(fast, Extra::Fast), (!on.is_empty(), Extra::Persistent)].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+            Some(Model { extras, ..model(m["model"].as_str()?, m["displayName"].as_str()?, "", &e) })
         })
         .collect()
 }
@@ -184,7 +225,7 @@ fn hermes_list(set: &str, list: &Value) -> Vec<Model> {
     if !own.is_empty() && !ids.contains(&own.as_str()) {
         ids.insert(0, &own);
     }
-    ids.into_iter().map(|i| model(i, i.rsplit('/').next().unwrap_or(i), "", &LEVELS)).collect()
+    ids.into_iter().map(|i| model(i, i.rsplit('/').next().unwrap_or(i), "", &HERMES)).collect()
 }
 
 // ── What a session uses ──
@@ -266,10 +307,12 @@ pub fn conversation(pid: i32) -> Option<String> {
 /// Most agents show it at the foot of their screen: "Gemini Neon · low", "GPT-6-Luna high fast · ~/app".
 fn on_screen(t: &str, list: &[Model]) -> Option<Used> {
     let rows: Vec<&str> = t.lines().map(str::trim).filter(|l| l.chars().any(char::is_alphanumeric)).collect();
+    // Codex lists "GPT-6.3-Astra" and shows "GPT-6.3 Astra".
+    let even = |t: &str| t.replace('-', " ");
     rows.iter().rev().take(5).find_map(|row| {
         let mut hit: Option<(&Model, usize)> = None;
         for m in list {
-            let Some(i) = row.find(m.name.as_str()) else { continue };
+            let Some(i) = even(row).find(&even(&m.name)) else { continue };
             let end = i + m.name.len();
             let free = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || c == '·');
             if free(row[..i].chars().next_back()) && free(row[end..].chars().next()) && hit.is_none_or(|h| h.0.name.len() < m.name.len()) {
@@ -278,7 +321,9 @@ fn on_screen(t: &str, list: &[Model]) -> Option<Used> {
         }
         let (m, end) = hit?;
         let effort = row[end..].split([' ', '·']).map(str::to_lowercase).find(|w| m.efforts.contains(w)).unwrap_or_default();
-        Some(Used { model: m.name.clone(), effort, ultra: false })
+        // Codex writes "low fast" or "persistent" right behind the model. What follows the dot is the folder.
+        let on = |x: Extra, word: &str| m.extras.contains(&x) && row[end..].split('·').next().is_some_and(|t| t.split_whitespace().any(|w| w == word));
+        Some(Used { model: m.name.clone(), effort, fast: on(Extra::Fast, "fast"), persistent: on(Extra::Persistent, "persistent"), ..Default::default() })
     })
 }
 
@@ -347,7 +392,7 @@ impl Notes {
                 self.effort = saved(&set, &self.model);
             }
         }
-        Some(Used { model: self.model.clone(), effort: self.effort.clone(), ultra: self.ultra })
+        Some(Used { model: self.model.clone(), effort: self.effort.clone(), ultra: self.ultra, ..Default::default() })
     }
 
     /// What the command that started it says goes before the settings.
@@ -487,6 +532,30 @@ pub fn change(h: &Host, id: &str, agent: &str, m: &Model, effort: &str, whole: b
     }
 }
 
+/// Turns something on or off that an agent has beside its levels.
+pub fn turn(h: &Host, id: &str, m: &Model, x: Extra, on: bool) -> Result<(), String> {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let word = match x {
+        Extra::Ultracode if on => "/effort ultracode on",
+        Extra::Ultracode => "/effort ultracode off",
+        Extra::Fast => "/fast",
+        Extra::Persistent => "/persistent",
+    };
+    // The commands of Codex only turn it over, so what it shows right now decides.
+    if x != Extra::Ultracode && on_screen(&screen(h, id), std::slice::from_ref(m)).is_none_or(|u| u.has(x) == on) {
+        return Ok(());
+    }
+    h.ask("prompt", json!({"id": id, "text": word}))?;
+    if x != Extra::Ultracode {
+        // The next one looks at the screen again, which needs a moment to show this.
+        let from = Instant::now();
+        while from.elapsed() < Duration::from_secs(2) && on_screen(&screen(h, id), std::slice::from_ref(m)).is_none_or(|u| u.has(x) != on) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+
 /// OpenCode has no command for it. Its own list is opened, and the row picked that really is this model:
 /// the first one it finds may be a newer version.
 fn by_hand(h: &Host, id: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
@@ -581,7 +650,9 @@ mod tests {
     #[test]
     fn reads_the_lists() {
         let v = json!({"data": [{"model": "gpt-6-luna", "displayName": "GPT-6-Luna", "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "persistent"}]}, {"model": "x", "displayName": "X", "hidden": true, "supportedReasoningEfforts": []}]});
-        assert_eq!(codex(&v), [model("gpt-6-luna", "GPT-6-Luna", "", &["low"])]);
+        assert_eq!(codex(&v), [Model { extras: vec![Extra::Persistent], ..model("gpt-6-luna", "GPT-6-Luna", "", &["low"]) }]);
+        let v = json!({"data": [{"model": "a", "displayName": "A", "supportedReasoningEfforts": [], "serviceTiers": [{"id": "priority", "name": "Fast"}]}, {"model": "b", "displayName": "B", "supportedReasoningEfforts": []}]});
+        assert_eq!(codex(&v).into_iter().map(|m| m.extras).collect::<Vec<_>>(), [vec![Extra::Fast], vec![]]);
         let t = "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-xhigh\tGemini Neon (XHigh)\ngemini-4-neon-low\tGemini Neon (Low)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\n";
         assert_eq!(agy(t), [model("gemini-4-neon", "Gemini Neon", "", &["low", "high", "xhigh"]), model("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "", &[])]);
         let t = "opencode/a\n{\n  \"id\": \"a\",\n  \"providerID\": \"opencode\",\n  \"name\": \"A 1\",\n  \"variants\": {\"max\": {}, \"low\": {}}\n}\nopencode/b\n{\n  \"id\": \"b\", \"providerID\": \"opencode\", \"name\": \"B\"\n}\n";
@@ -603,6 +674,21 @@ mod tests {
         assert_eq!(see("┃  Build · Claude Sonnet 5.5 Anthropic · low\n╹▀▀▀\n  tab agents"), is("Claude Sonnet 5.5", "low"));
         assert_eq!(see("┃  Build · Claude Sonnet 5 Anthropic\n"), is("Claude Sonnet 5", ""));
         assert_eq!(see("Gemini Neon · low\n1\n2\n3\n4\n5\n6"), None);
+    }
+
+    #[test]
+    fn sees_what_is_turned_on() {
+        let l = [Model { extras: vec![Extra::Fast, Extra::Persistent], ..model("a", "GPT-6.3-Astra", "", &["low", "high"]) }, model("b", "GPT-6-Luna", "", &["low"])];
+        let see = |t: &str| on_screen(t, &l).map(|u| (u.effort.clone(), u.fast, u.persistent, u.short()));
+        let is = |e: &str, fast: bool, on: bool, short: &str| Some((e.to_string(), fast, on, short.to_string()));
+        assert_eq!(see("GPT-6.3 Astra low · ~/app"), is("low", false, false, "Low"));
+        assert_eq!(see("GPT-6.3 Astra low fast · ~/app"), is("low", true, false, "Low · Fast"));
+        assert_eq!(see("GPT-6.3 Astra persistent · ~"), is("", false, true, "Persistent"));
+        // A folder may be called like that, and a model without it has none.
+        assert_eq!(see("GPT-6.3 Astra low · ~/my fast persistent app"), is("low", false, false, "Low"));
+        assert_eq!(see("GPT-6-Luna low fast · ~"), is("low", false, false, "Low"));
+        let u = Used { effort: "high".into(), ..Default::default() }.with(Extra::Ultracode, true);
+        assert!(u.has(Extra::Ultracode) && u.short() == "High · Ultracode" && u.with(Extra::Ultracode, false).short() == "High");
     }
 
     #[test]

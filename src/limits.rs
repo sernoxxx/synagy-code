@@ -8,7 +8,7 @@
 
 use crate::config::{self, Config};
 use crate::host::{Msg, Send};
-use crate::lang::Lang;
+use crate::lang::{Lang, T};
 use crate::os;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -47,6 +47,31 @@ impl Bar {
         }
         Some(((window - left) as f32 / window as f32).clamp(0.0, 1.0))
     }
+
+    /// Where this ends if it goes on as it did since the window began. None while it is too early to tell.
+    pub fn outlook(&self, now: i64) -> Option<Outlook> {
+        let (over, used) = (self.pace(now)?, self.used as f32);
+        if over < 0.1 || self.used >= 100 {
+            return None;
+        }
+        let end = used / over;
+        if end > 100.0 {
+            let gone = over * self.window? as f32;
+            return Some(Outlook::Until(now + (gone * (100.0 - used) / used) as i64));
+        }
+        Some(if end >= 90.0 { Outlook::Fits } else { Outlook::Spare((100.0 - end).round() as u32) })
+    }
+}
+
+/// What becomes of a limit at this pace.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outlook {
+    /// Used up at this time, before it starts again.
+    Until(i64),
+    /// It lasts, and there is little left over.
+    Fits,
+    /// So many percent will be left over.
+    Spare(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -59,6 +84,12 @@ pub struct Limit {
 impl Limit {
     pub fn logo(&self) -> Option<&'static str> {
         crate::icons::logo(&self.name.to_lowercase())
+    }
+    /// The bar to say something about: the one that is used up first, or else the one with the longest window.
+    pub fn outlook(&self, now: i64) -> Option<(&Bar, Outlook)> {
+        let all = || self.bars.iter().filter_map(|b| Some((b, b.outlook(now)?)));
+        let first = all().filter_map(|(b, o)| if let Outlook::Until(at) = o { Some((at, b, o)) } else { None }).min_by_key(|x| x.0);
+        first.map(|(_, b, o)| (b, o)).or_else(|| all().max_by_key(|(b, _)| b.window))
     }
     pub fn tightest(&self) -> u32 {
         self.bars.iter().map(|b| b.used).max().unwrap_or(0)
@@ -697,9 +728,26 @@ impl When {
         if left < 86400 {
             return format!("{}h{:02}", left / 3600, left / 60 % 60);
         }
-        // Rounded up to the minute, because some clocks say 00:59:59.
-        let here = (at + 30).div_euclid(60) * 60 + ZONE.load(Relaxed);
-        format!("{} {:02}:{:02}", l.day(here.div_euclid(86400).rem_euclid(7) as usize), here.div_euclid(3600).rem_euclid(24), here.div_euclid(60).rem_euclid(60))
+        clock(at, l, true)
+    }
+}
+
+/// "Sat 01:00", or only "01:00". Rounded up to the minute, because some clocks say 00:59:59.
+fn clock(at: i64, l: Lang, day: bool) -> String {
+    let here = (at + 30).div_euclid(60) * 60 + ZONE.load(Relaxed);
+    let time = format!("{:02}:{:02}", here.div_euclid(3600).rem_euclid(24), here.div_euclid(60).rem_euclid(60));
+    if day { format!("{} {time}", l.day(here.div_euclid(86400).rem_euclid(7) as usize)) } else { time }
+}
+
+impl Outlook {
+    /// In words.
+    pub fn show(&self, now: i64, l: Lang) -> String {
+        match self {
+            // What lies within the next hours needs no day.
+            Outlook::Until(at) => l.t(T::pace_until).replacen("{}", &clock(*at, l, at - now >= 12 * 3600), 1),
+            Outlook::Fits => l.t(T::pace_fits).into(),
+            Outlook::Spare(p) => l.t(T::pace_spare).replacen("{}", &p.to_string(), 1),
+        }
     }
 }
 
@@ -768,6 +816,25 @@ mod tests {
         let k = kimi(&json!({"usages": {"limit_5h": {"used_ratio": 0.25, "reset_time": "2027-01-02T00:00:00Z"}, "limit_7d": {"used_ratio": 0.5}}}));
         assert_eq!(k.bars, [bar("5h", 25.0, When::At(days(2027, 1, 2) * 86400)), bar("Week", 50.0, When::Unknown)]);
         assert_eq!(kimi(&json!({"usage": {"limit": "200", "remaining": "150"}})).bars, [bar("Week", 25.0, When::Unknown)]);
+    }
+
+    #[test]
+    fn looks_ahead() {
+        let now = 1_000_000;
+        // Half of five hours is over.
+        let of = |used: f64| bar("5h", used, When::At(now + 9000));
+        assert_eq!(of(80.0).outlook(now), Some(Outlook::Until(now + 2250)));
+        assert_eq!([of(46.0), of(50.0), of(20.0), of(0.0)].map(|b| b.outlook(now)), [Some(Outlook::Fits), Some(Outlook::Fits), Some(Outlook::Spare(60)), Some(Outlook::Spare(100))]);
+        // Used up already, too early to tell, or no idea when it starts again.
+        assert_eq!([of(100.0), bar("5h", 3.0, When::At(now + 17000)), bar("5h", 40.0, When::Unknown)].map(|b| b.outlook(now)), [None; 3]);
+        // What is used up first counts, or else the longest window.
+        let week = |used: f64| bar("Week", used, When::At(now + 2 * 86400));
+        let both = |a: f64, b: f64| Limit { name: "Claude".into(), bars: vec![of(a), week(b)], money: None }.outlook(now).map(|(b, o)| (b.label.clone(), o));
+        assert_eq!(both(80.0, 90.0), Some(("5h".into(), Outlook::Until(now + 2250))));
+        assert_eq!(both(20.0, 50.0), Some(("Week".into(), Outlook::Spare(30))));
+        assert!(matches!(both(20.0, 90.0), Some((l, Outlook::Until(_))) if l == "Week"));
+        assert_eq!(Outlook::Spare(30).show(now, Lang::En), "Room to spare, about 30 % will be left");
+        assert!(Outlook::Until(now + 2250).show(now, Lang::De).starts_with("Zu schnell, reicht nur bis ") && Lang::all().all(|l| Outlook::Until(now).show(now, l).contains(':')));
     }
 
     #[test]
