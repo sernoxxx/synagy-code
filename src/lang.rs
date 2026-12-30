@@ -204,6 +204,9 @@ words! {
     per_picture: "Paid per picture", "Kostet pro Bild";
     not_there: "Not set up", "Nicht eingerichtet";
     limits: "Used so far, and when it starts again", "Verbraucht und wann es neu startet";
+    pace_until: "Too fast, lasts only until {}", "Zu schnell, reicht nur bis {}";
+    pace_fits: "At this pace it lasts just right", "Bei diesem Tempo reicht es genau";
+    pace_spare: "Room to spare, about {} % will be left", "Noch Luft, etwa {} % bleiben übrig";
     left: "left", "übrig";
     show_context: "Show how full the context is", "Zeigen, wie voll der Kontext ist";
     notify: "Notifications while the window is not in front", "Benachrichtigungen, wenn das Fenster nicht vorne ist";
@@ -401,6 +404,9 @@ words! {
     runs: "Running now", "Läuft gerade";
     model: "Model", "Modell";
     effort: "Effort", "Effort";
+    ultracode: "Several agents work on every task. Uses much more of your limit.", "Mehrere Agents arbeiten an jeder Aufgabe. Verbraucht viel mehr von deinem Limit.";
+    fast: "Answers faster. Uses more of your limit.", "Antwortet schneller. Verbraucht mehr von deinem Limit.";
+    persistent: "Keeps working on long tasks by itself, until you turn it off.", "Arbeitet an langen Aufgaben von selbst weiter, bis du es ausschaltest.";
     search: "Type to search", "Tippen zum Suchen";
     no_model: "Not found", "Nicht gefunden";
     models_loading: "Loading", "Lädt";

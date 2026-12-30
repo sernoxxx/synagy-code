@@ -16,6 +16,12 @@ A long file or a long change stays in the terminal above the card, so you can re
 
 A message that you send while Claude Code works waits until it has time. It stands above the text field then: **Send now** has it read at once, **Edit** brings it back to you. The other agents take such a message up by themselves.
 
+## Which agents it knows
+
+Claude Code, Codex, Antigravity, Gemini, OpenCode, Cursor, Copilot, Aider, Amp, Auggie, Cline, CodeBuddy, Command Code, Continue, Crush, Devin, Droid, Goose, Grok, Hermes, Junie, Kilo Code, Kimi, Kiro, Letta Code, Maki, Mastra Code, Mistral Vibe, Muse, Oh My Pi, OpenHands, Pi, Qoder and Qwen Code.
+
+For Aider, Auggie, CodeBuddy, Command Code, Continue, Crush, Goose, Junie, Mastra Code, Mistral Vibe, Oh My Pi and OpenHands it goes by the screen, as with your own agents: they work while it changes, and there is no **?** when they ask.
+
 ## An agent is missing
 
 The list for new sessions has every agent whose command is found on this computer, and it is read again each time you open it. **Agent missing?** in that list shows which ones were not found, and the command that was looked for. A desktop app alone is not enough: OpenCode, for example, needs `opencode` in the terminal. Take its version 2 (`npm install -g @opencode/cli`): the older `opencode-ai` stops with "Database is not empty and has no session table" once a newer OpenCode was used on the same computer. On Windows, agents inside WSL are not found.
@@ -23,6 +29,8 @@ The list for new sessions has every agent whose command is found on this compute
 ## Model and effort
 
 Both stand in the text field of a session. Click them to pick another, always from what this agent offers. Pull the effort with the mouse or turn it with the wheel. This works with Claude Code, Codex, Antigravity, OpenCode and Hermes, and it is done with the agent's own command. What that means for each of them stands under [Good to know](good-to-know.md).
+
+What an agent has beside its levels stands below them as a switch: **Ultracode** in Claude Code, **Fast** and **Persistent** in Codex, for the models that offer them. Ultracode and Fast use more of your limit. Fast and Persistent only count for the session you turn them on in.
 
 What you pick last is what new sessions start with, for each agent by itself. It does not matter whether you pick it here or with the agent's own command. In Claude Code, an effort that you pick for one session only stays in that session, except for Max and Ultracode, which it never saves. Your own agents start with exactly the command you gave them.
 

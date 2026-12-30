@@ -1102,3 +1102,23 @@ uk = "Те, що ти кажеш, тепер записує TinyASR на тво�
 vi = "Những gì bạn nói giờ được TinyASR viết lại ngay trên máy của bạn. Nó biết cả 31 ngôn ngữ của cửa sổ, chỉ tải 35 đến 75 MB thay vì 500, và bạn thấy từng từ ngay khi đang nói. Nếu bạn đã có Parakeet hay mô hình khác, micro sẽ hỏi một lần và bạn có thể giữ lại."
 zh-Hans = "你说的话现在由本机的 TinyASR 写下来。它支持窗口的全部 31 种语言，只需下载 35 到 75 MB，而不是 500，说话时就能看到每个字。如果你已经有 Parakeet 或其他模型，麦克风会问一次，你也可以继续使用原来的。"
 zh-Hant = "你說的話現在由本機的 TinyASR 寫下來。它支援視窗的全部 31 種語言，只需下載 35 到 75 MB，而不是 500，說話時就能看到每個字。如果你已經有 Parakeet 或其他模型，麥克風會問一次，你也可以繼續使用原來的。"
+
+[[change]]
+en = "Ultracode can be turned on and off below the effort of Claude Code. In Codex the same place has Fast and Persistent, for the models that offer them. What is on stands beside the model in the text field."
+de = "Ultracode lässt sich unter dem Effort von Claude Code an- und ausschalten. In Codex stehen dort Fast und Persistent, bei den Modellen, die das anbieten. Was an ist, steht neben dem Modell im Textfeld."
+
+[[change]]
+en = "Hermes has the efforts Minimal and Ultra too."
+de = "Hermes hat jetzt auch die Effort-Stufen Minimal und Ultra."
+
+[[change]]
+en = "The limits look ahead. Below the bars stands whether you are too fast and until when it lasts, whether it is just enough, or how much will be left over when it starts again."
+de = "Die Limits schauen voraus. Unter den Balken steht, ob du zu schnell bist und bis wann es reicht, ob es genau passt, oder wie viel beim Neustart übrig bleibt."
+
+[[change]]
+en = "Ten more agents stand in the list for new sessions as soon as they are installed: Aider, Auggie, CodeBuddy, Command Code, Continue, Crush, Goose, Junie, Mistral Vibe and OpenHands. Nearly every agent shows its own logo now."
+de = "Zehn weitere Agents stehen in der Liste für neue Sessions, sobald sie installiert sind: Aider, Auggie, CodeBuddy, Command Code, Continue, Crush, Goose, Junie, Mistral Vibe und OpenHands. Fast jeder Agent zeigt jetzt sein eigenes Logo."
+
+[[change]]
+en = "Mastra Code and Oh My Pi no longer look ready while they work."
+de = "Mastra Code und Oh My Pi sehen nicht mehr bereit aus, während sie arbeiten."

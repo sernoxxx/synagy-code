@@ -1009,11 +1009,11 @@ fn look_after(s: &Session, g: &mut Inner, table: Option<&HashMap<i32, procs::Pro
     let title = g.term.title.trim_start_matches(|c: char| !c.is_alphanumeric() && !"/~([\"'".contains(c)).trim().to_string();
     g.pane.title = title;
     if let Some(a) = g.pane.agent.clone() {
-        if g.read != g.term.count || g.rests.is_some() || g.pane.own.is_some() {
+        if g.read != g.term.count || g.rests.is_some() || g.pane.own.is_some() || !agents::read_from_screen(&a) {
             g.read = g.term.count;
             let now = match agents::state(&a, &agents::Shown { screen: &g.term.screen(), title: &g.term.title, progress: &g.term.progress }) {
                 Some(s) => Some(s),
-                None if g.pane.own.as_ref() == Some(&a) => {
+                None if g.pane.own.as_ref() == Some(&a) || !agents::read_from_screen(&a) => {
                     // Nobody knows its screen: it works as long as that changes. What stands there first is not work.
                     let works = g.term.drawn.elapsed() < Duration::from_millis(2500) && g.since.elapsed() > Duration::from_secs(4);
                     Some((if works { Status::Working } else { Status::Idle }, true))

@@ -2,6 +2,14 @@
 
 # Changelog
 
+## 0.5.7
+
+- Ultracode can be turned on and off below the effort of Claude Code. In Codex the same place has Fast and Persistent, for the models that offer them. What is on stands beside the model in the text field.
+- Hermes has the efforts Minimal and Ultra too.
+- The limits look ahead. Below the bars stands whether you are too fast and until when it lasts, whether it is just enough, or how much will be left over when it starts again.
+- Ten more agents stand in the list for new sessions as soon as they are installed: Aider, Auggie, CodeBuddy, Command Code, Continue, Crush, Goose, Junie, Mistral Vibe and OpenHands. Nearly every agent shows its own logo now.
+- Mastra Code and Oh My Pi no longer look ready while they work.
+
 ## 0.5.6
 
 - The bar beside a session stays out of sight until the mouse comes near it, and fills the whole part that you are reading in white. When you drag it or turn the wheel over it, the text glides along.

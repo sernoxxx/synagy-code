@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use swash::scale::{image::Content, Render, ScaleContext, Source, StrikeWith};
 use swash::text::{ClusterBreak, Codepoint, Script};
-use swash::zeno::{Cap, Format, Join, Mask, Stroke, Transform, Vector};
+use swash::zeno::{Cap, Fill, Format, Join, Mask, Stroke, Transform, Vector};
 use swash::{CacheKey, FontRef};
 
 /// Glyphs are looked up thousands of times a frame, so these maps use a short hash.
@@ -370,6 +370,9 @@ impl Text {
                 st.cap(Cap::Round).join(Join::Round);
                 if line > 0 {
                     m.style(st);
+                } else {
+                    // The logos are made for this rule: where two parts lie over each other, there is a hole.
+                    m.style(Fill::EvenOdd);
                 }
                 let (data, p) = m.render();
                 Some((p.left as f32, -p.top as f32, p.width as usize, p.height as usize, data, false, 0))

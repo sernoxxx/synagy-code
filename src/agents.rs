@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 
 /// Every agent: its name, the words its program goes by, and what is known about its screen.
-const KNOWN: [(&str, &[&str], &str); 24] = [
+const KNOWN: [(&str, &[&str], &str); 34] = [
     ("claude", &["claude", "claude-code"], include_str!("../assets/agents/claude.toml")),
     ("codex", &["codex"], include_str!("../assets/agents/codex.toml")),
     ("agy", &["agy", "antigravity", "antigravity-cli"], include_str!("../assets/agents/antigravity.toml")),
@@ -33,12 +33,23 @@ const KNOWN: [(&str, &[&str], &str); 24] = [
     ("pi", &["pi"], include_str!("../assets/agents/pi.toml")),
     ("qodercli", &["qodercli", "qoderclicn", "qoder"], include_str!("../assets/agents/qodercli.toml")),
     ("qwen", &["qwen", "qwen-code"], include_str!("../assets/agents/qwen.toml")),
+    // Of these nobody has written down the screen yet: they work as long as it changes.
+    ("aider", &["aider"], ""),
+    ("auggie", &["auggie"], ""),
+    ("codebuddy", &["codebuddy", "cbc", "codebuddy-code"], ""),
+    ("command-code", &["command-code", "commandcode", "cmdc"], ""),
+    ("continue", &["cn"], ""),
+    ("crush", &["crush"], ""),
+    ("goose", &["goose"], ""),
+    ("junie", &["junie"], ""),
+    ("openhands", &["openhands"], ""),
+    ("vibe", &["vibe"], ""),
 ];
 
 /// Programs that run others: what counts is the file they were given.
 const RUNNERS: [&str; 9] = ["node", "bun", "deno", "sh", "bash", "zsh", "fish", "cmd", "powershell"];
 /// Agents whose file has a name that says nothing, by the package they lie in.
-const PACKAGES: [(&str, &str); 7] = [
+const PACKAGES: [(&str, &str); 10] = [
     ("@oh-my-pi/pi-coding-agent/", "omp"),
     ("/pi-coding-agent/", "pi"),
     ("@moonshot-ai/kimi-code/", "kimi"),
@@ -46,6 +57,9 @@ const PACKAGES: [(&str, &str); 7] = [
     ("/mastracode/", "mastracode"),
     ("@letta-ai/letta-code/", "letta"),
     ("@google/gemini-cli/", "gemini"),
+    ("@augmentcode/auggie/", "auggie"),
+    ("@jetbrains/junie", "junie"),
+    ("/command-code/", "command-code"),
 ];
 
 fn plain(word: &str) -> String {
@@ -190,9 +204,9 @@ pub struct Shown<'a> {
 }
 
 /// What an agent does. The second value says that it shows this clearly, instead of only showing nothing else.
-/// None if its screen tells nothing right now.
+/// None if its screen tells nothing right now, or if nobody has written down what it looks like.
 pub fn state(agent: &str, s: &Shown) -> Option<(Status, bool)> {
-    let k = known().iter().find(|k| k.agent == agent)?;
+    let k = known().iter().find(|k| k.agent == agent && !k.rules.is_empty())?;
     let hit = k.rules.iter().find(|(r, g)| {
         let t = part(s, &r.region);
         g.fits(t, &t.to_lowercase())
@@ -205,6 +219,11 @@ pub fn state(agent: &str, s: &Shown) -> Option<(Status, bool)> {
         Some(State::Idle) => Some((Status::Idle, r.visible_idle)),
         Some(State::Unknown) | None => None,
     }
+}
+
+/// Whether somebody has written down what the screen of this agent looks like.
+pub fn read_from_screen(agent: &str) -> bool {
+    known().iter().any(|k| k.agent == agent && !k.rules.is_empty())
 }
 
 /// The part of the screen that a rule looks at.
@@ -297,6 +316,20 @@ mod tests {
         for other in ["-bash", "bash -c claude", "vim claude.md", "node server.js", "python3 -c codex", "cat /tmp/codex"] {
             assert_eq!(named(&args(other)), None, "{other}");
         }
+    }
+
+    #[test]
+    fn agents_without_a_written_screen() {
+        // Their state comes from whether the screen changes, so nothing may claim that they rest.
+        for a in ["aider", "goose", "crush", "junie", "vibe", "mastracode", "omp"] {
+            assert!(!read_from_screen(a) && says(a, "Thinking") == None, "{a}");
+        }
+        assert!(read_from_screen("claude") && read_from_screen("cursor") && read_from_screen("pi"));
+        assert_eq!(named(&args("/usr/bin/python3 /home/me/.local/bin/aider --model x")), Some("aider"));
+        assert_eq!(named(&args("node /usr/lib/node_modules/@augmentcode/auggie/auggie-v2.mjs")), Some("auggie"));
+        assert_eq!(named(&args("node /usr/lib/node_modules/@jetbrains/junie/bin/index.js")), Some("junie"));
+        assert_eq!(named(&args("node /usr/lib/node_modules/command-code/dist/index.mjs")), Some("command-code"));
+        assert_eq!(named(&args("node /usr/lib/node_modules/@continuedev/cli/dist/cn.js")), Some("continue"));
     }
 
     #[test]

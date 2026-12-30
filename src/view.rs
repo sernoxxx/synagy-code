@@ -4,6 +4,7 @@ use crate::app::*;
 use crate::check::Do;
 use crate::gfx::{fade, mix, rgb, Rgba, Shine};
 use crate::host::Status;
+use crate::models::Extra;
 use crate::icons;
 use crate::lang::T;
 use crate::links::{self, Link};
@@ -1147,9 +1148,10 @@ impl App {
         crate::models::known(s.pane.agent.as_deref()?)?;
         let (id, used) = (s.id().to_string(), s.uses());
         let slim = self.field.goal().w < 600.0;
+        let effort = if slim { String::new() } else { used.short() };
         let name = if used.model.is_empty() { self.lang.t(T::model).into() } else { used.model };
         let name = self.t.fit(&self.b, &name, if slim { 96.0 } else { 190.0 }, 14.0, 420);
-        Some((id, name, if slim { String::new() } else { crate::models::label(&used.effort) }))
+        Some((id, name, effort))
     }
 
     /// What the button for the mode shows, in the words of the agent.
@@ -1519,6 +1521,15 @@ impl App {
                     v.push(Row::Title(l.t(T::effort).into()));
                     v.push(Row::Lever { id: id.clone(), at: m.efforts.iter().position(|e| *e == used.effort), levels: m.efforts.clone() });
                 }
+                for x in now.filter(|_| self.find.is_empty()).map_or(&[][..], |m| &m.extras) {
+                    let what = match x {
+                        Extra::Ultracode => T::ultracode,
+                        Extra::Fast => T::fast,
+                        Extra::Persistent => T::persistent,
+                    };
+                    v.push(Row::Switch { logo: None, text: format!("{x:?}"), on: used.has(*x), act: Act::Extra(id.clone(), *x) });
+                    v.push(Row::Note(l.t(what).into()));
+                }
                 v.push(Row::Title(if !self.find.is_empty() { self.find.clone() } else { l.t(if long { T::search } else { T::model }).into() }));
                 let find = self.find.to_lowercase();
                 let many = list.iter().any(|m| m.by != list[0].by);
@@ -1603,7 +1614,7 @@ impl App {
             Row::Item { sub, .. } if !sub.is_empty() => 52.0,
             Row::Run(t, _) => 14.0 + 20.0 * self.t.wrap(&self.b, t, inner - 78.0, 14.0, 420).len().min(6) as f32,
             Row::Lever { .. } => 76.0,
-            Row::Service(l) => 44.0 + 24.0 * l.bars.len() as f32,
+            Row::Service(l) => 44.0 + 24.0 * l.bars.len() as f32 + if l.outlook(crate::limits::now()).is_some() { 24.0 } else { 0.0 },
             _ => self.own_row_height(row, inner),
         }
     }
@@ -1740,6 +1751,13 @@ impl App {
                     let when = self.t.fit(&self.b, &when, after, 14.0, 420);
                     let w = self.t.width(&self.b, &when, 14.0, 420);
                     self.txt(r.right() - 14.0 - w, y, &when, 14.0, 420, t3());
+                }
+                // What becomes of it at this pace, below the bars.
+                if let Some((q, o)) = l.outlook(now) {
+                    let y = r.y + 48.0 + 24.0 * l.bars.len() as f32;
+                    let t = if l.bars.len() > 1 { format!("{}: {}", named(&q.label), o.show(now, lang)) } else { o.show(now, lang) };
+                    let soon = matches!(o, crate::limits::Outlook::Until(_));
+                    self.short(left, y, &t, r.w - 28.0, 14.0, if soon { 600 } else { 420 }, if soon { warning() } else { tx() });
                 }
             }
             Row::Lever { id, levels, at } => {
