@@ -23,12 +23,14 @@ use crate::runs;
 use crate::session::{without_notes, Boosted, Given, Role, Session, Shot};
 use crate::settings::{Field, Form, Hue, Page, Pick, Slide, Tab, Toggle};
 use crate::sounds::{Player, Sound};
+use crate::speech::{self, Post, Speech};
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
 use crate::text::{self, Text};
 use crate::theme::Tint;
 use crate::tree::{self, Divider, Node, Side};
 use crate::update::{self, News};
+use crate::tiny;
 use crate::voice::{self, Fail, Rec, Stopped, Voice};
 use crate::walls::Walls;
 use crate::web::{self, Mouse, Web};
@@ -209,6 +211,9 @@ pub enum Act {
     SignIn,
     Voice,
     VoiceUse(&'static str),
+    /// No to TinyASR: the model that is here already stays, and listens right away.
+    VoiceKeep,
+    VoiceStop,
     KeyPage(&'static str),
     KeyPaste,
     ViewClose,
@@ -225,6 +230,8 @@ pub enum Card {
     New { cwd: String, at: Option<(String, Side)> },
     Settings,
     Voice,
+    /// Whether somebody with an older model on this computer wants TinyASR.
+    Newer,
     Key(&'static str),
     Menu { id: String, x: f32, y: f32 },
     Sure { id: String, x: f32, y: f32 },
@@ -250,8 +257,8 @@ pub enum Drag {
     Side { x: f32, side: f32 },
     Shade(bool),
     Select,
-    /// The bar beside a session, and how far below the beginning of its light part the mouse took hold.
-    Bar { id: String, by: f32 },
+    /// The bar beside a session.
+    Bar(String),
     Web,
     /// In the visual check: its slider, its time, or the picture itself.
     CheckCut,
@@ -387,6 +394,14 @@ pub struct App {
     pub pill_x: Vec<Spring>,
     pub edit: Edit,
     pub lines: Vec<(usize, usize)>,
+    /// The message as it shows, with what is being said in it. The lines are those of this text.
+    pub speech: Speech,
+    /// What was understood so far of what is being said.
+    pub hears: String,
+    /// How many words of it show already, and since when. See `speech.rs`.
+    pub told: (usize, f64),
+    /// It goes out as soon as it is written down.
+    pub post: Option<Post>,
     pub first_line: usize,
     pub caret: (Spring, Spring),
     pub hold: Vec<PathBuf>,
@@ -553,6 +568,10 @@ impl App {
             pill_x: vec![],
             edit: Edit::default(),
             lines: vec![(0, 0)],
+            speech: Speech::default(),
+            hears: String::new(),
+            told: (0, 0.0),
+            post: None,
             first_line: 0,
             caret: (Spring::px(0.0, 1400.0, 1.0), Spring::px(0.0, 1400.0, 1.0)),
             hold: vec![],
@@ -1374,7 +1393,8 @@ impl App {
     pub fn fold(&mut self) {
         let max = self.field_text_width();
         let mut out = vec![];
-        let text = std::mem::take(&mut self.edit.text);
+        self.speech = self.with_speech();
+        let text = std::mem::take(&mut self.speech.text);
         let mut start = 0;
         for para in text.split('\n') {
             let (mut a, mut x, mut gap, mut last) = (start, 0.0, None, ' ');
@@ -1397,11 +1417,11 @@ impl App {
             out.push((a, start + para.len()));
             start += para.len() + 1;
         }
-        let at = self.edit.at;
+        let at = self.speech.caret(self.edit.at);
         let row = out.iter().rposition(|l| l.0 <= at).unwrap_or(0);
         let (from, to) = out[row];
         let x = self.t.caret(&self.b, &text[from..to], at.clamp(from, to) - from, 16.0, 420);
-        self.edit.text = text;
+        self.speech.text = text;
         self.caret.0.t = x;
         self.caret.1.t = row as f32 * 24.0;
         let show = out.len().min(8);
@@ -1460,7 +1480,7 @@ impl App {
         let top = f.bottom() - 16.0 - 24.0 * self.lines.len().min(8) as f32;
         let row = (self.first_line as f32 + ((y - top) / 24.0).floor()).clamp(0.0, self.lines.len() as f32 - 1.0) as usize;
         let (a, b) = self.lines[row];
-        a + self.t.nearest(&self.b, &self.edit.text[a..b], x - f.x - 56.0, 16.0, 420)
+        self.speech.back(a + self.t.nearest(&self.b, &self.speech.text[a..b], x - f.x - 56.0, 16.0, 420))
     }
 
     pub fn full(&self) -> bool {
@@ -1468,6 +1488,9 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.waits_for_words() {
+            return;
+        }
         // A command stands in the agent's box already.
         if let Some(s) = self.focused_mut().filter(|s| s.slash > 0) {
             s.slash = 2;
@@ -1496,8 +1519,8 @@ impl App {
             let Some(id) = self.focus.clone() else { return };
             // Enter once more while it is being rewritten: then it goes out as it is.
             let waits = self.going.iter().position(|g| g.id == id).map(|i| self.going.remove(i)).is_some();
-            if !waits && self.wants_boost(&text) {
-                return self.start_boost(id, text);
+            if !waits && self.wants_boost(&id, &text) {
+                return self.start_boost(id, text, self.hold.clone());
             }
             let hold = self.hold.clone();
             match self.say_answer(&id, &text, &hold) {
@@ -1678,16 +1701,16 @@ impl App {
     pub fn boosting(&self) -> bool {
         self.going.iter().any(|g| self.focus.as_ref() == Some(&g.id) && g.text == self.edit.text.trim())
     }
-    fn wants_boost(&self, text: &str) -> bool {
-        let Some(s) = self.focused() else { return false };
+    fn wants_boost(&self, id: &str, text: &str) -> bool {
+        let Some(s) = self.session(id) else { return false };
         let Some(agent) = s.pane.agent.as_deref() else { return false };
         self.cfg.boost.on && s.boosted.is_none() && !s.asks() && !boost::plain(text) && boost::who(&self.cfg.boost).is_some() && !boost::by_itself(agent)
     }
-    fn start_boost(&mut self, id: String, text: String) {
+    fn start_boost(&mut self, id: String, text: String, hold: Vec<PathBuf>) {
         self.boosts += 1;
-        let about = self.focused().filter(|_| self.cfg.boost.context).map_or(String::new(), Session::about);
+        let about = self.session(&id).filter(|_| self.cfg.boost.context).map_or(String::new(), Session::about);
         boost::run(self.boosts, self.cfg.boost.clone(), text.clone(), about, self.send.clone());
-        self.going.push(Going { n: self.boosts, id, text, hold: self.hold.clone() });
+        self.going.push(Going { n: self.boosts, id, text, hold });
         self.wake();
     }
     fn boosted(&mut self, n: u64, r: Result<boost::Out, String>) {
@@ -1807,17 +1830,23 @@ impl App {
         self.note = Some((self.lang.t(t).into(), self.now + secs));
     }
 
-    /// The language that is probably spoken: the one that was chosen, or that of the window.
-    pub fn speaks(&self) -> Lang {
-        lang::spoken(&self.cfg.spoken).unwrap_or(self.lang)
+    /// The language that is spoken, as far as anybody knows.
+    pub fn says(&self) -> voice::Says {
+        voice::Says { chosen: lang::spoken(&self.cfg.spoken), window: self.lang }
     }
 
     /// The microphone button: listen, and stop listening.
     fn talk(&mut self) {
+        let l = self.says();
+        let by = voice::used(&self.cfg.voice, l).to_string();
         match std::mem::replace(&mut self.voice, Voice::Off) {
             Voice::Listening(r) => self.heard_all(r),
             Voice::Writing(n) => self.voice = Voice::Writing(n),
-            v if !voice::ready(&self.cfg.voice, self.speaks()) => {
+            v if by == voice::OLDER && self.cfg.voice != by && self.loading.is_none() => {
+                self.voice = v;
+                self.toggle(Card::Newer);
+            }
+            v if !voice::ready(&by, l) => {
                 self.voice = v;
                 self.toggle(Card::Voice);
             }
@@ -1825,9 +1854,10 @@ impl App {
             Voice::Off => {
                 self.card = None;
                 self.note = None;
-                let rec = if voice::streams(&self.cfg.voice, self.speaks()) {
+                (self.hears, self.told) = (String::new(), (0, 0.0));
+                let rec = if let Some(w) = voice::live(&by, l) {
                     self.heard += 1;
-                    Rec::start_local(self.heard, self.send.clone())
+                    Rec::start_live(self.heard, l, w, self.send.clone())
                 } else {
                     Rec::start_buffered()
                 };
@@ -1835,6 +1865,7 @@ impl App {
                     Some(r) => {
                         self.voice = Voice::Listening(r);
                         self.play(Sound::MicOn);
+                        self.show_speech();
                     }
                     None => self.say(T::no_mic, 6.0),
                 }
@@ -1851,6 +1882,8 @@ impl App {
             }
             Stopped::Buffered(sound) => {
                 if voice::silent(&sound) {
+                    self.post = None;
+                    self.show_speech();
                     self.say(T::heard_nothing, 4.0);
                 } else {
                     self.write_down(Arc::new(sound));
@@ -1862,17 +1895,28 @@ impl App {
         self.heard += 1;
         self.said = Some(sound.clone());
         self.voice = Voice::Writing(self.heard);
-        voice::write_down(self.heard, &self.cfg, self.lang, sound, self.send.clone());
+        voice::write_down(self.heard, &self.cfg, self.says(), sound, self.send.clone());
     }
     fn heard(&mut self, r: Result<String, Fail>) {
-        let said = self.said.take();
+        let (said, mut post) = (self.said.take(), self.post.take());
         self.voice = Voice::Off;
+        (self.hears, self.told) = (String::new(), (0, 0.0));
+        self.show_speech();
         let e = match r {
             Ok(t) if t.is_empty() => return self.say(T::heard_nothing, 4.0),
             Ok(t) => {
+                let here = post.as_ref().is_none_or(|p| self.focus.as_ref() == Some(&p.id) || self.session(&p.id).is_none());
+                if let Some(p) = post.take_if(|_| !here) {
+                    return self.post_there(p, &t);
+                }
                 let raw = self.focused().is_some_and(Session::raw);
-                let gap = !raw && self.edit.before_caret().is_some_and(|c| !c.is_whitespace());
-                return self.put(&if gap { format!(" {t}") } else { t }, raw);
+                let t = if raw { t } else { speech::between(self.edit.before_caret(), &t, self.edit.after_caret()) };
+                self.put(&t, raw);
+                // An agent that asks something by now would take it for the answer.
+                if !raw && post.is_some_and(|p| self.focus == Some(p.id) && (p.asked || !self.focused().is_some_and(Session::asks))) {
+                    self.submit();
+                }
+                return;
             }
             Err(e) => e,
         };
@@ -1901,6 +1945,29 @@ impl App {
                 self.say(T::key_saved, 5.0);
             }
             Err(e) => self.note = Some((e.to_string(), self.now + 6.0)),
+        }
+    }
+    /// The message that was sent while somebody spoke is written down, and its session is not the one in front any more.
+    fn post_there(&mut self, p: Post, words: &str) {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id() == p.id) else { return };
+        let mut e = p.was;
+        if e.text != s.draft {
+            e.set(&s.draft);
+        }
+        e.insert(&speech::between(e.before_caret(), words, e.after_caret()));
+        let text = e.text.trim().to_string();
+        s.draft = text.clone();
+        // Here, too. So it waits there, like everything that was begun.
+        if p.making || (!p.asked && Session::asks(s)) {
+            return;
+        }
+        if self.wants_boost(&p.id, &text) {
+            return self.start_boost(p.id, text, p.hold);
+        }
+        self.deliver(&p.id, &text, &text, &p.hold, false);
+        self.play(Sound::Sent);
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id() == p.id) {
+            s.draft.clear();
         }
     }
     fn use_voice(&mut self, id: &str) {
@@ -2071,10 +2138,20 @@ impl App {
                 self.arrange(false);
             }
             Msg::HeardPart(n, text) => {
-                if let Voice::Listening(r) = &mut self.voice {
-                    if r.stream_id() == Some(n) {
-                        r.preview = text;
-                    }
+                // The last words come while the rest is being written down already.
+                if match &self.voice {
+                    Voice::Listening(r) => r.stream_id() == Some(n),
+                    Voice::Writing(m) => *m == n,
+                    _ => false,
+                } {
+                    self.hears = text;
+                    self.show_speech();
+                }
+            }
+            Msg::Learns(n, l, mb) => {
+                if matches!(&self.voice, Voice::Listening(r) if r.stream_id() == Some(n)) || matches!(self.voice, Voice::Writing(m) if m == n) {
+                    let name = if self.t.can(l.name()) { l.name() } else { l.english() };
+                    self.note = Some((self.lang.t(T::voice_learns).replace("{}", &format!("{name}, {mb} MB")), self.now + 12.0));
                 }
             }
             Msg::Heard(n, r) => {
@@ -2132,7 +2209,6 @@ impl App {
         let (_, _, ch, _) = self.cell(false);
         let ch = ch / self.scale;
         let calm = self.now - self.scrolled > 0.5 && self.now - self.sized > 0.8;
-        let held = matches!(self.drag, Drag::Bar { .. });
         let (now, words) = (self.now, self.words());
         let Some(i) = self.at(&id) else { return };
         let s = &mut self.sessions[i];
@@ -2145,6 +2221,7 @@ impl App {
         // What stands there now was said before: no box and no question of the agent.
         let away = s.place.up > 0;
         let went = std::mem::take(&mut s.went);
+        s.first = s.place.above.saturating_sub(s.place.up);
         let own = if away { None } else { n.input_box() };
         // The agent may not have drawn the first character yet.
         if own.as_ref().is_some_and(|b| !b.text.is_empty()) {
@@ -2201,9 +2278,11 @@ impl App {
         // agent: cutting those would make everything jump whenever its status line comes and goes.
         let end = if bare || away || list { end } else { (0..2).fold(end, |e, _| if e > 1 && shown.blank(e - 1) { e - 1 } else { e }) };
         if same && (!bare || went != 0) {
-            let d = (end as i32 - s.end as i32 + shift) as f32 * ch;
+            // On its way to a line, `glide` says where the text stands.
+            let by = if s.glide.is_some() { 0 } else { shift };
+            let d = (end as i32 - s.end as i32 + by) as f32 * ch;
             // A leap only slides in from the side that it came from.
-            let slide = if went == 0 || held { 0.0 } else { went.signum() as f32 * h as f32 * ch * 0.1 };
+            let slide = went.signum() as f32 * h as f32 * ch * 0.1;
             s.off.x = if d.abs() < h as f32 * ch * 0.7 { s.off.x + d } else { slide };
         }
         s.end = end;
@@ -2385,11 +2464,16 @@ impl App {
             Act::Small(id) | Act::Mark(id) => self.go(&id),
             Act::Part(id, i) => {
                 let Some(s) = self.session(&id) else { return };
-                let Some(p) = self.bar_of(s).and_then(|b| b.1.pieces.get(i).copied()) else { return };
-                let (top, ask) = (s.place.above - s.place.up.min(s.place.above), p.from.saturating_sub(1));
-                let to = p.part.and_then(|k| s.parts.get(k)).map_or(0, |q| self.stop(s, q));
-                // Whoever is at the answer already wants to see its question.
-                self.seek(&id, if to.min(s.place.above) == top { ask } else { to });
+                if s.parts.is_empty() {
+                    return self.hold_bar(&id, self.mouse.1);
+                }
+                let Some((_, b)) = self.bar_of(s) else { return };
+                let Some(p) = b.pieces.get(i) else { return };
+                let answer = p.part.and_then(|k| s.parts.get(k)).map_or(0, |q| self.stop(s, q));
+                // Whoever is at the answer already wants to see its question. At the end several answers are in sight
+                // at once, so only the white piece counts as the one that is there.
+                let there = self.reads(s, &b) == Some(i) && self.top_of(s) == answer.min(s.place.above);
+                self.seek(&id, if there { p.from.saturating_sub(1) } else { answer }, Some(p.from));
             }
             Act::Away(id) => {
                 self.card = None;
@@ -2557,19 +2641,32 @@ impl App {
             }
             Act::Voice => self.talk(),
             Act::VoiceUse(id) => {
-                if id == voice::LOCAL && !voice::ready(id, self.speaks()) {
-                    if let Some((_, stop)) = &self.loading {
-                        stop.store(true, Relaxed);
-                    } else {
+                if id == voice::LOCAL && !voice::ready(id, self.says()) {
+                    if self.card == Some(Card::Newer) {
+                        // Here one sees how far it is.
+                        self.card = Some(Card::Voice);
+                    }
+                    // Whoever clicks once more wants it, too.
+                    if self.loading.is_none() {
                         let stop = Arc::new(AtomicBool::new(false));
                         self.loading = Some((0, stop.clone()));
-                        voice::install(voice::best(self.speaks()), stop, self.send.clone());
+                        let l = self.says();
+                        tiny::install(l.chosen, l.window, stop, self.send.clone());
                     }
-                } else if id != voice::LOCAL && (self.cfg.voice == id || !voice::ready(id, self.lang)) {
+                } else if voice::api(id).is_some() && (self.cfg.voice == id || !voice::ready(id, self.says())) {
                     // No second window over the settings: the key gets a page there.
                     if self.card == Some(Card::Settings) { self.set(Act::Page(Some(Page::Key(id)))) } else { self.open(Card::Key(id)) }
                 } else {
                     self.use_voice(id);
+                }
+            }
+            Act::VoiceKeep => {
+                self.use_voice(voice::OLDER);
+                self.talk();
+            }
+            Act::VoiceStop => {
+                if let Some((_, stop)) = &self.loading {
+                    stop.store(true, Relaxed);
                 }
             }
             Act::KeyPage(u) => browse(u),
@@ -2651,9 +2748,9 @@ impl App {
             return r.bottom() - 16.0 - s.end as f32 * ch;
         }
         if s.bare() {
-            return r.y + HEAD + 4.0 + s.off.x;
+            return r.y + HEAD + 4.0 + s.off.x + s.behind() * ch;
         }
-        self.text_end(s) - s.end as f32 * ch + s.off.x
+        self.text_end(s) - s.end as f32 * ch + s.off.x + s.behind() * ch
     }
     /// Where the text of a large session ends: above the text field, or above its answers.
     pub fn text_end(&self, s: &Session) -> f32 {
@@ -2698,11 +2795,9 @@ impl App {
                     (g.x.t, g.y.t) = (x, y);
                 }
             }
-            Drag::Bar { id, by } => {
-                let (id, by) = (id.clone(), *by);
-                if let Some((_, b, ..)) = self.session(&id).and_then(|s| self.bar_of(s)) {
-                    self.seek(&id, b.line(y - by).round() as usize);
-                }
+            Drag::Bar(id) => {
+                let id = id.clone();
+                self.hold_bar(&id, y);
             }
             Drag::Divider { d, x: x0, y: y0, a, b, sum } => {
                 let by = (if d.across { x - x0 } else { y - y0 }) / d.total * sum;
@@ -2783,13 +2878,7 @@ impl App {
                 self.wish = Some(Wish::Move);
             }
             Act::Body(id) if right => self.lift(id, false, x, y),
-            Act::Part(id, _) if !right => {
-                if let Some((_, _, a, b)) = self.session(&id).and_then(|s| self.bar_of(s)) {
-                    // Beside its light part, the bar jumps there and goes on from its middle.
-                    let by = if (a..=b).contains(&y) { y - a } else { (b - a) / 2.0 };
-                    self.drag = Drag::Bar { id, by };
-                }
-            }
+            Act::Part(id, _) if !right => self.drag = Drag::Bar(id),
             Act::Quick(i) if !right && i < self.pills.len() => {
                 self.drag = Drag::Quick { i, by: x - self.pills[i].0 };
             }
@@ -3079,8 +3168,8 @@ impl App {
         (!t.trim().is_empty()).then_some(t)
     }
 
-    /// The bar beside a session: where it is, its pieces, and which part of it is in sight.
-    pub fn bar_of(&self, s: &Session) -> Option<(Rect, Bar, f32, f32)> {
+    /// The bar beside a session: where it is, and its pieces.
+    pub fn bar_of(&self, s: &Session) -> Option<(Rect, Bar)> {
         if s.role != Role::Big || s.place.above == 0 {
             return None;
         }
@@ -3090,13 +3179,23 @@ impl App {
         if low - y < 80.0 {
             return None;
         }
-        let (top, seen) = (s.place.above.saturating_sub(s.place.up), s.end.max(1));
-        let b = Bar::new(y, low - y, s.place.above + seen, &s.parts);
-        let (from, to) = (b.y(top as f32), b.y((top + seen) as f32));
-        // It stays large enough to take hold of.
-        let more = (22.0 - (to - from)).max(0.0);
-        let from = (from - more * (from - y) / (low - y - (to - from)).max(1.0)).max(y);
-        Some((Rect::new(r.right() - if self.narrow() { 9.0 } else { 14.0 }, y, 0.0, low - y), b, from, to.max(from + 22.0).min(low)))
+        let b = Bar::new(y, low - y, s.place.above + s.end.max(1), &s.parts);
+        Some((Rect::new(r.right() - if self.narrow() { 9.0 } else { 14.0 }, y, 0.0, low - y), b))
+    }
+    /// Whether the mouse is close enough to the bar to bring it out, or holds it.
+    fn near_bar(&self, s: &Session, at: Rect) -> bool {
+        const NEAR: f32 = 72.0;
+        let ((x, y), right) = (self.mouse, s.r.now().right() + G);
+        match &self.drag {
+            Drag::Bar(id) => id == s.id(),
+            Drag::None | Drag::Press { .. } => self.card.is_none() && Rect::new(at.x - NEAR, at.y - 24.0, right - at.x + NEAR, at.h + 48.0).has(x, y),
+            _ => false,
+        }
+    }
+    /// The piece of the bar that is being read, or the one that was asked for as long as nobody goes on from there.
+    pub fn reads(&self, s: &Session, b: &Bar) -> Option<usize> {
+        let top = self.top_of(s);
+        b.at(s.pick.filter(|p| p.1 == top).map_or_else(|| crate::parts::read(top, s.place.above, s.end.max(1)) as usize, |p| p.0))
     }
     /// The line to show for a question and its answer: both if there is room, otherwise the answer.
     fn stop(&self, s: &Session, p: &Part) -> usize {
@@ -3104,34 +3203,50 @@ impl App {
     }
     /// The first line in sight, or the one that it is about to be: quick steps do not wait for each other.
     fn top_of(&self, s: &Session) -> usize {
-        s.aim.filter(|_| self.now - self.scrolled < 0.4).unwrap_or(s.place.above.saturating_sub(s.place.up))
+        s.aim.filter(|_| s.glide.is_some() || self.now - self.scrolled < 0.4).map_or(s.place.above.saturating_sub(s.place.up), |a| a.min(s.place.above))
     }
-    fn seek(&mut self, id: &str, line: usize) {
+    /// Glides to this line. `pick` is the line that was asked for, if it is another one.
+    fn seek(&mut self, id: &str, line: usize, pick: Option<usize>) {
         self.scrolled = self.now;
         self.wheel = 0.0;
         if let Some(s) = self.at(id).map(|i| &mut self.sessions[i]) {
+            let to = line.min(s.place.above);
             s.off.t = 0.0;
-            s.aim = Some(line.min(s.place.above));
-            if let Some(l) = &mut s.live {
-                l.seek(line);
-            }
+            // The end stays the end, also when more is written meanwhile.
+            s.aim = Some(if to == s.place.above { usize::MAX } else { to });
+            s.pick = pick.map(|l| (l, to));
+            let mut g = s.glide.unwrap_or(Spring::px(s.first as f32, 210.0, 1.0));
+            g.t = to as f32;
+            // Of a long way only the last bit is there to see, so that every way takes the same short time.
+            let far = s.end.max(1) as f32 * 1.5;
+            g.x = g.x.clamp(g.t - far, g.t + far);
+            s.glide = Some(g);
         }
         self.wake();
+    }
+    /// Goes to the place at this height of the bar. What is under the mouse is what one reads then, so the white piece
+    /// is always the one that the mouse holds.
+    fn hold_bar(&mut self, id: &str, y: f32) {
+        let Some(s) = self.session(id) else { return };
+        let Some((_, b)) = self.bar_of(s) else { return };
+        let l = b.line(y);
+        let to = crate::parts::top(l, s.place.above, s.end.max(1));
+        self.seek(id, to, Some(l as usize));
     }
     /// Goes to the answer before or after this one, and after the last one to the end.
     fn leap(&mut self, id: &str, d: i32) {
         let Some(s) = self.session(id).filter(|s| s.place.above > 0) else { return };
         let top = self.top_of(s);
-        let mut stops = s.parts.iter().map(|p| self.stop(s, p));
-        let to = if d < 0 { stops.rfind(|l| *l < top).unwrap_or(0) } else { stops.find(|l| *l > top).unwrap_or(s.place.above) };
-        self.seek(id, to);
+        let mut stops = s.parts.iter().map(|p| (self.stop(s, p), Some(p.0)));
+        let (to, pick) = if d < 0 { stops.rfind(|l| l.0 < top).unwrap_or((0, None)) } else { stops.find(|l| l.0 > top).unwrap_or((s.place.above, None)) };
+        self.seek(id, to, pick);
     }
     /// Moves by almost a whole screen. Returns false if there is nothing above it.
     fn leaf(&mut self, d: i32) -> bool {
         let Some(s) = self.focused().filter(|s| s.place.above > 0) else { return false };
         let (id, by) = (s.id().to_string(), s.end.saturating_sub(3).max(1) as i32);
         let top = (self.top_of(s) as i32 + d * by).max(0);
-        self.seek(&id, top as usize);
+        self.seek(&id, top as usize, None);
         true
     }
 
@@ -3152,16 +3267,6 @@ impl App {
         if self.check.is_some() {
             return self.check_scroll(dy, lines);
         }
-        if let Some(Act::Part(id, _)) = self.hit(x, y) {
-            // Over the bar, one notch is one answer.
-            self.wheel += if lines { dy } else { dy / 70.0 };
-            let n = self.wheel.trunc();
-            self.wheel -= n;
-            if n != 0.0 {
-                self.leap(&id, -n.signum() as i32);
-            }
-            return;
-        }
         if self.hit(x, y) == Some(Act::Web) {
             if let (Some((x, y)), Some(p)) = (self.on_page(x, y), &self.pause) {
                 p.web.scroll(x, y, 0.0, -dy * if lines { 120.0 } else { 1.0 });
@@ -3172,13 +3277,22 @@ impl App {
         let ch = ch / self.scale;
         self.wheel += if lines { dy * 3.0 } else { dy / ch };
         let n = self.wheel.trunc();
+        if let Some(Act::Part(id, _)) = self.hit(x, y) {
+            // Over the bar it goes through the text as well, from piece to piece without a step between them.
+            if let Some(top) = self.session(&id).map(|s| self.top_of(s)).filter(|_| n != 0.0) {
+                let rest = self.wheel - n;
+                self.seek(&id, (top as f32 - n).max(0.0) as usize, None);
+                self.wheel = rest;
+            }
+            return;
+        }
         if let Some(s) = self.sessions.iter_mut().find(|s| s.role == Role::Big && s.place.above > 0 && s.r.now().has(x, y)) {
             if if dy > 0.0 { s.place.up >= s.place.above } else { s.place.up == 0 } {
                 (self.wheel, s.off.t) = (0.0, 0.0);
                 return;
             }
             self.scrolled = self.now;
-            s.aim = None;
+            s.halt(ch);
             if !lines {
                 // The text stays under the fingers. What is less than a line waits in `off`.
                 s.off.x += dy;
@@ -3289,15 +3403,21 @@ impl App {
                         r.cancel();
                         self.play(Sound::MicOff);
                     }
-                    Voice::Writing(n) => voice::cancel_local(n),
+                    Voice::Writing(n) => voice::cancel_live(n),
                     _ => {}
                 }
-                self.said = None;
+                (self.said, self.post) = (None, None);
                 self.note = None;
-                return;
+                (self.hears, self.told) = (String::new(), (0, 0.0));
+                return self.show_speech();
             }
-            if named == Some(NamedKey::Enter) && !shift && matches!(self.voice, Voice::Listening(_)) {
-                return self.talk();
+            if named == Some(NamedKey::Enter) && !shift && !ctrl {
+                match self.voice {
+                    Voice::Listening(_) => return self.talk(),
+                    // Once more: then it goes out as soon as it is written down.
+                    Voice::Writing(_) => return self.submit(),
+                    _ => {}
+                }
             }
         }
         if !raw && self.card.is_none() && named == Some(NamedKey::Escape) && self.boosting() {
@@ -3506,9 +3626,10 @@ impl App {
             }
             NamedKey::ArrowUp | NamedKey::ArrowDown => self.up_down(*n == NamedKey::ArrowUp, shift),
             NamedKey::Home | NamedKey::End => {
-                let row = self.lines.iter().rposition(|l| l.0 <= self.edit.at).unwrap_or(0);
+                let at = self.speech.caret(self.edit.at);
+                let row = self.lines.iter().rposition(|l| l.0 <= at).unwrap_or(0);
                 let l = self.lines[row];
-                self.edit.go(if ctrl && *n == NamedKey::Home { 0 } else if ctrl { self.edit.text.len() } else if *n == NamedKey::Home { l.0 } else { l.1 }, shift);
+                self.edit.go(if ctrl && *n == NamedKey::Home { 0 } else if ctrl { self.edit.text.len() } else { self.speech.back(if *n == NamedKey::Home { l.0 } else { l.1 }) }, shift);
                 self.fold();
             }
             NamedKey::PageUp | NamedKey::PageDown if self.leaf(if *n == NamedKey::PageUp { -1 } else { 1 }) => {}
@@ -3517,12 +3638,13 @@ impl App {
     }
 
     fn up_down(&mut self, up: bool, pick: bool) {
-        let row = self.lines.iter().rposition(|l| l.0 <= self.edit.at).unwrap_or(0);
+        let at = self.speech.caret(self.edit.at);
+        let row = self.lines.iter().rposition(|l| l.0 <= at).unwrap_or(0);
         let to = if up { row.checked_sub(1) } else { Some(row + 1).filter(|r| *r < self.lines.len()) };
         if let Some(to) = to {
             let (want, (a, b)) = (self.caret.0.t, self.lines[to]);
-            let at = a + self.t.nearest(&self.b, &self.edit.text[a..b], want, 16.0, 420);
-            self.edit.go(at, pick);
+            let at = a + self.t.nearest(&self.b, &self.speech.text[a..b], want, 16.0, 420);
+            self.edit.go(self.speech.back(at), pick);
             return self.fold();
         }
         // Past messages of this session.
@@ -3595,13 +3717,32 @@ impl App {
             self.wheel = 0.0;
             self.sessions.iter_mut().for_each(|s| s.off.t = 0.0);
         }
+        // Only the session in focus has a bar, and it stays out of sight until the mouse comes near it.
+        let bar = self.focused().and_then(|s| {
+            let (at, b) = self.bar_of(s)?;
+            Some((self.near_bar(s, at), self.reads(s, &b)))
+        });
+        let lit = bar.and_then(|b| b.1);
         for s in &mut self.sessions {
-            let near = matches!(&self.hover, Some(Act::Part(id, _)) if id == s.id()) || matches!(&self.drag, Drag::Bar { id, .. } if id == s.id());
-            // Only the session in focus has a bar. The others stay quiet.
             let main = self.focus.as_deref() == Some(s.id());
-            s.bar_o.t = if !main || s.place.above == 0 { 0.0 } else if near || since < 1.2 && s.place.up > 0 { 1.0 } else { 0.5 };
+            s.bar_o.t = (main && bar.is_some_and(|b| b.0)) as u8 as f32;
             s.more_o.t = (s.place.up > 0) as u8 as f32;
-            m |= s.bar_o.step(soft) | s.field_o.step(big) | s.more_o.step(soft);
+            if let Some(i) = lit.filter(|_| main) {
+                if s.bar_o.x < 0.03 { s.lit.snap(i as f32) } else { s.lit.t = i as f32 }
+            }
+            if let Some(g) = &mut s.glide {
+                g.t = s.aim.unwrap_or(0).min(s.place.above) as f32;
+                let goes = g.step(dt);
+                let at = g.x.round().max(0.0) as usize;
+                if let Some(l) = s.live.as_mut().filter(|_| at != s.first) {
+                    l.seek(if at >= s.place.above { usize::MAX } else { at });
+                }
+                m |= goes;
+                if !goes {
+                    s.glide = None;
+                }
+            }
+            m |= s.bar_o.step(soft) | s.lit.step(dt) | s.field_o.step(big) | s.more_o.step(soft);
             let c = s.r.step(big) | s.o.step(big) | s.m.step(big) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt) | s.runs_o.step(big);
             m |= c;
             for q in &mut s.shots {
@@ -3703,6 +3844,7 @@ impl App {
             }
         }
         self.change = self.ready && self.quiet();
+        self.reveal();
         self.level.t = if let Voice::Listening(r) = &self.voice { r.level() } else { 0.0 };
         m |= self.level.step(real);
         let talking = matches!(self.voice, Voice::Listening(_) | Voice::Writing(_));

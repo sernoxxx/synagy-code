@@ -1,29 +1,34 @@
-//! Voice input: listening to the microphone, and turning speech into text with a local streaming
-//! TEN VAD + Parakeet v3 worker, local CLI models for other languages, or an API key.
+//! Voice input: listening to the microphone, and turning speech into text with TinyASR on this computer (`tiny.rs`), with
+//! an API key, or with the model that was on this computer before TinyASR.
 
 use crate::config::{cache, data, key, Config};
 use crate::host::{Msg, Send};
 use crate::lang::Lang;
 use crate::os;
 use crate::sherpa::{Lib, Recognizer, Vad, LIB_API, LIB_ORT};
+use crate::tiny;
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// TinyASR, on this computer.
 pub const LOCAL: &str = "local";
+/// The model that was on this computer before it: Parakeet, or another one for some languages. Only those who have one
+/// can choose it, it is not loaded any more.
+pub const OLDER: &str = "older";
 /// Bytes of one second: 16000 samples of 16 bits, one channel. That is what speech models want.
 const SECOND: usize = 32_000;
-const RATE: usize = 16_000;
+pub const RATE: usize = 16_000;
 /// OpenAI and Groq take at most 25 MB, so buffered recordings stop at 10 minutes. Local streaming has no limit.
 pub const LONGEST: u64 = 600;
-/// Unload the persistent local Parakeet worker after 5 minutes of inactivity so idle RAM drops back to 0 MB.
-const IDLE_UNLOAD: Duration = Duration::from_secs(300);
+/// A model on this computer leaves the memory after 5 minutes in which nobody speaks.
+pub const IDLE_UNLOAD: Duration = Duration::from_secs(300);
 /// TEN VAD frame size: 256 samples = 16 ms at 16 kHz.
 const TEN_WINDOW: usize = 256;
 /// Start looking for a natural low-energy dip to split continuous speech after 15 seconds.
@@ -32,6 +37,10 @@ const SOFT_SPLIT_SAMPLES: usize = RATE * 15;
 const HARD_SPLIT_SAMPLES: usize = RATE * 25;
 /// Overlap re-fed after a forced split so no syllable at the boundary is lost.
 const OVERLAP_SAMPLES: usize = RATE * 35 / 100;
+/// What is kept from before somebody begins to speak, so that a first look at the words has their beginning.
+const LEAD_SAMPLES: usize = RATE * 3 / 10;
+/// Less than this is not worth a look yet.
+const LOOK_SAMPLES: usize = RATE * 7 / 10;
 /// Cap short-utterance fallback audio (used only if TEN VAD emits zero segments on very soft speech).
 const FALLBACK_MAX_SAMPLES: usize = RATE * 12;
 
@@ -58,14 +67,42 @@ pub fn api(id: &str) -> Option<&'static Api> {
     APIS.iter().find(|a| a.id == id)
 }
 
-/// Whether speech in this language can be written down this way right now.
-pub fn ready(id: &str, l: Lang) -> bool {
-    if id == LOCAL { on_disk(l).is_some() } else { api(id).is_some_and(|a| key(a.id, a.env).is_some()) }
+/// What is spoken: the language that was chosen, and that of the window.
+#[derive(Clone, Copy)]
+pub struct Says {
+    pub chosen: Option<Lang>,
+    pub window: Lang,
+}
+impl Says {
+    fn likely(self) -> Lang {
+        self.chosen.unwrap_or(self.window)
+    }
 }
 
-/// Whether this voice configuration streams live in-process via TEN VAD + Parakeet v3.
-pub fn streams(id: &str, l: Lang) -> bool {
-    id == LOCAL && on_disk(l).is_some_and(|m| m.streaming)
+/// Whether speech in this language can be written down this way right now.
+pub fn ready(id: &str, l: Says) -> bool {
+    match id {
+        LOCAL => tiny::ready(l.chosen, l.window),
+        OLDER => on_disk(l.likely()).is_some(),
+        _ => api(id).is_some_and(|a| key(a.id, a.env).is_some()),
+    }
+}
+/// The name of the model that was here before TinyASR, if there is one for this language.
+pub fn older(l: Says) -> Option<&'static str> {
+    on_disk(l.likely()).map(|m| m.name)
+}
+/// What is really used. Whoever had a model before TinyASR keeps it until TinyASR is there.
+pub fn used(id: &str, l: Says) -> &str {
+    if id == LOCAL && !tiny::known() && older(l).is_some() { OLDER } else { id }
+}
+
+/// Who writes along while somebody speaks. None: it is all written down at the end.
+pub fn live(id: &str, l: Says) -> Option<&'static mpsc::Sender<Cmd>> {
+    match id {
+        LOCAL => Some(tiny::worker()),
+        OLDER => on_disk(l.likely()).filter(|m| m.streaming).map(|_| local_worker()),
+        _ => None,
+    }
 }
 
 /// The model of a provider: the id that was typed in, or the standard one.
@@ -97,7 +134,7 @@ pub enum Stopped {
 // ── Microphone ──
 
 enum Sink {
-    Local { id: u64, send: Send },
+    Live { id: u64, send: Send, to: &'static mpsc::Sender<Cmd> },
     Buffered(Arc<Mutex<Vec<u8>>>),
 }
 
@@ -106,28 +143,26 @@ pub struct Rec {
     sink: Sink,
     level: Arc<AtomicU32>,
     pub since: Instant,
-    pub preview: String,
 }
 
 impl Rec {
-    /// Starts a live local streaming session: pre-warms TEN VAD + Parakeet while you speak, with no time limit.
-    pub fn start_local(id: u64, send: Send) -> Option<Self> {
+    /// Starts a recording that is written down while somebody speaks, with no time limit.
+    pub fn start_live(id: u64, says: Says, to: &'static mpsc::Sender<Cmd>, send: Send) -> Option<Self> {
         let level = Arc::new(AtomicU32::new(0));
         let l = level.clone();
-        let tx = local_worker();
-        let _ = tx.send(Cmd::Start { id, send: send.clone() });
-        let audio_tx = tx.clone();
+        let _ = to.send(Cmd::Start { id, send: send.clone(), spoken: says.chosen, window: says.window });
+        let audio_tx = to.clone();
         let mic = match mic::open(move |b: &[u8]| {
             l.store(loudness(b).to_bits(), Relaxed);
             let _ = audio_tx.send(Cmd::Audio { id, pcm: b.to_vec() });
         }) {
             Some(m) => m,
             None => {
-                let _ = tx.send(Cmd::Cancel { id });
+                let _ = to.send(Cmd::Cancel { id });
                 return None;
             }
         };
-        Some(Self { mic: Some(mic), sink: Sink::Local { id, send }, level, since: Instant::now(), preview: String::new() })
+        Some(Self { mic: Some(mic), sink: Sink::Live { id, send, to }, level, since: Instant::now() })
     }
 
     /// Starts a buffered recording for API providers or non-streaming local models (capped at `LONGEST` seconds).
@@ -138,13 +173,13 @@ impl Rec {
             s.lock().unwrap().extend_from_slice(b);
             l.store(loudness(b).to_bits(), Relaxed);
         })?;
-        Some(Self { mic: Some(mic), sink: Sink::Buffered(sound), level, since: Instant::now(), preview: String::new() })
+        Some(Self { mic: Some(mic), sink: Sink::Buffered(sound), level, since: Instant::now() })
     }
 
     /// Session id for live streaming previews, if this is a streaming local session.
     pub fn stream_id(&self) -> Option<u64> {
         match &self.sink {
-            Sink::Local { id, .. } => Some(*id),
+            Sink::Live { id, .. } => Some(*id),
             Sink::Buffered(_) => None,
         }
     }
@@ -158,7 +193,7 @@ impl Rec {
     pub fn over(&self) -> bool {
         let mic_dead = self.mic.as_ref().is_none_or(mic::Mic::over);
         match &self.sink {
-            Sink::Local { .. } => mic_dead,
+            Sink::Live { .. } => mic_dead,
             Sink::Buffered(_) => mic_dead || self.since.elapsed().as_secs() >= LONGEST,
         }
     }
@@ -167,8 +202,8 @@ impl Rec {
     pub fn stop(mut self) -> Stopped {
         self.mic.take();
         match self.sink {
-            Sink::Local { id, send } => {
-                let _ = local_worker().send(Cmd::Finish { id, send });
+            Sink::Live { id, send, to } => {
+                let _ = to.send(Cmd::Finish { id, send });
                 Stopped::Streaming(id)
             }
             Sink::Buffered(sound) => Stopped::Buffered(std::mem::take(&mut *sound.lock().unwrap())),
@@ -178,14 +213,15 @@ impl Rec {
     /// Aborts the recording and discards any in-flight streaming state.
     pub fn cancel(mut self) {
         self.mic.take();
-        if let Sink::Local { id, .. } = self.sink {
-            let _ = local_worker().send(Cmd::Cancel { id });
+        if let Sink::Live { id, to, .. } = self.sink {
+            let _ = to.send(Cmd::Cancel { id });
         }
     }
 }
 
-/// Cancels a local transcription that is currently finalizing.
-pub fn cancel_local(id: u64) {
+/// Nobody wants to know any more what a recording says that is over already.
+pub fn cancel_live(id: u64) {
+    tiny::cancel(id);
     let _ = local_worker().send(Cmd::Cancel { id });
 }
 
@@ -514,7 +550,7 @@ mod mic {
     }
 }
 
-fn samples(b: &[u8]) -> impl Iterator<Item = f32> + '_ {
+pub fn samples(b: &[u8]) -> impl Iterator<Item = f32> + '_ {
     b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
 }
 
@@ -547,8 +583,8 @@ fn wav(sound: &[u8]) -> Vec<u8> {
 
 // ── Streaming local engine (TEN VAD + Parakeet v3 via libsherpa-onnx-c-api) ──
 
-enum Cmd {
-    Start { id: u64, send: Send },
+pub enum Cmd {
+    Start { id: u64, send: Send, spoken: Option<Lang>, window: Lang },
     Audio { id: u64, pcm: Vec<u8> },
     Finish { id: u64, send: Send },
     Cancel { id: u64 },
@@ -561,17 +597,17 @@ struct Loaded {
 }
 
 /// Gentle zero-latency streaming AGC: lifts quiet microphones toward -18 dBFS without amplifying silence.
-struct Leveler {
+pub struct Leveler {
     env: f32,
     gain: f32,
 }
 
 impl Leveler {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { env: 0.06, gain: 1.0 }
     }
 
-    fn process(&mut self, frame: &mut [f32]) -> f32 {
+    pub fn process(&mut self, frame: &mut [f32]) -> f32 {
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt();
         if rms > 0.004 {
             self.env = self.env * 0.92 + rms * 0.08;
@@ -600,6 +636,12 @@ struct StreamSession {
     peak_rms: f32,
     forced_split: bool,
     load_err: Option<String>,
+    /// What was said since the last piece that is written down for good.
+    open: Vec<f32>,
+    /// When it was last looked at, how long to wait after that, and whether anything came out.
+    looked: Instant,
+    rest: Duration,
+    shown: bool,
 }
 
 impl StreamSession {
@@ -617,6 +659,10 @@ impl StreamSession {
             peak_rms: 0.0,
             forced_split: false,
             load_err,
+            open: Vec::new(),
+            looked: Instant::now(),
+            rest: Duration::ZERO,
+            shown: false,
         }
     }
 
@@ -657,8 +703,10 @@ impl StreamSession {
         }
 
         eng.vad.accept(frame);
+        self.open.extend_from_slice(frame);
         if self.drain_vad(eng) {
             self.active_samples = 0;
+            self.open.clear();
         } else if eng.vad.detected() {
             self.active_samples += frame.len();
             // After 15s of continuous speech, split at the first brief low-energy breath dip (or hard cap at 25s).
@@ -670,6 +718,7 @@ impl StreamSession {
                 self.forced_split = true;
                 self.active_samples = 0;
                 let tail: Vec<f32> = self.overlap.iter().copied().collect();
+                self.open.clone_from(&tail);
                 for chunk in tail.chunks(TEN_WINDOW) {
                     if chunk.len() == TEN_WINDOW {
                         eng.vad.accept(chunk);
@@ -678,6 +727,25 @@ impl StreamSession {
             }
         } else {
             self.active_samples = 0;
+            self.open.drain(..self.open.len().saturating_sub(LEAD_SAMPLES));
+        }
+    }
+
+    /// Shows what is being said before there is a pause that ends it. It is read once more as a whole after that, so
+    /// this may still be wrong. Three quarters of the time the processor has nothing to do with it.
+    fn look(&mut self, eng: &mut Loaded) {
+        if self.active_samples == 0 || self.open.len() < LOOK_SAMPLES || self.looked.elapsed() < self.rest {
+            return;
+        }
+        let from = Instant::now();
+        let text = eng.rec.transcribe(&self.open);
+        self.rest = (from.elapsed() * 3).max(Duration::from_millis(600));
+        self.looked = Instant::now();
+        if !text.is_empty() {
+            let mut all = self.chunks.clone();
+            append_chunk(&mut all, &text, self.forced_split);
+            self.shown = true;
+            (self.send)(Msg::HeardPart(self.id, all.join(" ")));
         }
     }
 
@@ -702,7 +770,8 @@ impl StreamSession {
                 added = true;
             }
         }
-        if added {
+        // What a look has shown goes, also when nothing came of it.
+        if std::mem::take(&mut self.shown) || added {
             (self.send)(Msg::HeardPart(self.id, self.chunks.join(" ")));
         }
         true
@@ -808,8 +877,11 @@ fn local_worker() -> &'static mpsc::Sender<Cmd> {
             lower_thread_priority();
             let mut loaded: Option<Loaded> = None;
             let mut session: Option<StreamSession> = None;
+            let mut next = None;
             loop {
-                let cmd = if session.is_some() {
+                let cmd = if let Some(c) = next.take() {
+                    c
+                } else if session.is_some() {
                     match rx.recv() {
                         Ok(c) => c,
                         Err(_) => break,
@@ -826,7 +898,7 @@ fn local_worker() -> &'static mpsc::Sender<Cmd> {
                     }
                 };
                 match cmd {
-                    Cmd::Start { id, send } => {
+                    Cmd::Start { id, send, .. } => {
                         let load_err = if loaded.is_none() {
                             match load_local_engine() {
                                 Ok(eng) => {
@@ -847,6 +919,11 @@ fn local_worker() -> &'static mpsc::Sender<Cmd> {
                         if let (Some(s), Some(eng)) = (&mut session, &mut loaded) {
                             if s.id == id {
                                 s.feed_pcm(&pcm, eng);
+                                // Only when nothing else waits: what was said and the end of it come first.
+                                next = rx.try_recv().ok();
+                                if next.is_none() {
+                                    s.look(eng);
+                                }
                             }
                         }
                     }
@@ -875,8 +952,8 @@ fn local_worker() -> &'static mpsc::Sender<Cmd> {
     })
 }
 
-/// Runs an already-buffered PCM clip through the streaming TEN VAD + Parakeet engine (for retries or tests).
-fn local_stream_buffer(sound: &[u8]) -> Result<String, Fail> {
+/// Lets the model on this computer hear a recording that is over already.
+fn hear_again(w: &mpsc::Sender<Cmd>, l: Says, sound: &[u8]) -> Result<String, Fail> {
     let (tx, rx) = mpsc::channel();
     let id = 0u64;
     let send: Send = Arc::new(move |m| {
@@ -884,8 +961,7 @@ fn local_stream_buffer(sound: &[u8]) -> Result<String, Fail> {
             let _ = tx.send(r);
         }
     });
-    let w = local_worker();
-    let _ = w.send(Cmd::Start { id, send: send.clone() });
+    let _ = w.send(Cmd::Start { id, send: send.clone(), spoken: l.chosen, window: l.window });
     for chunk in sound.chunks(SECOND / 4) {
         let _ = w.send(Cmd::Audio { id, pcm: chunk.to_vec() });
     }
@@ -895,11 +971,10 @@ fn local_stream_buffer(sound: &[u8]) -> Result<String, Fail> {
 
 // ── Buffered Speech to text (API providers & non-streaming local models) ──
 
-/// Writes down what was said and reports it under the number `n`. Without a chosen language, `window` only says which
-/// local model is the right one, and the model finds out the rest.
-pub fn write_down(n: u64, cfg: &Config, window: Lang, sound: Arc<Vec<u8>>, send: Send) {
-    let source = cfg.voice.clone();
-    let spoken = crate::lang::spoken(&cfg.spoken);
+/// Writes down what was said and reports it under the number `n`.
+pub fn write_down(n: u64, cfg: &Config, l: Says, sound: Arc<Vec<u8>>, send: Send) {
+    let source = used(&cfg.voice, l).to_string();
+    let spoken = l.chosen;
     let model = api(&source).map_or(String::new(), |a| model(cfg, a));
     std::thread::spawn(move || {
         let r = match api(&source) {
@@ -914,8 +989,8 @@ pub fn write_down(n: u64, cfg: &Config, window: Lang, sound: Arc<Vec<u8>>, send:
                 let _ = std::fs::remove_file(&file);
                 res
             }
-            None => match on_disk(spoken.unwrap_or(window)) {
-                Some(m) if m.streaming => local_stream_buffer(&sound),
+            None if live(&source, l).is_some() => live(&source, l).map_or(Err(Fail::Key), |w| hear_again(w, l, &sound)),
+            None => match on_disk(l.likely()) {
                 Some(m) => {
                     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(cache);
                     let _ = std::fs::create_dir_all(&dir);
@@ -983,7 +1058,7 @@ fn short(t: &str) -> String {
 }
 
 /// What services and models call a language when it is spoken.
-fn speech(l: Lang) -> &'static str {
+pub fn speech(l: Lang) -> &'static str {
     match l.code() {
         "nb" => "no",
         c => c.split('-').next().unwrap_or(c),
@@ -1049,18 +1124,7 @@ fn level(sound: &[u8]) -> Vec<u8> {
     out
 }
 
-// ── The local models ──
-
-#[derive(Clone, Copy)]
-struct Part {
-    url: &'static str,
-    size: u64,
-    sha: &'static str,
-    /// What to take out of the archive. Empty: single VAD file copied to `vad_name`.
-    take: &'static [&'static str],
-    /// True for the model weights archive (reused on upgrade when already on disk).
-    weights: bool,
-}
+// ── The models that were on this computer before TinyASR. They are not loaded any more. ──
 
 const TEN_VAD_FILE: &str = "ten-vad.onnx";
 /// Finds the pieces of speech in a file by itself, and writes them down.
@@ -1077,10 +1141,10 @@ const RUNTIME: &str = LIB_ORT;
 const LIBRARIES: &str = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
 
 /// A model that writes down speech on this computer.
-pub struct Local {
+struct Local {
+    name: &'static str,
     dir: &'static str,
     engine: &'static str,
-    model: Part,
     files: &'static [&'static str],
     args: &'static [&'static str],
     /// How it is told the language. One without this finds out by itself.
@@ -1094,15 +1158,9 @@ const EUROPE: [&str; 14] = ["en", "de", "es", "fr", "it", "pt", "nl", "cs", "da"
 /// It also knows these, but Whisper gets far fewer words wrong there.
 const WEAK: [&str; 3] = ["el", "pl", "sv"];
 static PARAKEET: Local = Local {
+    name: "Parakeet v3",
     dir: "parakeet-v3",
     engine: LIB_API,
-    model: Part {
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
-        size: 488_140_948,
-        sha: "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d",
-        take: &["*/encoder.int8.onnx", "*/encoder.int8.weights", "*/decoder.int8.onnx", "*/joiner.int8.onnx", "*/tokens.txt"],
-        weights: true,
-    },
     files: &["encoder.int8.onnx", "encoder.int8.weights", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"],
     args: &["--encoder=encoder.int8.onnx", "--decoder=decoder.int8.onnx", "--joiner=joiner.int8.onnx", "--tokens=tokens.txt", "--model-type=nemo_transducer"],
     tell: None,
@@ -1111,15 +1169,9 @@ static PARAKEET: Local = Local {
 /// NVIDIA's Nemotron 3.5 ASR (OpenMDW 1.1): for two large languages that Whisper hears badly.
 const SOUTH: [&str; 2] = ["ar", "hi"];
 static NEMOTRON: Local = Local {
+    name: "Nemotron 3.5",
     dir: "nemotron-3.5",
     engine: FLOWS,
-    model: Part {
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11.tar.bz2",
-        size: 475_276_334,
-        sha: "adbdd5e9fef87300c37cebfcfc4f1ebe56845c860c8a760af0a1dd65ce9beed3",
-        take: &["*/encoder.int8.onnx", "*/decoder.int8.onnx", "*/joiner.int8.onnx", "*/tokens.txt"],
-        weights: true,
-    },
     files: &["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"],
     args: &["--encoder=encoder.int8.onnx", "--decoder=decoder.int8.onnx", "--joiner=joiner.int8.onnx", "--tokens=tokens.txt"],
     tell: Some("--language="),
@@ -1127,15 +1179,9 @@ static NEMOTRON: Local = Local {
 };
 /// Meta's Omnilingual ASR (Apache 2.0): small and without punctuation, but the only one that can be read in Bengali.
 static OMNILINGUAL: Local = Local {
+    name: "Omnilingual",
     dir: "omnilingual",
     engine: FINDS,
-    model: Part {
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-omnilingual-asr-1600-languages-300M-ctc-v2-int8-2026-02-05.tar.bz2",
-        size: 292_313_120,
-        sha: "951b32409aade32bd525310bb39e9666773ba3fc611a39e817f620936d76c631",
-        take: &["*/model.int8.onnx", "*/tokens.txt"],
-        weights: true,
-    },
     files: &["model.int8.onnx", "tokens.txt"],
     args: &["--omnilingual-asr-model=model.int8.onnx", "--tokens=tokens.txt"],
     tell: None,
@@ -1143,15 +1189,9 @@ static OMNILINGUAL: Local = Local {
 };
 /// OpenAI's Whisper Turbo (MIT): slower, for all the others.
 static WHISPER: Local = Local {
+    name: "Whisper Turbo",
     dir: "whisper-turbo",
     engine: TAKES,
-    model: Part {
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-turbo.tar.bz2",
-        size: 563_790_207,
-        sha: "b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22",
-        take: &["*/turbo-encoder.int8.onnx", "*/turbo-decoder.int8.onnx", "*/turbo-tokens.txt"],
-        weights: true,
-    },
     files: &["turbo-encoder.int8.onnx", "turbo-decoder.int8.onnx", "turbo-tokens.txt"],
     args: &["--whisper-encoder=turbo-encoder.int8.onnx", "--whisper-decoder=turbo-decoder.int8.onnx", "--tokens=turbo-tokens.txt", "--model-type=whisper"],
     tell: Some("--whisper-language="),
@@ -1162,9 +1202,6 @@ impl Local {
     fn home(&self) -> PathBuf {
         data().join("voice").join(self.dir)
     }
-    fn vad_file(&self) -> &'static str {
-        if self.streaming { TEN_VAD_FILE } else { "vad.onnx" }
-    }
     fn is_installed(&self) -> bool {
         let dir = self.home();
         if self.streaming {
@@ -1173,16 +1210,10 @@ impl Local {
             dir.is_dir()
         }
     }
-    /// What has to be loaded for it, in megabytes.
-    pub fn size(&self) -> u64 {
-        let existing = self.home();
-        let reuse = self.streaming && self.files.iter().all(|f| existing.join(f).is_file());
-        parts(self).map_or(0, |p| p.iter().filter(|x| !(x.weights && reuse)).map(|p| p.size).sum::<u64>() / 1_000_000)
-    }
 }
 
-/// The right model for a language.
-pub fn best(l: Lang) -> &'static Local {
+/// The one that was right for a language.
+fn best(l: Lang) -> &'static Local {
     match l.code() {
         c if EUROPE.contains(&c) => &PARAKEET,
         c if SOUTH.contains(&c) => &NEMOTRON,
@@ -1193,232 +1224,6 @@ pub fn best(l: Lang) -> &'static Local {
 /// The one that is there for it. Whisper knows every language, the others only their own.
 fn on_disk(l: Lang) -> Option<&'static Local> {
     [best(l), &WHISPER].into_iter().chain(WEAK.contains(&l.code()).then_some(&PARAKEET)).find(|m| m.is_installed())
-}
-
-/// The engine (sherpa-onnx, Apache 2.0), the model, and a speech detector (TEN VAD for streaming, Silero for CLI models).
-fn parts(model: &Local) -> Option<[Part; 3]> {
-    let engine = if model.streaming {
-        match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("windows", "x86_64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-no-tts-lib.tar.bz2",
-                size: 8_477_986,
-                sha: "cb82aa455d4058ab68b64ba0db79f35aabc407c93b679608116555ea1b6a18ae",
-                take: &["*/lib/sherpa-onnx-c-api.dll", "*/lib/onnxruntime.dll"],
-                weights: false,
-            },
-            ("linux", "x86_64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib.tar.bz2",
-                size: 10_496_079,
-                sha: "dcf27991f0c4becbc631087df6bb7459ebd9a87cbf7d92d5fbd4c77a7ba61293",
-                take: &["*/lib/libsherpa-onnx-c-api.so", "*/lib/libonnxruntime.so"],
-                weights: false,
-            },
-            ("linux", "aarch64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-aarch64-shared-cpu-lib.tar.bz2",
-                size: 13_572_156,
-                sha: "1d2aa0aa974438cca101bb7cbf54995bf305ac0f6992d058f2b3fe29b5c2008c",
-                take: &["*/lib/libsherpa-onnx-c-api.so", "*/lib/libonnxruntime.so"],
-                weights: false,
-            },
-            ("macos", "aarch64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts-lib.tar.bz2",
-                size: 9_360_453,
-                sha: "2862e2cbd00c5a94e1a939b48f56b9d15f3a7361535e63deb92937d1928539b5",
-                take: &["*/lib/libsherpa-onnx-c-api.dylib", "*/lib/libonnxruntime.dylib"],
-                weights: false,
-            },
-            ("macos", "x86_64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-x64-shared-no-tts-lib.tar.bz2",
-                size: 10_712_221,
-                sha: "103ce1db60b4e30a4b2c52a9c852f8fb3c3376ebe808eff69f6063cd2bc377a4",
-                take: &["*/lib/libsherpa-onnx-c-api.dylib", "*/lib/libonnxruntime.dylib"],
-                weights: false,
-            },
-            _ => return None,
-        }
-    } else {
-        match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("windows", "x86_64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-no-tts.tar.bz2",
-                size: 32_427_158,
-                sha: "156c0bc9d11c2e487988af145b1884e52b407930e4fbe5f0ff16fb65c7a639a8",
-                take: &["*/bin/sherpa-onnx-vad-with-offline-asr.exe", "*/bin/sherpa-onnx-offline.exe", "*/bin/sherpa-onnx.exe", "*/bin/sherpa-onnx-vad.exe", "*/bin/onnxruntime.dll"],
-                weights: false,
-            },
-            ("linux", "x86_64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-shared-no-tts.tar.bz2",
-                size: 41_877_951,
-                sha: "cfcec5d93bf52bd3d4653fe766a6cf6018ca2986563a4245617b9353c1eb1327",
-                take: &["*/bin/sherpa-onnx-vad-with-offline-asr", "*/bin/sherpa-onnx-offline", "*/bin/sherpa-onnx", "*/bin/sherpa-onnx-vad", "*/lib/libonnxruntime.so"],
-                weights: false,
-            },
-            ("linux", "aarch64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-aarch64-shared-cpu.tar.bz2",
-                size: 43_867_763,
-                sha: "e17a7c8a8871863f7d6ea5521d33b1ac9700dbf5ee131772834fbe17a1eced4e",
-                take: &["*/bin/sherpa-onnx-vad-with-offline-asr", "*/bin/sherpa-onnx-offline", "*/bin/sherpa-onnx", "*/bin/sherpa-onnx-vad", "*/lib/libonnxruntime.so"],
-                weights: false,
-            },
-            ("macos", "aarch64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts.tar.bz2",
-                size: 30_081_908,
-                sha: "3cc8adbcccd438e6246c830ad27dff1bae7606fe83353a0af513b4c920dda824",
-                take: &["*/bin/sherpa-onnx-vad-with-offline-asr", "*/bin/sherpa-onnx-offline", "*/bin/sherpa-onnx", "*/bin/sherpa-onnx-vad", "*/lib/libonnxruntime*.dylib"],
-                weights: false,
-            },
-            ("macos", "x86_64") => Part {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-x64-shared-no-tts.tar.bz2",
-                size: 33_829_674,
-                sha: "d91a4de138514c454adc7f5c684358e1a8d32b6478ea0ac53529b3ff0e72598c",
-                take: &["*/bin/sherpa-onnx-vad-with-offline-asr", "*/bin/sherpa-onnx-offline", "*/bin/sherpa-onnx", "*/bin/sherpa-onnx-vad", "*/lib/libonnxruntime*.dylib"],
-                weights: false,
-            },
-            _ => return None,
-        }
-    };
-    let vad = if model.streaming {
-        Part {
-            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/ten-vad.onnx",
-            size: 332_211,
-            sha: "718cb7eef47e3cf5ddbe7e967a7503f46b8b469c0706872f494dfa921b486206",
-            take: &[],
-            weights: false,
-        }
-    } else {
-        Part {
-            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx",
-            size: 212_860,
-            sha: "c36d490aff5ab924ca6c7aeec4d8f6bd3d22db6fa17611b9c5b17eae58ac3a20",
-            take: &[],
-            weights: false,
-        }
-    };
-    Some([engine, model.model, vad])
-}
-
-/// Downloads a local model. Reports percents, and at the end whether it worked. Set `stop` to give up;
-/// what is there already is used the next time, and existing weights are reused when upgrading.
-pub fn install(model: &'static Local, stop: Arc<AtomicBool>, send: Send) {
-    std::thread::spawn(move || {
-        let r = fetch(model, &data().join("voice").join("new"), &stop, &|p| send(Msg::Loading(p)));
-        send(Msg::Installed(if stop.load(Relaxed) { None } else { Some(r) }));
-    });
-}
-
-fn fetch(model: &Local, new: &Path, stop: &AtomicBool, tell: &dyn Fn(u8)) -> Result<(), String> {
-    let says = |e: std::io::Error| e.to_string();
-    let all_parts = parts(model).ok_or("x86_64, aarch64")?;
-    let ready = new.join("ready");
-    std::fs::create_dir_all(&ready).map_err(says)?;
-
-    let existing = model.home();
-    let reuse_model = model.files.iter().all(|f| existing.join(f).is_file());
-    let need: Vec<&Part> = all_parts.iter().filter(|p| !(p.weights && reuse_model)).collect();
-
-    let whole: u64 = need.iter().map(|p| p.size).sum::<u64>().max(1);
-    let (mut before, mut last) = (0, u8::MAX);
-    let mut files = vec![];
-    for p in &need {
-        let file = new.join(p.url.rsplit('/').next().unwrap_or("part"));
-        let mut have = std::fs::metadata(&file).map_or(0, |m| m.len());
-        if have < p.size {
-            // Through a pipe, so that the download ends together with the window.
-            let mut c = os::command("curl").args(["-fsSL", "--connect-timeout", "20", "-C", &have.to_string(), p.url]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(says)?;
-            let mut to = std::fs::OpenOptions::new().create(true).append(true).open(&file).map_err(says)?;
-            let mut from = c.stdout.take().ok_or("curl")?;
-            let mut b = vec![0; 1 << 16];
-            let mut wrong = None;
-            loop {
-                if stop.load(Relaxed) {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                    return Ok(());
-                }
-                let n = from.read(&mut b).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                if let Err(e) = to.write_all(&b[..n]) {
-                    let _ = c.kill();
-                    wrong = Some(e.to_string());
-                    break;
-                }
-                have += n as u64;
-                // The last two percent are for unpacking.
-                let now = ((before + have) * 98 / whole).min(98) as u8;
-                if now != last {
-                    last = now;
-                    tell(now);
-                }
-            }
-            drop(from);
-            let o = c.wait_with_output().map_err(says)?;
-            if let Some(e) = wrong {
-                return Err(e);
-            }
-            if !o.status.success() {
-                return Err(short(&String::from_utf8_lossy(&o.stderr)));
-            }
-        }
-        before += p.size;
-        files.push(file);
-    }
-    tell(98);
-    let vad_name = model.vad_file();
-    // Checking and unpacking take a while, so all of them at once.
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = need.iter().zip(&files).map(|(p, f)| s.spawn(|| unpack(p, f, &ready, vad_name))).collect();
-        jobs.into_iter().try_for_each(|j| j.join().unwrap_or_else(|_| Err("tar".into())))
-    })?;
-    if stop.load(Relaxed) {
-        return Ok(());
-    }
-    if reuse_model {
-        for f in model.files {
-            let dst = ready.join(f);
-            if !dst.is_file() {
-                let src = existing.join(f);
-                if std::fs::hard_link(&src, &dst).is_err() {
-                    std::fs::copy(&src, &dst).map_err(says)?;
-                }
-            }
-        }
-    }
-    if existing.exists() {
-        let old = data().join("voice").join("old");
-        let _ = std::fs::remove_dir_all(&old);
-        std::fs::rename(&existing, &old).map_err(says)?;
-        if let Err(e) = std::fs::rename(&ready, &existing) {
-            let _ = std::fs::rename(&old, &existing);
-            return Err(e.to_string());
-        }
-        let _ = std::fs::remove_dir_all(&old);
-    } else {
-        std::fs::rename(&ready, &existing).map_err(says)?;
-    }
-    std::fs::remove_dir_all(new).map_err(says)
-}
-
-fn unpack(p: &Part, file: &Path, to: &Path, vad_name: &str) -> Result<(), String> {
-    let says = |e: std::io::Error| e.to_string();
-    if !os::sha256(file).map_err(says)?.starts_with(p.sha) {
-        // Damaged, so the next try has to start over.
-        let _ = std::fs::remove_file(file);
-        return Err("sha256".into());
-    }
-    if p.take.is_empty() {
-        return std::fs::copy(file, to.join(vad_name)).map(|_| ()).map_err(says);
-    }
-    let mut c = os::command(os::tar());
-    c.arg("-xjf").arg(file).arg("-C").arg(to);
-    if !cfg!(target_os = "linux") {
-        // All files of one archive lie equally deep.
-        c.arg("--strip-components").arg(p.take[0].matches('/').count().to_string());
-    } else {
-        c.args(["--no-same-owner", "--wildcards", "--transform", "s|.*/||"]);
-    }
-    let o = c.args(p.take).output().map_err(says)?;
-    if o.status.success() { Ok(()) } else { Err(short(&String::from_utf8_lossy(&o.stderr))) }
 }
 
 fn local(model: &Local, spoken: Option<Lang>, file: &Path, sound: &[u8]) -> Result<String, Fail> {
@@ -1496,6 +1301,7 @@ fn pieces(t: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn local_lines() {
@@ -1582,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn every_language_has_a_model() {
+    fn every_language_had_a_model() {
         let l = crate::lang::pick;
         assert_eq!(["de", "uk", "hi", "ar", "bn", "ja", "el"].map(|c| best(l(c)).dir), ["parakeet-v3", "parakeet-v3", "nemotron-3.5", "nemotron-3.5", "omnilingual", "whisper-turbo", "whisper-turbo"]);
         assert_eq!(["nb", "zh-Hans", "he", "en"].map(|c| speech(l(c))), ["no", "zh", "he", "en"]);
@@ -1625,47 +1431,5 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(file);
-    }
-
-    /// Loads half a gigabyte: SCODE_TEST_LANG=de SCODE_TEST_WAV=speech.wav cargo test the_engine -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn the_engine_on_this_computer_hears() {
-        let Some(wav_path) = std::env::var_os("SCODE_TEST_WAV") else { return };
-        let l = crate::lang::pick(&std::env::var("SCODE_TEST_LANG").unwrap_or("en".into()));
-        let model = best(l);
-        if !model.is_installed() {
-            fetch(model, &data().join("voice").join("new"), &AtomicBool::new(false), &|_| {}).unwrap();
-        }
-        let raw = std::fs::read(&wav_path).unwrap();
-        let pcm = &raw[44..];
-        let said = if model.streaming {
-            // Also verify exact 512-sample multiple and continuous speech without pauses!
-            let aligned = (pcm.len() / 2 / 512) * 512 * 2;
-            let full = local_stream_buffer(&pcm[..aligned]);
-            // Construct a continuous speech clip (silences stripped) to verify forced-split drops zero clauses.
-            let samples_i16: Vec<i16> = pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-            let mut cont = Vec::new();
-            for c in samples_i16.chunks(1600) {
-                let rms = (c.iter().map(|&x| (x as f32).powi(2)).sum::<f32>() / c.len().max(1) as f32).sqrt();
-                if rms > 300.0 {
-                    cont.extend_from_slice(c);
-                }
-            }
-            let cont_bytes: Vec<u8> = cont.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let cont_out = local_stream_buffer(&cont_bytes).unwrap();
-            println!("continuous ({:.1}s): {} words -> {}", cont.len() as f32 / RATE as f32, cont_out.split_whitespace().count(), cont_out);
-            assert!(cont_out.split_whitespace().count() >= full.as_ref().map_or(0, |t| t.split_whitespace().count()) * 85 / 100);
-            full
-        } else {
-            let sound = level(pcm);
-            let file = std::env::temp_dir().join(format!("scode-heard-{}.wav", std::process::id()));
-            std::fs::write(&file, super::wav(&sound)).unwrap();
-            let r = local(model, Some(l), &file, &sound);
-            let _ = std::fs::remove_file(&file);
-            r
-        };
-        println!("{said:?}");
-        assert!(matches!(said, Ok(t) if t.chars().count() > 8));
     }
 }

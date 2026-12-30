@@ -2,8 +2,10 @@
 //! how a window comes to the front. Notifications, sounds and the microphone have their own differences in their own files.
 
 use std::ffi::OsStr;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// What stands between the folders of a path.
 pub const SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
@@ -347,6 +349,42 @@ pub fn console() {
 /// Windows has a tar of its own, and the one that comes with Git would not understand its paths.
 pub fn tar() -> PathBuf {
     if cfg!(windows) { std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), PathBuf::from).join("System32").join("tar.exe") } else { "tar".into() }
+}
+
+/// Loads a file from the internet, or what is still missing of it. `tell` hears how much is there. Returns false if
+/// `stop` was set.
+pub fn download(url: &str, size: u64, file: &Path, stop: &AtomicBool, tell: &mut dyn FnMut(u64)) -> Result<bool, String> {
+    let says = |e: std::io::Error| e.to_string();
+    let mut have = std::fs::metadata(file).map_or(0, |m| m.len());
+    if have >= size {
+        return Ok(true);
+    }
+    // Through a pipe, so that the download ends together with the window.
+    let mut c = command("curl").args(["-fsSL", "--connect-timeout", "20", "-C", &have.to_string(), url]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(says)?;
+    let mut to = std::fs::OpenOptions::new().create(true).append(true).open(file).map_err(says)?;
+    let mut from = c.stdout.take().ok_or("curl")?;
+    let mut b = vec![0; 1 << 16];
+    loop {
+        if stop.load(Relaxed) {
+            let _ = c.kill();
+            let _ = c.wait();
+            return Ok(false);
+        }
+        let n = from.read(&mut b).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = to.write_all(&b[..n]) {
+            let _ = c.kill();
+            let _ = c.wait();
+            return Err(e.to_string());
+        }
+        have += n as u64;
+        tell(have);
+    }
+    drop(from);
+    let o = c.wait_with_output().map_err(says)?;
+    if o.status.success() { Ok(true) } else { Err(String::from_utf8_lossy(&o.stderr).trim().lines().last().unwrap_or("curl").chars().take(160).collect()) }
 }
 
 /// The checksum of a file, as sha256 in hexadecimal.

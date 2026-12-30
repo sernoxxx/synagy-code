@@ -8,7 +8,7 @@ for folder, names in [("assets/fonts", ["Archivo-OFL.txt", "JetBrainsMono-OFL.tx
         print(f"{'=' * 70}\n{n[:-8]} (font)\n{'=' * 70}\n{open(os.path.join(folder, n), encoding='utf-8').read().strip()}\n")
 print(f"{'=' * 70}\nRules for the agents, from herdr (https://herdr.dev), Apache-2.0\n{'=' * 70}\n{open('assets/agents/LICENSE', encoding='utf-8').read().strip()}\n")
 for p in sorted(meta["packages"], key=lambda p: p["name"]):
-    if p["source"] is None:
+    if p["source"] is None and p["name"] == "synagy-code":
         continue
     d = os.path.dirname(p["manifest_path"])
     files = sorted(f for f in os.listdir(d) if f.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")) and os.path.isfile(os.path.join(d, f)))

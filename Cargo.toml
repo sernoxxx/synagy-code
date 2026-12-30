@@ -1,6 +1,6 @@
 [package]
 name = "synagy-code"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 rust-version = "1.89"
 description = "A calm, native window for all your coding agents"
@@ -45,6 +45,9 @@ sys-locale = "0.3"
 portable-pty = "0.9"
 alacritty_terminal = { version = "0.26", default-features = false }
 regex = "1"
+# The model on this computer that writes down speech, and what its files are packed with. See vendor/tinyasr/README.md.
+tinyasr = { path = "vendor/tinyasr" }
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -21,13 +21,13 @@
 | `Esc`, `Ctrl` `C` | Go to the agent, for example to interrupt it. A message it had only just begun comes back into the text field |
 | `Ctrl` `V` | Paste text or a picture |
 
-The session that you are in has a bar at its side. It is cut into its questions, each with its answer, and what is in sight is lighter. If several sessions are large, the bar goes along when you click another one.
+The session that you are in has a bar at its right side. It stays out of sight until the mouse comes near it. It is cut into its questions, each with its answer, and the one that you are reading is white. If several sessions are large, the bar goes along when you click another one.
 
 ![The bar beside a session, with the question of the piece under the mouse](answer-bar.webp)
 
 - Hold the mouse over a piece to read the question. A click goes to its last answer, and a second click to the question itself.
-- Drag the bar to go through everything, or turn the wheel over it to go from answer to answer.
-- In a plain shell the bar is there as well, in one piece.
+- Drag the bar to go through everything, or turn the wheel over it. The text follows without a jump, and the white goes along from piece to piece.
+- A plain shell has no questions. There it is a scroll bar as any other.
 
 Pull the gap between the large and the small sessions to change their width, a double click sets it back. Drag with the left button by the line at the top of a session, or anywhere with the right button. A plain right click opens the menu. Text that you select in a terminal with the mouse is copied right away. If you switch that off in the settings, `Ctrl` `C` copies it.
 

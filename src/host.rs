@@ -87,6 +87,8 @@ pub enum Msg {
     /// Live partial transcript of a local voice recording while still listening.
     HeardPart(u64, String),
     Heard(u64, Result<String, crate::voice::Fail>),
+    /// Somebody speaks a language that has to be loaded first: the number of the recording, the language, and megabytes.
+    Learns(u64, crate::lang::Lang, u64),
     /// A message that was to be rewritten: its number, and the new version or what went wrong.
     Boosted(u64, Result<crate::boost::Out, String>),
     /// Percent of the local speech model that is here.
