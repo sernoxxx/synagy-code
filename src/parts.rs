@@ -95,11 +95,6 @@ impl Bar {
         });
         Self { pieces: pieces.collect() }
     }
-    /// Where a line stands on the bar.
-    pub fn y(&self, line: f32) -> f32 {
-        let Some(p) = self.pieces.iter().rev().find(|p| p.from as f32 <= line).or(self.pieces.first()) else { return 0.0 };
-        p.y + p.h * ((line - p.from as f32) / (p.to - p.from).max(1) as f32).clamp(0.0, 1.0)
-    }
     /// Which line stands at this height.
     pub fn line(&self, y: f32) -> f32 {
         let Some(p) = self.pieces.iter().rev().find(|p| p.y <= y).or(self.pieces.first()) else { return 0.0 };
@@ -109,6 +104,27 @@ impl Bar {
     pub fn at(&self, line: usize) -> Option<usize> {
         self.pieces.iter().rposition(|p| p.from <= line)
     }
+}
+
+/// Where someone reads: in the upper third of the screen, but at its edge at both ends of the conversation. Otherwise
+/// the first and the last parts would never get their turn. Each pair is a first line in sight and the line read then.
+fn reading(above: usize, seen: usize) -> [(f32, f32); 4] {
+    let (a, s) = (above as f32, seen as f32);
+    let end = (a, a + s);
+    if a < s * 4.0 / 3.0 { [(0.0, 0.0), (0.0, 0.0), end, end] } else { [(0.0, 0.0), (s / 3.0, s * 2.0 / 3.0), (a - s, a - s * 2.0 / 3.0), end] }
+}
+fn along(way: [(f32, f32); 4], x: f32) -> f32 {
+    let i = (1..3).find(|&i| x < way[i].0).unwrap_or(3);
+    let (a, b) = (way[i - 1], way[i]);
+    a.1 + (b.1 - a.1) * ((x - a.0) / (b.0 - a.0).max(0.01)).clamp(0.0, 1.0)
+}
+/// The line that is read while `top` is the first one in sight.
+pub fn read(top: usize, above: usize, seen: usize) -> f32 {
+    along(reading(above, seen), top as f32)
+}
+/// The other way round: the first line in sight, so that this one is read.
+pub fn top(line: f32, above: usize, seen: usize) -> usize {
+    along(reading(above, seen).map(|(a, b)| (b, a)), line).round() as usize
 }
 
 #[cfg(test)]
@@ -155,11 +171,26 @@ mod tests {
         assert!(b.pieces.iter().all(|p| p.h >= 11.9));
         let end = b.pieces.last().unwrap();
         assert!((end.y + end.h - 500.0).abs() < 0.01);
-        assert_eq!((b.y(0.0), b.y(1000.0)), (100.0, end.y + end.h));
-        for l in [0, 7, 41, 500, 899, 999] {
-            assert!((b.line(b.y(l as f32)) - l as f32).abs() < 0.1, "{l}");
-        }
+        assert_eq!((b.line(0.0), b.line(100.0), b.line(900.0)), (0.0, 0.0, 1000.0));
+        // Half of a piece is half of its lines.
+        let p = b.pieces[2];
+        assert!((b.line(p.y + p.h / 2.0) - 472.0).abs() < 0.1);
         assert_eq!((b.at(0), b.at(43), b.at(44), b.at(999)), (Some(0), Some(1), Some(2), Some(3)));
+    }
+
+    #[test]
+    fn every_line_gets_its_turn() {
+        for (above, seen) in [(1000, 40), (54, 40), (30, 40), (1, 40), (5, 1)] {
+            assert_eq!((read(0, above, seen), read(above, above, seen)), (0.0, (above + seen) as f32), "{above}");
+            for l in 0..above {
+                let (a, b) = (read(l, above, seen), read(l + 1, above, seen));
+                // It never goes back, and what is read is in sight.
+                assert!(a < b && a >= l as f32 && a <= (l + seen) as f32, "{above} {l}");
+                assert_eq!(top(a, above, seen), l, "{above} {l}");
+            }
+        }
+        assert!((read(500, 1000, 39) - 513.0).abs() < 0.01);
+        assert_eq!((top(-5.0, 1000, 40), top(9000.0, 1000, 40)), (0, 1000));
     }
 
     #[test]

@@ -1,40 +1,43 @@
 # Speaking instead of typing
 
-Click the microphone, speak, and click it again (or press `Enter`). Your words land in the text field, so you can still change them before you send. `Esc` throws the recording away. Parakeet v3 transcribes continuously while you speak with no time limit; other local models and API providers stop at 10 minutes.
+Click the microphone, speak, and click it again (or press `Enter`). Your words land in the text field at the caret, so you can still change them before you send. `Esc` throws the recording away.
+
+To send right away, click the send button while you speak, or press `Enter` twice. The recording ends, and the message goes out as soon as it is written down. If nothing was understood, it stays where it is.
+
+TinyASR, the model on your computer, writes along while you speak: every word shows in gray at the place where it is going to stand. It reads the sentence again as it goes on, so a word can still change until you are done. It has no time limit. API providers write everything down at the end, and stop at 10 minutes.
 
 The first click asks how to turn speech into text. To change it later, right-click the microphone or use the slider button.
 
 | With | Needs |
 | --- | --- |
-| A model on this computer | One click: it loads 330 to 605 MB, depending on your language, and needs up to 1.7 GB of free space while it installs, 0.4 to 1.1 GB afterwards. Free, your voice never leaves the computer, and Parakeet unloads from memory automatically when idle |
+| TinyASR, on this computer | One click: it loads 35 to 40 MB for one language, or about 70 MB if it shall find out by itself whether you speak yours or English. Free, your voice never leaves the computer, and it leaves the memory by itself after five minutes |
 | OpenRouter, OpenAI, Groq, Deepgram | An API key. Copy it and click "Paste the copied key". Paid per minute, your recording is sent to the provider |
 
-There are four local models, and the window offers the one that fits your language:
+[TinyASR](https://github.com/dkaraush/tinyasr) is made by Telegram and stands under the Apache License 2.0. It knows all languages of the window, runs on the processor, and needs about 120 MB of memory per language while you speak. The languages come from [Hugging Face](https://huggingface.co/TelegramMessenger/TinyASR). To remove them, delete `~/.local/share/synagy-code/voice/tiny`, on Windows `%LOCALAPPDATA%\synagy-code\data\voice\tiny`.
 
-| Languages | Model | |
-| --- | --- | --- |
-| English, German, Spanish, French, Italian, Portuguese, Dutch, Czech, Danish, Finnish, Romanian, Hungarian, Ukrainian, Russian, and seven more that the window does not speak | NVIDIA's [Parakeet v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) | Fast. Finds out the language by itself, also when you change it |
-| Hindi, Arabic | NVIDIA's [Nemotron 3.5 ASR](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | Fast |
-| Bengali | Meta's [Omnilingual ASR](https://github.com/facebookresearch/omnilingual-asr) | Fast, writes no punctuation |
-| All others: Chinese, Japanese, Korean, Turkish, Vietnamese, Indonesian, Thai, Persian, Hebrew, Norwegian, Polish, Swedish, Greek | OpenAI's [Whisper Turbo](https://huggingface.co/openai/whisper-large-v3-turbo) | Slower, and surer when you choose your language |
+## If you had another model before
 
-All of them run on the processor through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). To remove them, delete `~/.local/share/synagy-code/voice`, on Windows `%LOCALAPPDATA%\synagy-code\data\voice`.
+Before TinyASR there was a larger model for each language: Parakeet v3, Nemotron 3.5, Omnilingual or Whisper Turbo. If you have one of them, the microphone asks once whether you want to switch. If not, everything stays as it was. Later you can switch back and forth under Voice in the settings, as long as the older model is still there. It is not loaded any more for anybody else.
+
+It takes up to 1.1 GB in `~/.local/share/synagy-code/voice`, on Windows in `%LOCALAPPDATA%\synagy-code\data\voice`. Once you no longer need it, delete its folder there, such as `parakeet-v3`.
 
 ## Your language
 
-Without a choice, the language is recognised by itself. If that goes wrong, choose yours under Voice in the settings. It is then told to the model or the service. Without a choice, the language of the window decides which local model is offered.
+Without a choice, the language is recognised by itself after about a second. TinyASR then has the language of the window, those your computer is set to, and English. If you speak another one, it is loaded once while you go on speaking, and what you said until then is read again in the right language.
+
+If you always speak the same language, choose it under Voice in the settings. Then nothing has to be recognised, and only that one is loaded. A choice is told to the services as well.
 
 If you turn away from the microphone or get quieter, the recording is levelled before it is read, so quiet words are not taken for silence.
 
 ## How well it hears
 
-Wrong, missing and additional words of eight sentences per language, read aloud by eight people ([FLEURS](https://huggingface.co/datasets/google/fleurs)). That is only a rough measure, and names and numbers in another spelling count as mistakes too. For Chinese, Japanese and Thai it counts characters.
+Wrong, missing and additional words when sentences are read aloud, [measured by the makers](https://github.com/dkaraush/tinyasr) with the [FLEURS](https://huggingface.co/datasets/google/fleurs) recordings. For Chinese, Japanese and Thai it counts characters. The older, much larger Parakeet v3 is a little more exact in some languages, among them English and German.
 
-| Under 7 % | Under 12 % | Up to 25 % |
-| --- | --- | --- |
-| German, Spanish, Italian, English, Russian, Portuguese, Ukrainian, Polish, Vietnamese, Japanese | Indonesian, Chinese, Dutch, Hindi, Czech, French, Turkish | Greek, Romanian, Swedish, Arabic, Thai, Hungarian, Korean, Persian |
+| Under 7 % | Under 10 % | Under 13 % | Up to 21 % |
+| --- | --- | --- | --- |
+| Italian, Arabic, Russian, Persian, Korean, Spanish, Indonesian, Portuguese, Ukrainian, Vietnamese, Polish | Czech, Turkish, German, Japanese, English, Thai, French, Finnish, Norwegian, Chinese | Hindi, Greek, Romanian, Dutch | Hungarian, Bengali, Swedish, Danish, Hebrew |
 
-In Bengali every third word has a mistake, often only in its spelling: a service hears it better. Danish, Finnish, Norwegian and Hebrew were not measured.
+It also listens for words that are said to agents all day, such as Claude, Codex, commit or pull request.
 
 ## Models and keys
 

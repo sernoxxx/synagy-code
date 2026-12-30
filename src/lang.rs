@@ -52,6 +52,12 @@ pub fn pick(set: &str) -> Lang {
     if set.trim().is_empty() { sys_locale::get_locales().find_map(|l| find(&l)).unwrap_or(Lang::En) } else { find(set).unwrap_or(Lang::En) }
 }
 
+/// The languages of the computer, the most important one first. Nobody speaks more than a few of a long list.
+pub fn of_computer() -> &'static [Lang] {
+    static OWN: OnceLock<Vec<Lang>> = OnceLock::new();
+    OWN.get_or_init(|| sys_locale::get_locales().filter_map(|l| find(&l)).take(2).collect())
+}
+
 /// The language that is spoken, if one was chosen.
 pub fn spoken(set: &str) -> Option<Lang> {
     find(set)
@@ -443,10 +449,18 @@ words! {
     spoken_any: "Any language", "Jede Sprache";
     spoken_why: "Without a choice the language is recognised by itself. If that goes wrong, choose yours here.", "Ohne Auswahl wird die Sprache von selbst erkannt. Klappt das nicht, wähl hier deine aus.";
     voice_how: "Turn speech into text with", "Sprache in Text umwandeln mit";
-    this_computer: "A model on this computer", "Modell auf diesem Computer";
     voice_local: "Free, private, works offline", "Kostenlos, privat, auch ohne Internet";
     voice_get: "Free and private. Click to load {} MB", "Kostenlos, privat. Klick lädt {} MB";
-    voice_loading: "Loading. Click to stop", "Wird geladen. Klick bricht ab";
+    voice_older: "The model you had before", "Dein bisheriges Modell";
+    voice_newer: "TinyASR is new", "TinyASR ist neu";
+    voice_newer_why: "You still have {}. TinyASR is much smaller, and you see every word while you speak. Do you want to switch?", "Du hast noch {}. TinyASR ist viel kleiner, und du siehst jedes Wort schon beim Sprechen. Möchtest du wechseln?";
+    voice_newer_yes: "Yes, use TinyASR", "Ja, TinyASR benutzen";
+    voice_newer_get: "Loads {} MB", "Lädt {} MB";
+    voice_newer_no: "No, keep {}", "Nein, {} behalten";
+    voice_newer_later: "You can still switch in the settings", "Wechseln geht später in den Einstellungen";
+    voice_learns: "Loading this language once: {}", "Diese Sprache wird einmal geladen: {}";
+    voice_loading: "Loading. It is used as soon as it is there", "Wird geladen. Sobald es da ist, wird es benutzt";
+    voice_stop: "Stop loading", "Laden abbrechen";
     voice_unpacking: "Almost there, unpacking", "Gleich fertig, wird entpackt";
     by_key: "Or with your API key", "Oder mit deinem API-Key";
     per_minute: "Paid per minute", "Kostet pro Minute";

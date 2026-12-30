@@ -31,7 +31,10 @@
 | `src/measure.rs` | compares two pictures, finds what stands out in how a video moves |
 | `src/film.rs` | reads videos picture by picture, with ffmpeg |
 | `src/web.rs` | the browser behind the dopamine break: starts it, gets its pictures, passes on mouse and keys |
-| `src/voice.rs`, `src/sherpa.rs` | the microphone, the local streaming TEN VAD + Parakeet worker, other local models and the providers |
+| `src/voice.rs` | the microphone and the providers |
+| `src/tiny.rs`, `vendor/tinyasr` | TinyASR, the model on this computer: its languages, how they are loaded, and the thread that writes along |
+| `src/sherpa.rs` | the models that were on a computer before TinyASR, for whoever keeps one |
+| `src/speech.rs` | what is being said, in gray in the text field, and sending while somebody speaks |
 | `src/boost.rs` | decides which messages are rewritten, and has it done |
 | `src/sounds.rs` | the sounds, and finding errors and limits on the screen |
 | `src/gfx.rs`, `src/text.rs` | the shader, glyphs and labels, also in writing that runs from right to left |

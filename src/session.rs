@@ -58,10 +58,18 @@ pub struct Session {
     /// Where the live terminal stands in what it keeps, how far the last scrolling moved it, and the bar for that.
     pub place: Place,
     pub went: i32,
-    /// The line that it is on its way to.
+    /// The first line in the picture that it has now. `place` may be ahead of it.
+    pub first: usize,
+    /// The line that it is on its way to, and the way there in lines. The picture follows that and is never far behind.
     pub aim: Option<usize>,
+    pub glide: Option<Spring>,
+    /// The line that was asked for, and the first one in sight for it. Several short parts are in sight at once, and
+    /// then it is this one that counts.
+    pub pick: Option<(usize, usize)>,
     pub parts: Vec<Part>,
     pub bar_o: Spring,
+    /// The piece of the bar that is lit. On its way to another one it is in both.
+    pub lit: Spring,
     /// How far the text field is there, which only the session in focus has, and the soft end of a text that goes on below.
     pub field_o: Spring,
     pub more_o: Spring,
@@ -190,9 +198,13 @@ impl Session {
             off: Spring::px(0.0, 210.0, 1.0),
             place: Place::default(),
             went: 0,
+            first: 0,
             aim: None,
+            glide: None,
+            pick: None,
             parts: vec![],
             bar_o: Spring::unit(0.0, 260.0, 1.0),
+            lit: Spring::unit(0.0, 260.0, 1.0),
             field_o: Spring::unit(0.0, 200.0, 1.0),
             more_o: Spring::unit(0.0, 200.0, 1.0),
             small_off: Spring::px(0.0, 210.0, 1.0),
@@ -368,6 +380,15 @@ impl Session {
             Some(l) if self.is_given(&l.text) => 4.0,
             _ => 1.2,
         }
+    }
+    /// By how many lines the picture is off on its way to another place: the next one is still being fetched.
+    pub fn behind(&self) -> f32 {
+        self.glide.map_or(0.0, |g| (self.first as f32 - g.x).clamp(-3.0, 3.0))
+    }
+    /// Stays where it is, because someone scrolls by hand from here on. `ch` is the height of a line.
+    pub fn halt(&mut self, ch: f32) {
+        self.off.x += self.behind() * ch;
+        (self.aim, self.glide, self.pick) = (None, None, None);
     }
     /// Whether it wants an answer: the agent, or a program that it runs.
     pub fn asks(&self) -> bool {

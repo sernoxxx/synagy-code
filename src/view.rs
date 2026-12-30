@@ -13,6 +13,7 @@ use crate::settings::{Field, Hue, Page, Slide};
 use crate::spring::{Rect, Spring};
 use crate::term::{self, Screen};
 use crate::theme::{self, ground, ink, on_accent, veil, Tint};
+use crate::tiny;
 use crate::voice::{self, Voice};
 use crate::web;
 use crate::os;
@@ -526,26 +527,37 @@ impl App {
         }
         self.b.alpha = 1.0;
     }
-    /// The bar beside the session in focus. Every piece of it is a question with its answer, and what is in sight is lighter.
+    /// The bar beside the session in focus. Every piece of it is a question with its answer, and the one that is being
+    /// read is white.
     fn answers_bar(&mut self, s: &Session, r: Rect, o: f32) {
-        let (Some((at, bar, from, to)), k) = (self.bar_of(s), s.bar_o.x.clamp(0.0, 1.0)) else { return };
+        let (Some((at, bar)), k) = (self.bar_of(s), s.bar_o.x.clamp(0.0, 1.0)) else { return };
         if k < 0.01 {
             return;
         }
-        let held = matches!(&self.drag, Drag::Bar { id, .. } if id == s.id());
+        let held = matches!(&self.drag, Drag::Bar(id) if id == s.id());
+        // A plain shell has no pieces to fill. There a light part shows the place, as on any scroll bar.
+        let plain = s.parts.is_empty().then(|| {
+            let (first, h) = (s.glide.map_or(s.first as f32, |g| g.x), (at.h * s.end as f32 / (s.place.above + s.end).max(1) as f32).max(22.0));
+            (at.y + (at.h - h) * (first / s.place.above.max(1) as f32).clamp(0.0, 1.0), h)
+        });
         let mut shown = None;
         for (i, p) in bar.pieces.iter().enumerate() {
             let act = Act::Part(s.id().into(), i);
             let warm = self.warm(&act);
             let over = self.hover.as_ref() == Some(&act);
-            // It grows out of the edge as soon as the mouse is near.
-            let w = 3.0 + 3.0 * ((k - 0.5) * 2.0).clamp(0.0, 1.0) + 2.0 * warm;
+            // It grows while it comes out, and a little more under the mouse.
+            let w = 3.0 + 3.0 * k + 2.0 * warm;
             let q = Rect::new(at.x - w / 2.0, p.y, w, p.h);
             self.b.alpha = o * k;
             self.b.boxed(q, w / 2.0, veil(0.2 + 0.25 * warm));
-            let (a, b) = (from.max(p.y), to.min(p.y + p.h));
-            if b - a > 0.5 {
-                self.b.boxed(Rect::new(q.x, a, w, b - a), (w / 2.0).min((b - a) / 2.0), if held { theme::glow(0x4d97ff, 1.0) } else { mix(t2(), t1(), k) });
+            // On its way to another piece the light leaves the one at the same time as it fills the other.
+            let (a, b) = ((s.lit.x - i as f32).clamp(0.0, 1.0), (s.lit.x + 1.0 - i as f32).clamp(0.0, 1.0));
+            if b - a > 0.002 {
+                // With hundreds of questions a piece is thinner than a line, but its light still has to be seen.
+                let more = (6.0 - p.h).max(0.0) * (b - a) / 2.0;
+                let (y, h) = plain.unwrap_or((p.y + p.h * a - more, p.h * (b - a) + more * 2.0));
+                let l = Rect::new(q.x, y, w, h);
+                self.b.boxed(l, (w / 2.0).min(l.h / 2.0), t1());
             }
             if self.focus.as_deref() == Some(s.id()) {
                 self.hot(Rect::new(at.x - 14.0, p.y - 1.5, r.right() - at.x + 14.0, p.h + 3.0), act);
@@ -555,7 +567,7 @@ impl App {
             }
         }
         if held {
-            shown = bar.at(s.place.above.saturating_sub(s.place.up) + s.end / 3).map(|i| (bar.pieces[i], 1.0));
+            shown = self.reads(s, &bar).map(|i| (bar.pieces[i], 1.0));
         }
         // The words of the question, beside its piece.
         if let Some((p, q)) = shown.and_then(|(p, k)| Some((p, (p.part?, k)))) {
@@ -1044,11 +1056,12 @@ impl App {
             self.hot(r, act);
         }
         // Buttons and the text itself
-        let boosting = self.boosting();
+        let boosting = self.boosting() || self.posting();
         let by = f.bottom() - 28.0;
         let turn = self.making || self.card == Some(Card::Plus);
         self.round(x + 28.0, by, 44.0, if turn { icons::X } else { icons::PLUS }, 19.0, Act::Plus);
-        let full = self.full();
+        // Whoever speaks can send right away.
+        let full = self.full() || self.talking();
         let k = self.warm(&Act::Send);
         let r = Rect::new(x + w - 50.0, by - 22.0, 44.0, 44.0);
         if boosting {
@@ -1068,20 +1081,14 @@ impl App {
         let top = f.bottom() - 16.0 - 24.0 * show as f32;
         self.model_button(x + w - 98.0, by);
         self.b.clip = Rect::new(left - 4.0, top - 4.0, w - 152.0 - self.pill, 24.0 * show as f32 + 8.0).cut(&f);
-        if self.edit.is_empty() {
+        if self.speech.text.is_empty() {
             let p = if !self.making { T::message } else if self.hold.is_empty() { T::describe } else { T::change_it };
             let hint = ss.iter().find(|s| s.id() == focus && !self.making).and_then(|s| self.ask_hint(s));
             let p = self.lang.t(hint.unwrap_or(p));
             let p = match &self.voice {
                 Voice::Listening(r) => {
                     let s = r.since.elapsed().as_secs();
-                    if r.preview.is_empty() {
-                        format!("{}  {}:{:02}", self.lang.t(T::listening), s / 60, s % 60)
-                    } else {
-                        let tail: String = r.preview.chars().rev().take(64).collect::<Vec<_>>().into_iter().rev().collect();
-                        let prefix = if r.preview.chars().count() > 64 { "…" } else { "" };
-                        format!("{}  {}:{:02}  ·  {prefix}{}", self.lang.t(T::listening), s / 60, s % 60, tail.trim_start())
-                    }
+                    format!("{}  {}:{:02}", self.lang.t(T::listening), s / 60, s % 60)
                 }
                 Voice::Writing(_) => self.lang.t(T::writes).into(),
                 _ => p.to_string(),
@@ -1102,17 +1109,21 @@ impl App {
                 self.txt(left, top + 12.0, &p, 16.0, 420, t3());
             }
         }
-        let picked = self.edit.picked();
+        let picked = self.edit.picked().map(|(p, q)| (self.speech.caret(p), self.speech.end(q)));
         for i in self.first_line..(self.first_line + show).min(self.lines.len()) {
             let (a, b) = self.lines[i];
             let cy = top + 12.0 + 24.0 * (i - self.first_line) as f32;
             if let Some((p, q)) = picked.filter(|(p, q)| *p <= b && *q > a) {
-                let [from, to] = [p, q].map(|i| self.t.caret(&self.b, &self.edit.text[a..b], i.clamp(a, b) - a, 16.0, 420));
+                let [from, to] = [p, q].map(|i| self.t.caret(&self.b, &self.speech.text[a..b], i.clamp(a, b) - a, 16.0, 420));
                 // Writing from right to left ends on the left.
                 let (from, to) = (from.min(to), from.max(to) + if q > b { 5.0 } else { 0.0 });
                 self.b.boxed(Rect::new(left + from, cy - 12.0, to - from, 24.0), 4.0, theme::glow(0x1a6dff, 0.5));
             }
-            self.t.draw(&self.g, &mut self.b, left, cy, &self.edit.text[a..b], 16.0, 420, if boosting { t2() } else { t1() });
+            for (p, q, said) in self.speech.pieces(a, b) {
+                // Writing from right to left, the first piece stands on the right.
+                let x = if (p, q) == (a, b) { 0.0 } else { let [m, n] = [p, q].map(|i| self.t.caret(&self.b, &self.speech.text[a..b], i - a, 16.0, 420)); m.min(n) };
+                self.t.draw(&self.g, &mut self.b, left + x, cy, &self.speech.text[p..q], 16.0, 420, if said { t3() } else if boosting { t2() } else { t1() });
+            }
         }
         if self.window_focus && self.view.is_none() && self.card != Some(Card::Settings) && !ss.iter().any(|s| self.secret_on(s)) {
             let on = self.light.busy() || (self.now / 0.53) as i64 % 2 == 0;
@@ -1194,6 +1205,8 @@ impl App {
         let r = Rect::new(cx - 18.0, cy - 18.0, 36.0, 36.0);
         match &self.voice {
             Voice::Off => return self.round(cx, cy, 44.0, icons::MIC, 19.0, Act::Voice),
+            // The button beside it turns already.
+            Voice::Writing(_) if self.posting() => return self.icon(cx, cy, icons::MIC, 19.0, 1.9, t3()),
             Voice::Listening(_) => {
                 let l = self.level.x.clamp(0.0, 1.0);
                 self.b.halo(r, 18.0, 4.0 + 14.0 * l, theme::glow(0x1e68ff, 0.4 + 0.55 * l), -1.0, 0.0);
@@ -1379,22 +1392,42 @@ impl App {
                 })
                 .collect(),
             Card::Voice => {
-                let here = voice::ready(voice::LOCAL, self.speaks());
+                let says = self.says();
+                let here = voice::ready(voice::LOCAL, says);
+                let used = voice::used(&self.cfg.voice, says);
                 let mut v = vec![Row::Title(l.t(T::voice_how).into())];
                 let (sub, right) = match &self.loading {
                     Some((p, _)) if *p >= 98 => (l.t(T::voice_unpacking).into(), "98 %".into()),
                     Some((p, _)) => (l.t(T::voice_loading).into(), format!("{p} %")),
                     None if here => (l.t(T::voice_local).into(), String::new()),
-                    None => (l.t(T::voice_get).replace("{}", &voice::best(self.speaks()).size().to_string()), String::new()),
+                    None => (l.t(T::voice_get).replace("{}", &tiny::size(says.chosen, says.window).to_string()), String::new()),
                 };
-                v.push(Row::Item { icon: Some(icons::COMPUTER), logo: None, text: l.t(T::this_computer).into(), sub, right, tick: here && self.cfg.voice == voice::LOCAL, act: Act::VoiceUse(voice::LOCAL) });
+                v.push(Row::Item { icon: Some(icons::COMPUTER), logo: None, text: "TinyASR".into(), sub, right, tick: here && used == voice::LOCAL, act: Act::VoiceUse(voice::LOCAL) });
+                if self.loading.is_some() {
+                    v.push(item(icons::X, l.t(T::voice_stop), Act::VoiceStop));
+                }
+                // Only for those who have it from before.
+                if let Some(name) = voice::older(says) {
+                    v.push(Row::Item { icon: Some(icons::COMPUTER), logo: None, text: name.into(), sub: l.t(T::voice_older).into(), right: String::new(), tick: used == voice::OLDER, act: Act::VoiceUse(voice::OLDER) });
+                }
                 v.push(Row::Title(l.t(T::by_key).into()));
                 for a in &voice::APIS {
-                    let ready = voice::ready(a.id, l);
+                    let ready = voice::ready(a.id, says);
                     let tick = ready && self.cfg.voice == a.id;
                     v.push(Row::Item { icon: None, logo: icons::logo(a.logo).or(Some("")), text: a.name.into(), sub: l.t(if tick { T::other_key } else { T::per_minute }).into(), right: if ready { String::new() } else { l.t(T::needs_key).into() }, tick, act: Act::VoiceUse(a.id) });
                 }
                 v
+            }
+            Card::Newer => {
+                let says = self.says();
+                let name = voice::older(says).unwrap_or_default();
+                let mb = tiny::size(says.chosen, says.window).to_string();
+                vec![
+                    Row::Title(l.t(T::voice_newer).into()),
+                    Row::Note(l.t(T::voice_newer_why).replace("{}", name)),
+                    Row::Item { icon: Some(icons::CHECK), logo: None, text: l.t(T::voice_newer_yes).into(), sub: l.t(T::voice_newer_get).replace("{}", &mb), right: String::new(), tick: false, act: Act::VoiceUse(voice::LOCAL) },
+                    Row::Item { icon: Some(icons::X), logo: None, text: l.t(T::voice_newer_no).replace("{}", name), sub: l.t(T::voice_newer_later).into(), right: String::new(), tick: false, act: Act::VoiceKeep },
+                ]
             }
             Card::Key(id) => {
                 let Some(a) = voice::api(id) else { return vec![] };
@@ -1521,7 +1554,7 @@ impl App {
             self.card = None;
             return;
         }
-        let w = if matches!(card, Card::Limits | Card::Voice | Card::Key(_) | Card::New { .. } | Card::Models(_)) { 380f32 } else if matches!(card, Card::Runs { .. }) { 520.0 } else { 316.0 }.min(self.w - 24.0);
+        let w = if matches!(card, Card::Limits | Card::Voice | Card::Newer | Card::Key(_) | Card::New { .. } | Card::Models(_)) { 380f32 } else if matches!(card, Card::Runs { .. }) { 520.0 } else { 316.0 }.min(self.w - 24.0);
         let inner = w - 44.0;
         let hs: Vec<f32> = rows.iter().map(|r| self.row_height(r, inner)).collect();
         let all = hs.iter().sum::<f32>() + 16.0;
@@ -1533,7 +1566,7 @@ impl App {
         let (x, y, up) = match &card {
             Card::Plus | Card::Sources => (self.field.now().x, self.field.now().y - 10.0 - h, true),
             Card::Models(_) => (self.field.now().right() - 90.0 - w, self.field.now().y - 10.0 - h, true),
-            Card::Voice | Card::Key(_) => (self.field.now().right() - w, self.field.now().y - 10.0 - h, true),
+            Card::Voice | Card::Newer | Card::Key(_) => (self.field.now().right() - w, self.field.now().y - 10.0 - h, true),
             Card::New { at: Some((id, _)), .. } => {
                 let r = self.session(id).map_or(self.stage, |s| s.r.now());
                 (r.cx() - w / 2.0, r.cy() - h / 2.0, true)

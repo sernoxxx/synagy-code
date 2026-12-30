@@ -2,6 +2,14 @@
 
 # Changelog
 
+## 0.5.6
+
+- The bar beside a session stays out of sight until the mouse comes near it, and fills the whole part that you are reading in white. When you drag it or turn the wheel over it, the text glides along.
+- What you say to the model on this computer shows in gray in the text field while you speak, also when something stands there already. It is at its place right away, so you can dictate into the middle of a message as well.
+- The send button works while you speak. It ends the recording, and the message goes out as soon as it is written down.
+- A second click on the model on this computer no longer stops its download. Stopping has a line of its own now.
+- What you say is now written down by TinyASR on your own computer. It knows all 31 languages of the window, loads 35 to 75 MB instead of 500, and you see every word while you speak. Whoever has Parakeet or another model already is asked once at the microphone, and can keep it.
+
 ## 0.5.5
 
 - How round the corners of the window are is up to you: "Round corners" in the settings under "Appearance", down to none at all.
