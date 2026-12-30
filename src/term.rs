@@ -354,6 +354,11 @@ impl Screen {
     /// What stands in an input box, with its folded lines joined. None if it is a list to choose from.
     fn typed(&self, from: usize, to: usize, marks: &[char]) -> Option<String> {
         let at = self.row(from).iter().position(|c| marks.contains(&c.c))? + 2;
+        // The caret may stand on the first letter of a hint, and then that one is not pale.
+        let two = self.row(from).get(at..at + 2)?;
+        if two[0].at & INVERSE != 0 && two[1].c != ' ' && pale(&two[1]) {
+            return Some(String::new());
+        }
         let out = self.joined(from, to, at, self.cols);
         let numbered = out.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(". ") && !out.starts_with('.');
         (!numbered).then_some(out)
@@ -561,7 +566,7 @@ impl Pen {
 pub fn small(s: &Screen, cols: usize, keep_options: bool) -> Screen {
     let end = s.input_box().map_or(s.last_row(), |b| b.from);
     // With answer buttons in the card, the options and the hints below them only take room.
-    let end = if keep_options { end } else { question(s).map_or(end, |q| q.row) };
+    let end = if keep_options { end } else { crate::forms::question(s).map_or(end, |q| q.row) };
     let mut out = Screen::new(cols.max(8), 0);
     let cols = out.cols;
     let mut blank = true;
@@ -637,52 +642,6 @@ pub fn option(line: &str) -> Option<(u8, String)> {
     let rest = t[1..].strip_prefix(['.', ')'])?;
     let rest = rest.strip_prefix(' ')?.trim().trim_end_matches(['│', '┃', ' ']);
     (!rest.is_empty()).then(|| (n, rest.to_string()))
-}
-
-/// A question of an agent with its possible answers.
-#[derive(Clone, PartialEq, Debug)]
-pub struct Question {
-    pub ask: String,
-    pub list: Vec<(u8, String)>,
-    /// Without numbers the answer is chosen with the arrow keys: the one that is marked now.
-    pub marked: Option<u8>,
-    /// First row of the answers.
-    pub row: usize,
-}
-
-/// The question an agent is asking: the line above the options, and the options themselves.
-pub fn question(s: &Screen) -> Option<Question> {
-    let lines: Vec<String> = (0..s.last_row()).map(|r| s.line(r)).collect();
-    let numbered = || {
-        let start = lines.iter().rposition(|l| option(l).is_some_and(|o| o.0 == 1))?;
-        let mut list: Vec<(u8, String)> = vec![];
-        for o in lines[start..].iter().filter_map(|l| option(l)) {
-            if o.0 as usize == list.len() + 1 {
-                list.push(o);
-            }
-        }
-        (list.len() > 1).then_some((start, list, None))
-    };
-    let arrows = || {
-        let (row, at) = (lines.len().saturating_sub(14)..lines.len()).rev().find_map(|r| {
-            let at = s.row(r).iter().position(|c| c.c != ' ')?;
-            matches!(s.row(r)[at].c, '❯' | '›').then_some((r, at + 2))
-        })?;
-        // The other answers stand right above and below, in the same column.
-        let fits = |r: usize| r < s.rows && at < s.cols && s.row(r)[at].c != ' ' && s.row(r)[..at].iter().all(|c| matches!(c.c, ' ' | '❯' | '›'));
-        let (mut a, mut b) = (row, row + 1);
-        while a > 0 && fits(a - 1) {
-            a -= 1;
-        }
-        while fits(b) {
-            b += 1;
-        }
-        let text = |r: usize| s.row(r)[at..].iter().map(|c| c.c).collect::<String>().trim().to_string();
-        (fits(row) && (2..9).contains(&(b - a))).then(|| (a, (a..b).enumerate().map(|(i, r)| (i as u8 + 1, text(r))).collect(), Some((row - a) as u8 + 1)))
-    };
-    let (row, list, marked) = numbered().or_else(arrows)?;
-    let ask = lines[..row].iter().rev().take(12).map(|l| l.trim_matches([' ', '│', '┃'])).find(|l| l.chars().any(char::is_alphabetic)).unwrap_or("").to_string();
-    Some(Question { ask, list, marked, row })
 }
 
 /// Claude Code asks whether it shall really change its model or effort.
@@ -762,22 +721,11 @@ mod tests {
         assert_eq!(typed(40, "›", "hello\x1b[2m there"), Some((2, "hello".into())));
         // Folded lines are one line again, others stay apart.
         assert_eq!(typed(20, "❯", "please go on until\n  it is done\n\n  thanks"), Some((2, "please go on until it is done\n\nthanks".into())));
+        // The caret stands on the first letter of a hint.
+        assert_eq!(typed(40, "❯", "\x1b[7mP\x1b[0m\x1b[2mress up to edit\x1b[0m").map(|t| t.1), Some(String::new()));
         let menu = screen(30, "Run it?\n› 1. Yes\n  2. No");
         assert_eq!(menu.input_box(), None);
         assert_eq!(typed(30, "❯", "1. Yes\n  2. No"), None);
-    }
-
-    #[test]
-    fn reads_question_and_options() {
-        let s = screen(40, "● Bash(rm -rf dist)\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, always\n  3. No\n\nEsc to cancel");
-        let q = question(&s).unwrap();
-        assert_eq!((q.ask.as_str(), q.marked), ("Do you want to proceed?", None));
-        assert_eq!(q.list, [(1, "Yes".into()), (2, "Yes, always".into()), (3, "No".into())]);
-        assert_eq!(doing(&s), Some(("Bash".into(), "rm -rf dist".into())));
-        assert_eq!(small(&s, 40, false).last_row(), 3);
-        let s = screen(40, "Trust this folder?\n\n ❯ No, exit\n   Yes, I trust it\n\n enter to confirm");
-        let q = question(&s).unwrap();
-        assert_eq!((q.list, q.marked), (vec![(1, "No, exit".into()), (2, "Yes, I trust it".into())], Some(1)));
     }
 
     #[test]

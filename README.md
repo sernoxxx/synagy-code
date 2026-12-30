@@ -50,9 +50,18 @@ synagy-talk read codex 20                        # the last lines of its termina
 
 Tell your agents about it, for example in `CLAUDE.md` or `AGENTS.md`. More in [Agents that talk](docs/talk.md).
 
+## Let programs ask you
+
+```sh
+scode ask "Deploy now?"                      # a card in the session, and the program goes on with your answer
+scode secret OPENAI_API_KEY                  # you type it into the window, and not into the chat
+```
+
+More in [Programs that ask](docs/ask.md).
+
 ## See who needs you
 
-A spinning ring works, a glowing **?** asks, a white **1** is finished. A question comes with buttons, so you answer it from where you are. Click a small session and it trades places with the large one, or drag it onto the stage to see both, beside or below each other.
+A spinning ring works, a glowing **?** asks, a white **1** is finished. A question comes with buttons, so you answer it from where you are, in the same way [for every agent](docs/agents.md#questions). Click a small session and it trades places with the large one, or drag it onto the stage to see both, beside or below each other.
 
 ![An agent asks, a click on Yes, and it goes on. Then two sessions trade places](docs/answer-and-swap.webp)
 

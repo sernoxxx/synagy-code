@@ -15,7 +15,8 @@
 | `/` in the empty text field | The agent's own commands. They are listed above the text field, and what you type stands in it |
 | `Shift` `Tab`, or a click on the mode | The next mode of the agent, such as plan or auto |
 | `Tab` | Go to the next session that waits for you |
-| `1` to `9` | Answer the question of the agent |
+| `1` to `9` | Answer the question of the agent, or tick that answer |
+| `Space`, `Enter` | Where several answers can be ticked: tick the marked one, and send them |
 | `Enter`, `Shift` `Enter` | Send, new line |
 | `Esc`, `Ctrl` `C` | Go to the agent, for example to interrupt it. A message it had only just begun comes back into the text field |
 | `Ctrl` `V` | Paste text or a picture |
@@ -28,8 +29,8 @@ The session that you are in has a bar at its side. It is cut into its questions,
 - Drag the bar to go through everything, or turn the wheel over it to go from answer to answer.
 - In a plain shell the bar is there as well, in one piece.
 
-Pull the gap between the large and the small sessions to change their width, a double click sets it back. Drag with the left button by the name of a session, or anywhere with the right button. A plain right click opens the menu. Text that you select in a terminal with the mouse is copied right away. If you switch that off in the settings, `Ctrl` `C` copies it.
+Pull the gap between the large and the small sessions to change their width, a double click sets it back. Drag with the left button by the line at the top of a session, or anywhere with the right button. A plain right click opens the menu. Text that you select in a terminal with the mouse is copied right away. If you switch that off in the settings, `Ctrl` `C` copies it.
 
-On desktops without title bars, such as niri, Hyprland and Sway, the top of the window takes the place of one: drag it beside the name of a session to move the window, and double click it to maximize the window or to set it back. The button beside the plus does the same, and also ends full screen. A window that was maximized when you closed it opens like that again.
+On desktops without title bars, such as niri, Hyprland and Sway, the top of the window takes the place of one: drag the edge above the sessions to move the window, and double click the line beside the name of a session to maximize the window or to set it back. With only one session, that line moves the window too. The button beside the plus does the same, and also ends full screen. A window that was maximized when you closed it opens like that again.
 
 ![The button that maximizes the window, beside the plus](larger.webp)

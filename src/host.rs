@@ -58,6 +58,9 @@ pub enum Msg {
     /// Where a live terminal stands in what it keeps. Comes before its frame.
     Place(String, u64, Place),
     Ended(String, u64),
+    /// A program asks the user something, and it is gone or has its answer.
+    Request(Box<crate::request::Request>),
+    RequestGone(u64),
     /// Everything that agents have running, by session.
     Runs(Vec<(String, Vec<crate::runs::Run>)>),
     /// The model and effort of a session.
@@ -75,6 +78,8 @@ pub enum Msg {
     Limits(crate::limits::Source, Result<Vec<crate::limits::Limit>, crate::limits::Problem>),
     Picture(PathBuf, u32, u32, Vec<u8>),
     NoPicture(PathBuf),
+    /// About the pictures behind the sessions.
+    Wall(crate::walls::News),
     Attach(PathBuf),
     /// A picture that was being made: its number, and the file or what went wrong.
     Made(u64, Result<PathBuf, String>),

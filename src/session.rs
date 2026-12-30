@@ -1,9 +1,11 @@
 //! One session: what the server knows about it, its screen, and where it is in the window.
 
+use crate::forms::{self, Question, Queue};
 use crate::host::{Live, Pane, Status};
 use crate::lang::{Lang, T};
 use crate::models::Used;
 use crate::parts::{Part, Place};
+use crate::request::Request;
 use crate::runs::Run;
 use crate::sounds::{self, Sound};
 use crate::spring::{Rect, RectSpring, Spring};
@@ -60,9 +62,24 @@ pub struct Session {
     pub aim: Option<usize>,
     pub parts: Vec<Part>,
     pub bar_o: Spring,
+    /// How far the text field is there, which only the session in focus has, and the soft end of a text that goes on below.
+    pub field_o: Spring,
+    pub more_o: Spring,
     pub small_off: Spring,
     pub doing: Option<(String, String)>,
-    pub question: Option<term::Question>,
+    pub question: Option<Question>,
+    /// What programs in it ask, the first one first.
+    pub requests: Vec<Request>,
+    /// Whether it asks something that only its screen tells, and not its status.
+    pub form: bool,
+    /// Whether our card shows all of it, so that the terminal can end above it.
+    pub card: bool,
+    /// The question that was just answered, and when. It may stand there a moment longer.
+    pub answered: Option<(Question, f64)>,
+    /// What the agent hears after a no, once it listens again, and since when that waits.
+    pub then: Option<(String, Vec<PathBuf>, f64)>,
+    /// Messages that wait until the agent has time.
+    pub queue: Option<Queue>,
     pub shots: Vec<Shot>,
     /// When another conversation began here.
     pub anew: f64,
@@ -176,9 +193,17 @@ impl Session {
             aim: None,
             parts: vec![],
             bar_o: Spring::unit(0.0, 260.0, 1.0),
+            field_o: Spring::unit(0.0, 200.0, 1.0),
+            more_o: Spring::unit(0.0, 200.0, 1.0),
             small_off: Spring::px(0.0, 210.0, 1.0),
             doing: None,
             question: None,
+            requests: vec![],
+            form: false,
+            card: false,
+            answered: None,
+            then: None,
+            queue: None,
             shots: vec![],
             anew: f64::MIN,
             runs: vec![],
@@ -246,7 +271,7 @@ impl Session {
             }
             self.seen = false;
             self.pop.x = 0.4;
-            if p.status != Status::Blocked {
+            if p.status != Status::Blocked && !self.form {
                 self.question = None;
             }
             if p.status == Status::Working {
@@ -260,14 +285,14 @@ impl Session {
     }
     /// The model and the effort to show.
     pub fn uses(&self) -> Used {
-        if let Some((_, no)) = self.wanted.as_ref().filter(|_| self.asks()) {
+        if let Some((_, no)) = self.wanted.as_ref().filter(|_| self.agent_asks()) {
             return no.clone();
         }
         self.picked.as_ref().or(self.used.as_ref()).cloned().unwrap_or_default()
     }
     pub fn status(&self) -> Status {
         match self.pane.status {
-            _ if self.switch => Status::Blocked,
+            _ if self.switch || self.form || !self.requests.is_empty() => Status::Blocked,
             Status::Done if self.seen => Status::Idle,
             s => s,
         }
@@ -296,6 +321,10 @@ impl Session {
     }
     /// Where the agent's own input box begins: there the terminal ends, because our text field stands in for it.
     pub fn end_of(&self, s: &Screen) -> Option<usize> {
+        if self.agent_asks() {
+            // The same with a question that our card shows.
+            return forms::question(s).filter(|_| self.card).and_then(|q| q.top);
+        }
         s.input_box().filter(|b| b.text.is_empty() || !self.left.as_ref().is_some_and(Left::stuck)).map(|b| b.from)
     }
     /// Notes what stands in the agent's own box. Returns the message that was wiped there just now.
@@ -304,7 +333,7 @@ impl Session {
             self.left = None;
             return None;
         }
-        match (s.input_box().filter(|_| !self.asks()), &mut self.left) {
+        match (s.input_box().filter(|_| !self.agent_asks()), &mut self.left) {
             (Some(b), l) if b.text.is_empty() => return l.take().filter(|l| l.tries > 0).map(|l| l.text),
             // While it is being wiped, parts of it may still be there.
             (Some(b), Some(l)) if l.tries == 0 && l.text != b.text => *l = Left { text: b.text, since: now, tries: 0 },
@@ -340,12 +369,20 @@ impl Session {
             _ => 1.2,
         }
     }
+    /// Whether it wants an answer: the agent, or a program that it runs.
     pub fn asks(&self) -> bool {
-        self.switch || self.pane.status == Status::Blocked
+        self.agent_asks() || !self.requests.is_empty()
+    }
+    pub fn agent_asks(&self) -> bool {
+        self.switch || self.form || self.pane.status == Status::Blocked
+    }
+    /// The question to show: that of a program, or that of the agent.
+    pub fn asked(&self) -> Option<&Question> {
+        self.requests.first().map(|r| &r.q).or(self.question.as_ref().filter(|_| !self.raw()))
     }
     /// Keys go straight to the terminal: plain shells, or when the user wants it.
     pub fn raw(&self) -> bool {
-        self.pane.agent.is_none() || self.direct || self.slash > 0
+        self.requests.is_empty() && (self.pane.agent.is_none() || self.direct || self.slash > 0)
     }
     /// The terminal alone, without our text field.
     pub fn bare(&self) -> bool {
@@ -359,7 +396,10 @@ impl Session {
         let s = if self.role == Role::Big && self.screen.rows > 0 { &self.screen } else { &self.source };
         let asked = self.switch;
         self.switch = self.busy() && (self.switch || self.picked.is_some()) && term::switches(s);
-        self.question = if self.asks() { term::question(s) } else { None };
+        let q = if self.pane.agent.is_some() && !self.raw() { forms::question(s) } else { None };
+        self.form = self.pane.status != Status::Blocked && !self.switch && s.input_box().is_none() && q.as_ref().is_some_and(Question::clear);
+        self.question = q.filter(|q| self.agent_asks() && !self.answered.as_ref().is_some_and(|a| a.0.same(q)));
+        self.queue = if self.busy() && !self.agent_asks() { forms::queue(s) } else { None };
         self.doing = if self.busy() { term::doing(s) } else { None };
         // While it works it may still try again by itself.
         let trouble = if self.pane.agent.is_some() && !self.busy() { sounds::trouble(s, s.input_box().map_or(s.last_row(), |b| b.from)) } else { None };

@@ -1,5 +1,6 @@
 //! The window's state: which session is where, what the mouse and keys do. Drawing lives in view.rs.
 
+use crate::asking::Said;
 use crate::boost;
 use crate::check::{Check, Do};
 use crate::config::{self, Config, Quick};
@@ -10,6 +11,7 @@ use crate::keys;
 use crate::lang::{self, Lang, T};
 use crate::lever::Lever;
 use crate::light::Light;
+use crate::links::Link;
 use crate::limits::{self, Limit, Order, Plan, Problem, Source};
 use crate::last::{self, Last};
 use crate::models::{self, Model, Used};
@@ -28,6 +30,7 @@ use crate::theme::Tint;
 use crate::tree::{self, Divider, Node, Side};
 use crate::update::{self, News};
 use crate::voice::{self, Fail, Rec, Stopped, Voice};
+use crate::walls::Walls;
 use crate::web::{self, Mouse, Web};
 use serde_json::json;
 use std::collections::HashMap;
@@ -42,6 +45,8 @@ pub const G: f32 = 12.0;
 pub const HEAD: f32 = 54.0;
 /// Space the text field needs below the text of an agent: its height, the gap, some air.
 pub const FOOT: f32 = 56.0 + G + 22.0;
+/// How far inside the text field its icons and buttons begin. There they stand in line with the text of the agent.
+pub const EDGE: f32 = 19.0;
 pub const SHAPES: [(T, &str, f32); 3] = [(T::wide, "3:2", 1.5), (T::square, "1:1", 1.0), (T::tall, "2:3", 2.0 / 3.0)];
 /// Agents that can be started: (name, its program, shown name).
 pub const AGENTS: [(&str, &str, &str); 24] = [
@@ -109,6 +114,17 @@ pub enum Act {
     Lever(String),
     Close(String),
     Answer(String, u8),
+    /// Goes on to the next question of an agent, or sends what was chosen.
+    Onward(String),
+    /// The answers of a long list that are out of sight.
+    More(String),
+    /// Another one of its questions.
+    Turn(String, usize),
+    /// Leaves its question without an answer.
+    Dismiss(String),
+    /// Messages that wait until the agent has time: read them now, or take them back.
+    SendNow(String),
+    TakeBack(String),
     Field,
     Send,
     Update,
@@ -136,6 +152,11 @@ pub enum Act {
     Plain,
     PlainGlass,
     PlainSixteen,
+    /// The picture behind the sessions, by its file. Empty: none.
+    Wall(String),
+    AddWall,
+    PlainWall,
+    RemoveWall,
     /// The language of the window, and the one that is spoken. Empty: like the computer, and any.
     Language(&'static str),
     Spoken(&'static str),
@@ -360,7 +381,6 @@ pub struct App {
     pub dividers: Vec<Divider>,
     pub tools: RectSpring,
     pub field: RectSpring,
-    pub field_o: Spring,
     pub field_h: f32,
     /// The quick commands that find room in the text field: x, width, text.
     pub pills: Vec<(f32, f32, String)>,
@@ -394,7 +414,16 @@ pub struct App {
     /// Where the mouse has moved the light behind the glass.
     sway: (Spring, Spring),
     pub glass_o: Spring,
+    /// The same for the frame of the text field.
+    pub frame_o: Spring,
     pub flow: f32,
+    /// The pictures behind the sessions, and how far one is there.
+    pub walls: Walls,
+    pub wall_o: Spring,
+    /// The link under the mouse and its session, how far the note about it is there, and what that says.
+    pub over: Option<(String, Link)>,
+    pub over_o: Spring,
+    pub told_over: Option<(String, Link)>,
     /// When a card was last scrolled.
     rolled: f64,
     pub mouse: (f32, f32),
@@ -433,6 +462,8 @@ pub struct App {
     /// Ids in the order of Alt 1 to 9.
     pub numbers: Vec<String>,
     pub now: f64,
+    /// When the last key was pressed.
+    pub key_at: Instant,
     pub awake: bool,
     pub window_focus: bool,
     pub voice: Voice,
@@ -492,6 +523,7 @@ impl App {
         update::watch(send.clone());
         let agents = installed();
         let lang = lang::pick(&cfg.language);
+        let frame_o = Spring::unit(cfg.field.frame as u8 as f32, 150.0, 1.0);
         let glass_o = Spring::unit(cfg.glass.on as u8 as f32, 150.0, 1.0);
         let mut app = Self {
             g,
@@ -516,7 +548,6 @@ impl App {
             dividers: vec![],
             tools: RectSpring::new(Rect::default(), 200.0, 0.95),
             field: RectSpring::new(Rect::default(), 260.0, 0.95),
-            field_o: Spring::unit(0.0, 200.0, 1.0),
             field_h: 56.0,
             pills: vec![],
             pill_x: vec![],
@@ -547,6 +578,12 @@ impl App {
             sway: (Spring::px(400.0, 90.0, 0.9), Spring::px(-60.0, 90.0, 0.9)),
             flow: 0.0,
             glass_o,
+            frame_o,
+            walls: Walls::default(),
+            wall_o: Spring::unit(0.0, 150.0, 1.0),
+            over: None,
+            over_o: Spring::unit(0.0, 520.0, 1.0),
+            told_over: None,
             rolled: 0.0,
             mouse: (-1.0, -1.0),
             mods: ModifiersState::empty(),
@@ -573,6 +610,7 @@ impl App {
             agents,
             numbers: vec![],
             now: 0.0,
+            key_at: Instant::now(),
             awake: true,
             window_focus: true,
             voice: Voice::Off,
@@ -633,7 +671,7 @@ impl App {
     pub fn focused(&self) -> Option<&Session> {
         self.focus.as_ref().and_then(|f| self.session(f))
     }
-    fn focused_mut(&mut self) -> Option<&mut Session> {
+    pub fn focused_mut(&mut self) -> Option<&mut Session> {
         let i = self.at(self.focus.as_ref()?)?;
         Some(&mut self.sessions[i])
     }
@@ -733,7 +771,7 @@ impl App {
             s.m.snap(s.m.t);
         }
         self.arrange(true);
-        self.field_o.snap(self.field_o.t);
+        self.sessions.iter_mut().for_each(|s| s.field_o.snap(s.field_o.t));
     }
     /// Whether the sessions in front stand there with their text.
     pub fn stands(&self) -> bool {
@@ -953,6 +991,9 @@ impl App {
             }
             return;
         }
+        if self.type_secret(t) {
+            return;
+        }
         if self.focused().is_some_and(Session::raw) {
             self.typing(t.as_bytes());
         } else {
@@ -1107,26 +1148,6 @@ impl App {
         }
     }
 
-    fn answer(&mut self, id: &str, n: u8) {
-        let Some(i) = self.at(id) else { return };
-        let s = &mut self.sessions[i];
-        if let Some((yes, no)) = s.wanted.take() {
-            s.picked = Some(if n == 1 { yes } else { no });
-            s.held = s.busy();
-        }
-        match self.sessions[i].question.as_ref().and_then(|q| q.marked) {
-            None => self.host.tell(&self.send, "text", json!({"id": id, "text": n.to_string()})),
-            Some(m) => {
-                let mut keys = vec![if n > m { "down" } else { "up" }; n.abs_diff(m) as usize];
-                keys.push("enter");
-                self.host.tell(&self.send, "keys", json!({"id": id, "keys": keys}));
-            }
-        }
-        self.sessions[i].question = None;
-        self.arrange(false);
-        self.wake();
-    }
-
     // ── Places ──
 
     pub fn cell(&mut self, small: bool) -> (f32, f32, f32, f32) {
@@ -1136,6 +1157,10 @@ impl App {
     }
     pub fn pad(&self, r: &Rect) -> f32 {
         if self.narrow() { 16.0 } else if r.w > 900.0 { 40.0 } else { 28.0 }
+    }
+    /// How far the text field lies inside its session, so that its icons are in line with the text.
+    pub fn inset(&self, r: &Rect) -> f32 {
+        (self.pad(r) - EDGE).max(0.0)
     }
     /// Width that pictures take at the right of a large session.
     pub fn shot_width(&self, w: f32) -> f32 {
@@ -1267,13 +1292,18 @@ impl App {
     }
 
     pub fn place_field(&mut self, snap: bool) {
-        let Some((r, bare)) = self.focused().map(|s| (s.r.goal(), s.bare())) else {
-            self.field_o.t = 0.0;
-            return;
-        };
-        let f = Rect::new(r.x + G, r.bottom() - G - self.field_h, r.w - 2.0 * G, self.field_h);
-        self.field_o.t = if bare { 0.0 } else { 1.0 };
-        if snap || self.field_o.x < 0.02 { self.field.snap(f) } else { self.field.to(f) }
+        for s in &mut self.sessions {
+            s.field_o.t = (self.focus.as_deref() == Some(s.id()) && !s.bare()) as u8 as f32;
+        }
+        let Some((r, o)) = self.focused().map(|s| (s.r.goal(), s.field_o.x)) else { return };
+        let side = if self.cfg.field.frame { G } else { self.inset(&r) };
+        if self.field.w.t != r.w - 2.0 * side {
+            // The lines have to fit the new width.
+            self.field.w.t = r.w - 2.0 * side;
+            self.fold();
+        }
+        let f = Rect::new(r.x + side, r.bottom() - G - self.field_h, r.w - 2.0 * side, self.field_h);
+        if snap || o < 0.02 { self.field.snap(f) } else { self.field.to(f) }
         self.rest_light();
         if snap && !self.light.busy() {
             self.light.gx.snap(self.light.gx.t);
@@ -1386,7 +1416,7 @@ impl App {
         }
         let ask = self.focused().and_then(Session::waiting);
         h += self.boosted_lines(ask).map_or(0.0, |l| 20.0 * l.0.len() as f32 + 18.0);
-        h += self.answer_rows();
+        h += self.ask_height();
         self.pills = self.quick_row();
         self.pill_x.truncate(self.pills.len());
         for (i, p) in self.pills.iter().enumerate() {
@@ -1408,13 +1438,6 @@ impl App {
         let mut l = self.t.wrap(&self.b, &text, (self.field.goal().w - 48.0 - button).max(80.0), 14.0, 420);
         l.truncate(4);
         Some((l, button))
-    }
-    /// Height of the answer buttons above the text.
-    fn answer_rows(&mut self) -> f32 {
-        let Some(q) = self.focused().filter(|s| !s.raw()).and_then(|s| s.question.clone()) else { return 0.0 };
-        let w = self.field.goal().w - 24.0;
-        let rows = self.flow(&q.list, w).last().map_or(0, |l| l.1 as usize + 1);
-        if rows == 0 { 0.0 } else { rows as f32 * 46.0 + 12.0 }
     }
     /// Places answer buttons in rows: (x, row, width, text).
     pub fn flow(&mut self, o: &[(u8, String)], w: f32) -> Vec<(f32, f32, f32, String)> {
@@ -1477,7 +1500,16 @@ impl App {
                 return self.start_boost(id, text);
             }
             let hold = self.hold.clone();
-            self.deliver(&id, &text, &text, &hold, false);
+            match self.say_answer(&id, &text, &hold) {
+                Said::No => self.deliver(&id, &text, &text, &hold, false),
+                Said::Done => {}
+                Said::Later => {
+                    if let Some(i) = self.at(&id) {
+                        self.sessions[i].then = Some((text, hold, now));
+                    }
+                }
+                Said::Not => return self.say(T::answer_first, 3.0),
+            }
         }
         self.play(Sound::Sent);
         self.edit.set("");
@@ -1500,7 +1532,7 @@ impl App {
         let (h, send, way, now) = (self.host.clone(), self.send.clone(), self.host.way(), self.now);
         let Some(i) = self.at(id) else { return };
         let s = &mut self.sessions[i];
-        let (id, asks) = (id.to_string(), s.asks());
+        let (id, asks) = (id.to_string(), s.agent_asks());
         // What still stands in the agent's own box would be sent along, in front of this message.
         let wipe = match s.left.take_if(|l| !l.stuck()) {
             Some(l) if s.given.as_ref().is_none_or(|g| now - g.at > 1.0 || s.stopped > g.at) => {
@@ -1537,7 +1569,7 @@ impl App {
     fn fetch(&mut self) {
         let (now, front) = (self.now, self.window_focus);
         // The command that changes the model stands there for a moment too, and is no message.
-        let Some(s) = self.focused_mut().filter(|s| front && s.live.is_some() && !s.raw() && !s.asks() && s.sent == 0) else { return };
+        let Some(s) = self.focused_mut().filter(|s| front && s.live.is_some() && !s.raw() && !s.agent_asks() && s.sent == 0) else { return };
         let Some(text) = s.left.as_ref().filter(|l| !l.stuck() && now - l.since > s.patience(now)).map(|l| l.text.clone()) else { return };
         let (n, ours) = s.length(&text);
         let Some(l) = &mut s.left else { return };
@@ -1583,7 +1615,7 @@ impl App {
         if self.cfg.quick.is_empty() || self.making || self.focused().is_none_or(|s| s.bare() || s.asks() || s.waiting().is_some()) {
             return vec![];
         }
-        let (room, mut x, mut out) = (self.field.goal().w - 24.0, 0.0, vec![]);
+        let (room, mut x, mut out) = (self.field.goal().w - 2.0 * EDGE, 0.0, vec![]);
         for q in self.cfg.quick.clone() {
             let label = self.t.fit(&self.b, q.label(), (room - 28.0).min(220.0), 14.0, 420);
             let w = self.t.width(&self.b, &label, 14.0, 420) + 28.0;
@@ -1634,9 +1666,9 @@ impl App {
 
     /// Tells the desktop that an agent asks something or is done.
     fn notify(&self, id: &str, asks: bool) {
-        let Some(s) = self.session(id).filter(|s| !s.gone && s.pane.agent.is_some() && s.asks() == asks) else { return };
+        let Some(s) = self.session(id).filter(|s| !s.gone && (s.pane.agent.is_some() || !s.requests.is_empty()) && s.asks() == asks) else { return };
         let title = self.lang.t(if asks { T::asks_you } else { T::is_done }).replace("{}", &s.name);
-        let text = s.question.as_ref().filter(|_| asks).map_or(String::new(), |q| q.ask.clone());
+        let text = s.asked().filter(|_| asks).map_or(String::new(), |q| q.ask.clone());
         notify::show(notify::Notice { id: id.into(), title, text, open: self.lang.t(T::open) }, self.send.clone());
     }
 
@@ -1664,7 +1696,7 @@ impl App {
         let here = self.focus.as_ref() == Some(&g.id);
         let now = if here { &self.edit.text } else { &self.sessions[i].draft };
         // Changed in the meantime, or the agent asks something by now and would take it for the answer.
-        if now.trim() != g.text || self.sessions[i].asks() {
+        if now.trim() != g.text || self.sessions[i].agent_asks() {
             return;
         }
         let new = match r {
@@ -1899,9 +1931,11 @@ impl App {
                 let longest = text.lines().map(|l| l.len()).max().unwrap_or(0).clamp(20, 400);
                 let mut n = Screen::new(longest, 0);
                 n.feed(text.as_bytes(), true);
+                let first = s.source.rows == 0;
                 s.source = n;
-                let asked = s.question.is_some();
+                let (asked, form) = (s.question.clone(), s.form);
                 s.read();
+                let rings = s.form && !form && !first;
                 if s.small_cols > 0 {
                     let mut f = term::small(&s.source, s.small_cols, s.question.is_none());
                     let k = f.follow(&s.small, now, words && s.busy());
@@ -1909,10 +1943,16 @@ impl App {
                     s.small_off.x = if d.abs() < 260.0 { s.small_off.x + d } else { 0.0 };
                     s.small = f;
                 }
-                if asked != self.sessions[i].question.is_some() {
+                if rings {
+                    self.ring(&id);
+                }
+                if asked != self.sessions[i].question {
+                    self.fold();
                     self.arrange(false);
                 }
             }
+            Msg::Request(r) => self.requested(*r),
+            Msg::RequestGone(n) => self.request_gone(n),
             Msg::Frame(id, gen, w, h, bytes) => self.live_frame(id, gen, w, h, bytes),
             Msg::Place(id, gen, mut p) => {
                 if let Some(s) = self.at(&id).map(|i| &mut self.sessions[i]).filter(|s| s.gen == gen) {
@@ -1979,7 +2019,7 @@ impl App {
             Msg::Models => {}
             Msg::Settled(id) => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id() == id) {
-                    if !s.asks() {
+                    if !s.agent_asks() {
                         s.wanted = None;
                     }
                     s.sent = s.sent.saturating_sub(1);
@@ -2004,6 +2044,7 @@ impl App {
                 self.fold();
                 self.arrange(false);
             }
+            Msg::Wall(n) => self.on_wall(n),
             Msg::Break(gen, n) => self.on_break(gen, n),
             Msg::Check(gen, n) => self.on_check(gen, n),
             Msg::Attach(p) => self.attach(p),
@@ -2121,7 +2162,7 @@ impl App {
         let typed = echo.map(|b| (b.text.clone() + &" ".repeat(b.at.saturating_sub(b.text.chars().count())), b.at));
         let begins = begun && echo.is_none() && own.is_some();
         // OpenCode's own list of models opens when one is picked here. Nobody has to see that.
-        let list = s.sent > 0 && !raw && !away && !s.asks() && s.pane.agent.as_deref() == Some("opencode") && own.as_ref().is_none_or(|b| !b.text.is_empty()) && s.shown().rows > 0;
+        let list = s.sent > 0 && !raw && !away && !s.agent_asks() && s.pane.agent.as_deref() == Some("opencode") && own.as_ref().is_none_or(|b| !b.text.is_empty()) && s.shown().rows > 0;
         if let Some(b) = own.as_ref().filter(|b| !raw && b.text.is_empty()) {
             s.mode = n.mode(s.pane.agent.as_deref().unwrap_or(""), b);
             s.foot = (b.low..b.to).map(|r| n.line(r)).collect();
@@ -2173,11 +2214,14 @@ impl App {
             sel.b.0 -= shift;
         }
         let s = &mut self.sessions[i];
-        let asked = s.question.clone();
+        let asked = (s.question.clone(), s.queue.clone());
+        let form = s.form;
         if !away {
             s.read();
         }
-        let mut again = asked != s.question;
+        // What already stood there when the window came needs no bell.
+        let rings = s.form && !form && same;
+        let mut again = asked != (s.question.clone(), s.queue.clone());
         if let Some(b) = s.screen.input_box().filter(|b| !raw && !away && b.text.is_empty()) {
             // An agent that begins in the middle of its screen leaves room below, which would only grow with this.
             let rows = (b.from..b.to).take_while(|&r| !s.screen.blank(r)).count();
@@ -2186,7 +2230,7 @@ impl App {
                 again = true;
             }
         }
-        again |= bare != (self.field_o.t < 0.5) && self.focus.as_deref() == Some(s.id());
+        again |= bare != (s.field_o.t < 0.5) && self.focus.as_deref() == Some(s.id());
         let had = !s.shots.is_empty();
         if let Some(t) = back {
             self.fetched(&id, t);
@@ -2202,10 +2246,18 @@ impl App {
         if had == self.sessions[i].shots.is_empty() {
             again = true;
         }
+        if rings {
+            self.ring(&id);
+        }
         if again {
             self.fold();
             self.arrange(false);
         }
+    }
+    /// An agent asks something that only its screen tells.
+    pub fn ring(&mut self, id: &str) {
+        self.play(Sound::Asks);
+        self.asked.push((id.into(), self.now + 0.6));
     }
 
     /// Shows in the text field what the user types into the agent's own box.
@@ -2393,6 +2445,12 @@ impl App {
                 self.card = None;
                 self.host.tell(&self.send, "close", json!({"id": id}));
             }
+            Act::Onward(id) => self.onward(&id),
+            Act::More(id) => self.more(&id),
+            Act::Turn(id, to) => self.turn(&id, to),
+            Act::Dismiss(id) => self.dismiss(&id),
+            Act::SendNow(id) => self.send_now(&id),
+            Act::TakeBack(id) => self.take_back(&id),
             Act::Answer(id, n) => self.answer(&id, n),
             Act::Send => self.submit(),
             Act::Update => {
@@ -2578,7 +2636,7 @@ impl App {
     }
 
     /// Row and column of the large terminal under the mouse.
-    fn cell_under(&mut self, id: &str, x: f32, y: f32) -> Option<(i32, i32)> {
+    pub fn cell_under(&mut self, id: &str, x: f32, y: f32) -> Option<(i32, i32)> {
         let (_, cw, ch, _) = self.cell(false);
         let (cw, ch) = (cw / self.scale, ch / self.scale);
         let s = self.session(id)?;
@@ -2595,9 +2653,12 @@ impl App {
         if s.bare() {
             return r.y + HEAD + 4.0 + s.off.x;
         }
-        let mine = self.focus.as_deref() == Some(s.id());
-        let foot = if mine { r.bottom() - self.field.now().y + 22.0 } else { 20.0 + s.question.as_ref().map_or(0.0, |_| 46.0) };
-        r.bottom() - foot - s.end as f32 * ch + s.off.x
+        self.text_end(s) - s.end as f32 * ch + s.off.x
+    }
+    /// Where the text of a large session ends: above the text field, or above its answers.
+    pub fn text_end(&self, s: &Session) -> f32 {
+        let (k, alone) = (s.field_o.x.clamp(0.0, 1.0), 20.0 + s.question.as_ref().map_or(0.0, |_| 46.0));
+        s.r.now().bottom() - alone - (self.field.now().h + G + 22.0 - alone) * k
     }
 
     pub fn moved(&mut self, x: f32, y: f32) {
@@ -2711,12 +2772,17 @@ impl App {
         match act {
             Act::Small(id) => self.lift(id, true, x, y),
             Act::Head(id) => self.lift(id, false, x, y),
+            // The whole line at the top of a session moves the session. Only a single one leaves nothing to sort.
+            Act::Grip(Some(id)) if right || self.sessions.iter().filter(|s| !s.gone).count() > 1 => {
+                let small = !self.big().contains(&id);
+                self.lift(id, small, x, y)
+            }
             Act::Grip(_) if !right => {
                 // From here on the desktop has the mouse, and nobody says when the button is let go.
                 self.drag = Drag::None;
                 self.wish = Some(Wish::Move);
             }
-            Act::Body(id) | Act::Grip(Some(id)) if right => self.lift(id, false, x, y),
+            Act::Body(id) if right => self.lift(id, false, x, y),
             Act::Part(id, _) if !right => {
                 if let Some((_, _, a, b)) = self.session(&id).and_then(|s| self.bar_of(s)) {
                     // Beside its light part, the bar jumps there and goes on from its middle.
@@ -2966,8 +3032,10 @@ impl App {
             Drag::Select => {
                 if let Some(s) = &mut self.select {
                     s.done = true;
-                    if s.a == s.b {
-                        let (id, at) = (s.id.clone(), s.a);
+                    let (id, at, one) = (s.id.clone(), s.a, s.a == s.b);
+                    // A hand that shakes a little still clicks.
+                    let still = (x - self.clicked.1).hypot(y - self.clicked.2) < 6.0;
+                    if one || still && self.link_at(&id, at).is_some() {
                         self.select = None;
                         self.follow_link(&id, at);
                     }
@@ -2992,23 +3060,6 @@ impl App {
                 }
             }
             _ => {}
-        }
-    }
-
-    /// Opens a web address that was clicked in a terminal.
-    fn follow_link(&mut self, id: &str, at: (i32, i32)) {
-        let Some(s) = self.session(id).filter(|s| at.0 >= 0 && (at.0 as usize) < s.screen.rows) else { return };
-        let row = s.shown().row(at.0 as usize);
-        let Some(c) = usize::try_from(at.1).ok().and_then(|i| row.get(i)) else { return };
-        let named = (c.link > 0).then(|| s.screen.links.get(c.link as usize - 1).cloned()).flatten();
-        let plain = || {
-            let ok = |c: &term::Cell| !c.c.is_whitespace() && !"\"'<>()[]│`".contains(c.c);
-            let a = row[..at.1 as usize].iter().rposition(|c| !ok(c)).map_or(0, |i| i + 1);
-            let b = row[at.1 as usize..].iter().position(|c| !ok(c)).map_or(row.len(), |i| i + at.1 as usize);
-            (a < b).then(|| row[a..b].iter().map(|c| c.c).collect::<String>().trim_end_matches(['.', ',', ':']).to_string())
-        };
-        if let Some(u) = named.or_else(plain).filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
-            browse(&u);
         }
     }
 
@@ -3290,8 +3341,11 @@ impl App {
                 return self.copy(t);
             }
         }
+        if self.request_key(named, letter, digit, text) {
+            return;
+        }
         let Some(f) = self.focused() else { return };
-        let (raw, asks, menu) = (f.raw(), f.asks(), f.place.up == 0 && f.end_of(&f.screen).is_none() && f.pane.status != Status::Working);
+        let (raw, asks, menu) = (f.raw(), f.agent_asks(), f.place.up == 0 && f.end_of(&f.screen).is_none() && f.pane.status != Status::Working);
         if ctrl && letter == Some('v') && (shift || !raw) {
             return self.paste();
         }
@@ -3372,7 +3426,7 @@ impl App {
                 return self.typed();
             }
             if let (Some(d), true, true, Some(id)) = (digit.filter(|d| *d > 0), empty, asks, self.focus.clone()) {
-                if self.focused().and_then(|s| s.question.as_ref()).is_some_and(|q| q.list.iter().any(|o| o.0 == d)) {
+                if self.focused().and_then(|s| s.question.as_ref()).is_some_and(|q| q.list.iter().any(|c| c.n == d && !c.own)) {
                     return self.answer(&id, d);
                 }
             }
@@ -3394,17 +3448,27 @@ impl App {
             }
             return;
         };
+        // Where more than one answer can be ticked, the space bar does that, and Enter sends them.
+        let ticks = self.focus.clone().filter(|_| asks && self.focused().and_then(|s| s.question.as_ref()).is_some_and(|q| q.many()));
         match n {
             NamedKey::Enter if shift || ctrl => {
                 self.edit.insert("\n");
                 self.typed();
             }
             NamedKey::Enter if empty => {
-                if asks || menu {
+                if let Some(id) = ticks {
+                    self.onward(&id);
+                } else if asks || menu {
                     on(self);
                 }
             }
             NamedKey::Enter => self.submit(),
+            NamedKey::Space if empty && ticks.is_some() => {
+                let id = ticks.unwrap_or_default();
+                if let Some(n) = self.session(&id).and_then(|s| s.question.as_ref()).and_then(|q| q.marked) {
+                    self.answer(&id, n);
+                }
+            }
             NamedKey::Space => {
                 self.edit.insert(" ");
                 self.play(Sound::Key(0));
@@ -3497,6 +3561,8 @@ impl App {
             let gone = self.now;
             for s in &mut self.sessions {
                 s.stopped -= gone;
+                s.answered.iter_mut().for_each(|a| a.1 -= gone);
+                s.then.iter_mut().for_each(|t| t.2 -= gone);
                 s.anew -= gone;
                 s.left.iter_mut().for_each(|l| l.since -= gone);
                 s.given.iter_mut().for_each(|g| g.at -= gone);
@@ -3534,7 +3600,8 @@ impl App {
             // Only the session in focus has a bar. The others stay quiet.
             let main = self.focus.as_deref() == Some(s.id());
             s.bar_o.t = if !main || s.place.above == 0 { 0.0 } else if near || since < 1.2 && s.place.up > 0 { 1.0 } else { 0.5 };
-            m |= s.bar_o.step(soft);
+            s.more_o.t = (s.place.up > 0) as u8 as f32;
+            m |= s.bar_o.step(soft) | s.field_o.step(big) | s.more_o.step(soft);
             let c = s.r.step(big) | s.o.step(big) | s.m.step(big) | s.off.step(dt) | s.small_off.step(dt) | s.pop.step(dt) | s.runs_o.step(big);
             m |= c;
             for q in &mut s.shots {
@@ -3543,7 +3610,7 @@ impl App {
             }
         }
         self.sessions.retain(|s| !s.gone || s.o.x > 0.01);
-        m |= self.tools.step(big) | self.field.step(big) | self.field_o.step(big) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(big) | self.place.step(big) | self.place_o.step(big);
+        m |= self.tools.step(big) | self.field.step(big) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(big) | self.place.step(big) | self.place_o.step(big);
         m |= self.card_scroll.step(dt);
         m |= self.check_tick(big);
         let held = if let Drag::Quick { i, .. } = self.drag { Some(i) } else { None };
@@ -3568,9 +3635,13 @@ impl App {
             self.use_model(&id, None, Some(effort));
         }
         m |= self.lever.step(dt, self.cfg.motion.strength);
-        let wanders = self.cfg.glass.on && self.cfg.glass.wander && self.cfg.glass.backdrop > 0.0 && self.window_focus && dt.is_finite();
+        let wanders = self.cfg.glass.on && self.cfg.glass.wander && self.cfg.glass.backdrop * self.wall_light() > 0.0 && self.window_focus && dt.is_finite();
         self.glass_o.t = self.cfg.glass.on as u8 as f32;
         m |= self.glass_o.step(dt);
+        self.frame_o.t = self.cfg.field.frame as u8 as f32;
+        m |= self.frame_o.step(dt);
+        self.walls_tick(self.card == Some(Card::Settings));
+        m |= self.wall_o.step(dt) | self.over_o.step(dt);
         if self.cfg.glass.on {
             // Without a mouse the light hangs over the upper edge.
             (self.lamp.0.t, self.lamp.1.t) = if self.mouse.0 < 0.0 { (self.w * 0.3, -60.0) } else { self.mouse };
@@ -3595,6 +3666,9 @@ impl App {
         }
         if self.note.as_ref().is_some_and(|n| n.1 < self.now) {
             self.note = None;
+        }
+        if let Some((id, text, hold)) = self.ask_tick() {
+            self.deliver(&id, &text, &text, &hold, false);
         }
         self.fetch();
         let now = self.now;
@@ -3643,9 +3717,9 @@ impl App {
             Next::In(1.0 / 30.0)
         } else if self.window_focus && self.focused().is_some_and(|s| s.left.as_ref().is_some_and(|l| !l.stuck())) || self.now - self.scrolled < 1.3 {
             Next::In(0.1)
-        } else if self.note.is_some() || self.ready || !self.ended.is_empty() || !self.asked.is_empty() {
+        } else if self.note.is_some() || self.ready || self.sessions.iter().any(|s| s.answered.is_some() || s.then.is_some()) || !self.ended.is_empty() || !self.asked.is_empty() {
             Next::In(0.3)
-        } else if self.window_focus && (self.field_o.x > 0.5 || self.form.at.is_some()) {
+        } else if self.window_focus && (self.focused().is_some_and(|s| s.field_o.x > 0.5) || self.form.at.is_some()) {
             Next::In(0.53)
         } else if self.sessions.iter().any(|s| !s.runs.is_empty()) {
             // Their time goes on.

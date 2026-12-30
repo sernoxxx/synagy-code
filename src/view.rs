@@ -6,6 +6,7 @@ use crate::gfx::{fade, mix, rgb, Rgba, Shine};
 use crate::host::Status;
 use crate::icons;
 use crate::lang::T;
+use crate::links::{self, Link};
 use crate::pictures;
 use crate::session::{Role, Session};
 use crate::settings::{Field, Hue, Page, Slide};
@@ -65,6 +66,8 @@ pub enum Row {
     Picker(Hue),
     /// The colours of the terminal, one by one.
     Sixteen,
+    /// The pictures to put behind the sessions.
+    Walls,
     /// Leads to a page, and says what is set there.
     Go { text: String, logo: Option<&'static str>, value: String, page: Page },
     Input { text: String, f: Field, hint: String },
@@ -97,6 +100,10 @@ impl App {
     /// How far the glass is there: 1 on, 0 off, and in between while it is switched.
     pub fn glassy(&self) -> f32 {
         self.glass_o.x.clamp(0.0, 1.0)
+    }
+    /// How far the text field has a frame of its own, the same way.
+    pub fn framed(&self) -> f32 {
+        self.frame_o.x.clamp(0.0, 1.0)
     }
     /// A plate of glass, darker for what has to be read well. `over` is how far the mouse lights it up.
     pub fn plate(&mut self, r: Rect, radius: f32, dark: f32, over: f32) {
@@ -146,15 +153,19 @@ impl App {
 
     pub fn paint(&mut self) {
         self.b.start(self.w, self.h, self.scale);
+        self.b.round = self.cfg.corners.clamp(0.0, 1.0);
         self.hits.clear();
         if self.bare {
             // Lies below everything else: whatever is empty at the top moves the window.
             let h = if self.narrow() { self.stage.y } else if self.big().is_empty() { HEAD } else { G };
             self.hot(Rect::new(0.0, 0.0, self.w, h), Act::Grip(None));
         }
+        self.paint_wall();
         let (glass, there) = (self.cfg.glass.clone(), self.glassy());
         if there > 0.0 {
-            self.b.backdrop(Rect::new(0.0, 0.0, self.w, self.h), theme::back(), theme::tint(Tint::Behind, 0x1e62ff, glass.backdrop * there), theme::tint(Tint::Behind, 0x7fb0ff, 1.0), self.flow, self.shift());
+            // A picture shows through between the light, and without one there is the plain background.
+            let (back, bright) = (fade(theme::back(), if self.wall_there() { 0.0 } else { 1.0 }), glass.backdrop * there * self.wall_light());
+            self.b.backdrop(Rect::new(0.0, 0.0, self.w, self.h), back, theme::tint(Tint::Behind, 0x1e62ff, bright), theme::tint(Tint::Behind, 0x7fb0ff, 1.0), self.flow, self.shift());
             self.b.cut(glass.blur);
         }
         self.numbers = self.sessions.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
@@ -186,10 +197,11 @@ impl App {
         if self.sessions.is_empty() {
             self.nothing();
         }
-        if there > 0.0 && (self.card.is_some() || self.view.is_some() || self.ghost.is_some() || self.note.is_some()) {
+        if there > 0.0 && (self.card.is_some() || self.view.is_some() || self.ghost.is_some() || self.note.is_some() || self.over_o.x > 0.01) {
             // Text lies behind what comes now, so it is blurred at least enough to read on top of it.
             self.b.cut(glass.blur.max(0.5));
         }
+        self.paint_over();
         self.paint_card();
         self.paint_view();
         self.paint_check();
@@ -210,6 +222,8 @@ impl App {
             self.peek = true;
             self.awake = true;
         }
+        let on = if let Some(Act::Body(id)) = &self.hover { Some(id.clone()) } else { None };
+        self.find_over(on);
         let shine = Shine { lamp: (self.lamp.0.x, self.lamp.1.x), light: glass.shine };
         self.g.draw(&self.b, (self.w * self.scale).round() as u32, (self.h * self.scale).round() as u32, theme::back(), shine);
     }
@@ -221,9 +235,13 @@ impl App {
             None if self.known => (T::empty, T::empty_2),
             None => return,
         };
-        self.mid(cx, cy, self.lang.t(a), 22.0, 650, t1());
-        if self.offline.is_none() {
-            self.mid(cx, cy + 32.0, self.lang.t(b), 15.0, 420, t2());
+        // The light behind the glass can be as bright as the writing, so that lies on a plate.
+        let (more, l) = (self.offline.is_none(), self.lang);
+        let w = self.t.width(&self.b, l.t(a), 22.0, 650).max(if more { self.t.width(&self.b, l.t(b), 15.0, 420) } else { 0.0 }) + 72.0;
+        self.plate(Rect::new(cx - w / 2.0, cy - 40.0, w, if more { 104.0 } else { 80.0 }), 24.0, 0.4, 0.0);
+        self.mid(cx, cy, l.t(a), 22.0, 650, t1());
+        if more {
+            self.mid(cx, cy + 32.0, l.t(b), 15.0, 420, t2());
         }
     }
 
@@ -260,6 +278,12 @@ impl App {
     // ── Sessions ──
 
     fn mark(&mut self, cx: f32, cy: f32, s: &Session, number: Option<usize>) {
+        // It is a circle in any case, like the ring that turns around it.
+        let round = std::mem::replace(&mut self.b.round, 1.0);
+        self.mark_in(cx, cy, s, number);
+        self.b.round = round;
+    }
+    fn mark_in(&mut self, cx: f32, cy: f32, s: &Session, number: Option<usize>) {
         let d = 28.0 * (0.4 + 0.6 * s.pop.x);
         let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
         if let Some(n) = number {
@@ -320,16 +344,32 @@ impl App {
         }
         let asking = self.ask_id.as_deref() == Some(&id);
         let glassy = self.glassy();
+        // Without a frame the text field is the lower end of its session, and the light rises from there.
+        let typing = s.field_o.x.clamp(0.0, 1.0) * (1.0 - m) * (1.0 - self.framed());
+        let low = (self.field.now().h + G).min(r.h);
+        let low = Rect::new(r.x, r.bottom() - low, r.w, low);
+        let light = if mine { self.cfg.glow * typing } else { 0.0 };
+        if mine {
+            self.light.from = self.inset(&s.r.goal());
+        }
         if glassy > 0.0 {
             // The large sessions are plates as well, only darker.
             self.b.alpha = o;
             if asking {
                 self.ask.behind(&mut self.b, r, 24.0, self.cfg.glow * m * glassy);
             }
-            self.plate(r, 24.0, 0.22 + 0.22 * (1.0 - m), over * m);
+            self.light.behind(&mut self.b, low, 24.0, light * glassy);
+            // Over a picture it is as dark as the settings of that want it, whatever the glass is tinted with.
+            let tint = 0.7 * self.cfg.glass.tint;
+            let dark = self.wall_cover((0.22 + 0.22 * (1.0 - m) + tint).min(0.97)) - tint;
+            self.plate(r, 24.0, dark, over * m);
             if asking {
                 self.ask.inside(&mut self.b, r, 24.0, self.cfg.glow * m * glassy);
             }
+        }
+        if glassy < 1.0 && self.wall_there() {
+            self.b.alpha = o * (1.0 - glassy);
+            self.b.boxed(r, 24.0, fade(theme::back(), self.wall_cover(0.0)));
         }
         if glassy < 1.0 && m > 0.01 {
             self.b.alpha = o * m * (1.0 - glassy);
@@ -341,6 +381,20 @@ impl App {
             if asking {
                 self.ask.inside(&mut self.b, r, 24.0, self.cfg.glow);
             }
+        }
+        if typing > 0.01 {
+            if glassy < 1.0 {
+                self.b.alpha = o * (1.0 - glassy);
+                self.light.behind(&mut self.b, low, 24.0, light);
+                // A picture stays in sight: it is covered already.
+                self.b.boxed(r, 24.0, fade(theme::back(), if self.wall_there() { 0.0 } else { 1.0 }));
+            }
+            self.b.alpha = o * typing;
+            self.b.soft = [low.y - 30.0, low.y + 34.0, 0.0, 0.0];
+            self.b.boxed(r, 24.0, veil(0.05 * self.cfg.field.fade.clamp(0.0, 2.0)));
+            self.b.soft = [0.0; 4];
+            self.b.alpha = o;
+            self.light.inside(&mut self.b, low, 24.0, light);
         }
         self.b.alpha = o;
         self.hot(r, body);
@@ -379,7 +433,7 @@ impl App {
             self.small_text(s, r, foot, o * m);
         }
         if m < 0.98 && site.is_none() {
-            self.large_text(s, r, foot, o * (1.0 - m), mine);
+            self.large_text(s, r, o * (1.0 - m), mine);
         }
         self.b.soft = [0.0; 4];
         self.b.alpha = o;
@@ -465,6 +519,10 @@ impl App {
         if asking && m > 0.01 {
             self.b.alpha = o * m;
             self.ask.rim(&mut self.b, r, 24.0, self.cfg.glow);
+        }
+        if typing > 0.01 {
+            self.b.alpha = o;
+            self.light.rim(&mut self.b, low, 24.0, light);
         }
         self.b.alpha = 1.0;
     }
@@ -598,21 +656,45 @@ impl App {
 
     /// Answer buttons at the foot of a session. Returns the height they take.
     fn answers(&mut self, s: &Session, r: Rect, pad: f32, o: f32) -> f32 {
-        let Some(list) = s.question.as_ref().map(|q| &q.list) else { return 18.0 };
-        let max = ((r.h - 90.0) / 46.0).max(1.0) as usize;
-        let flow = self.flow(list, r.w - 2.0 * pad);
+        let Some(q) = s.asked() else { return 18.0 };
+        let mut list = q.list.iter().map(|c| (c.n, c.text.clone())).collect::<Vec<_>>();
+        // The terminal does not show what a program asks, so it stands here. Without room for all of it there are no
+        // buttons, and a click opens the session.
+        let mut words = vec![];
+        if !s.requests.is_empty() {
+            let max = (((r.h - 90.0) / 21.0).max(1.0) as usize).min(8);
+            for (t, first) in std::iter::once((&self.ask_title(q), true)).chain(q.about.iter().map(|a| (a, false))) {
+                words.extend(self.t.wrap(&self.b, t, r.w - 2.0 * pad, 14.0, if first { 600 } else { 420 }).into_iter().map(|l| (l, first)));
+            }
+            if words.len() * 21 + 64 > r.h as usize || words.len() > max {
+                words.truncate(max);
+                if let Some(l) = words.last_mut() {
+                    l.0 += " …";
+                }
+                list.clear();
+            }
+        }
+        if list.is_empty() && words.is_empty() {
+            return 18.0;
+        }
+        let max = ((r.h - 90.0 - 21.0 * words.len() as f32) / 46.0).max(1.0) as usize;
+        let flow = self.flow(&list, r.w - 2.0 * pad);
         let rows = flow.last().map_or(0, |f| f.1 as usize + 1).min(max);
-        let h = rows as f32 * 46.0 - 8.0;
+        let h = (rows as f32 * 46.0 - 8.0).max(0.0);
         let top = r.bottom() - h - 14.0;
         self.b.alpha = o;
+        let over = if words.is_empty() { 0.0 } else { 21.0 * words.len() as f32 + 8.0 };
+        for (i, (l, first)) in words.iter().enumerate() {
+            self.txt(r.x + pad, top - over + 10.0 + 21.0 * i as f32, l, 14.0, if *first { 600 } else { 420 }, if *first { t1() } else { t2() });
+        }
         for (i, (x, row, w, text)) in flow.into_iter().enumerate() {
             if (row as usize) < rows {
                 self.answer_button(Rect::new(r.x + pad + x, top + row * 46.0, w, 38.0), &text, i == 0, Act::Answer(s.id().into(), list[i].0));
             }
         }
-        h + 26.0
+        h + over + 26.0
     }
-    fn answer_button(&mut self, r: Rect, text: &str, first: bool, act: Act) {
+    pub fn answer_button(&mut self, r: Rect, text: &str, first: bool, act: Act) {
         let k = self.warm(&act);
         let (fill, ink) = if first { (mix(t1(), sky(0xdbe8ff), k), theme::back()) } else { (veil(0.1 + 0.09 * k), t1()) };
         self.b.boxed(r, 19.0, fill);
@@ -632,24 +714,28 @@ impl App {
         self.b.alpha = o;
         self.b.soft = [r.y + 46.0, r.y + 70.0, r.bottom() - foot + 2.0, r.bottom() - foot + 16.0];
         let top = (r.bottom() - foot + s.small_off.x) * self.scale - s.small.rows as f32 * ch;
-        self.grid(&s.small, (r.x + 20.0) * self.scale, top, (size, cw, ch, base), s.small.rows, None, false);
+        self.grid(&s.small, (r.x + 20.0) * self.scale, top, (size, cw, ch, base), s.small.rows, None, false, &[], None);
     }
 
-    fn large_text(&mut self, s: &mut Session, r: Rect, foot: f32, o: f32, mine: bool) {
+    fn large_text(&mut self, s: &mut Session, r: Rect, o: f32, mine: bool) {
         let cell = self.cell(false);
         let (_, cw, ch, _) = cell;
         self.b.alpha = o * if mine || s.role != Role::Big { 1.0 } else { 0.8 };
         let top = self.text_top(s, ch / self.scale);
         self.b.soft = [r.y + 40.0, r.y + if s.bare() { 52.0 } else { 72.0 }, 0.0, 0.0];
         if !s.bare() {
-            let f = if mine { self.field.now().y } else { r.bottom() - foot + 14.0 };
-            self.b.soft[2] = f - 10.0;
-            self.b.soft[3] = f + 18.0;
+            // It fades away before the text field, and earlier where the text goes on below.
+            let end = self.text_end(s);
+            let far = 64.0 * self.cfg.field.fade.clamp(0.0, 2.0) * (1.0 - self.framed());
+            self.b.soft[2] = end + 2.0 - far * s.more_o.x.clamp(0.0, 1.0);
+            self.b.soft[3] = end + 22.0;
         }
         let x = (r.x + self.pad(&r)) * self.scale;
         let y = (top * self.scale).round();
         let sel = self.select.as_ref().filter(|q| q.id == s.id()).map(|q| if q.a <= q.b { (q.a, q.b) } else { (q.b, q.a) });
-        self.grid(s.shown(), x, y, cell, s.end.max(1), sel, s.pane.agent.is_none());
+        let links = links::find(s.shown(), s.end.max(1));
+        let over = self.over.clone().filter(|o| o.0 == s.id() && links.contains(&o.1)).map(|o| o.1);
+        self.grid(s.shown(), x, y, cell, s.end.max(1), sel, s.pane.agent.is_none(), &links, over.as_ref());
         if s.bare() && s.screen.cursor_on && mine {
             let (cx, cy) = s.screen.cursor;
             let px = [x + cx as f32 * cw, y + cy as f32 * ch, cw, ch];
@@ -662,14 +748,17 @@ impl App {
         }
     }
 
-    /// Paints terminal cells in real pixels.
+    /// Paints terminal cells in real pixels. What a click opens looks like it, and `over` is the link under the mouse.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn grid(&mut self, s: &Screen, x0: f32, y0: f32, (size, cw, ch, base): (f32, f32, f32, f32), rows: usize, sel: Option<((i32, i32), (i32, i32))>, plain: bool) {
+    fn grid(&mut self, s: &Screen, x0: f32, y0: f32, (size, cw, ch, base): (f32, f32, f32, f32), rows: usize, sel: Option<((i32, i32), (i32, i32))>, plain: bool, links: &[Link], over: Option<&Link>) {
         let clip = self.b.clip;
         let (top, low) = (clip.y * self.scale, clip.bottom() * self.scale);
         let now = self.now as f32;
         let glow = self.cfg.glow;
         let power = self.cfg.motion.strength;
+        if let Some(l) = over {
+            self.link_light(l, x0, y0, cw, ch);
+        }
         for r in 0..rows.min(s.rows) {
             let y = y0 + r as f32 * ch;
             if y + ch < top || y > low {
@@ -695,15 +784,20 @@ impl App {
                     self.b.cell([x0 + from * cw, y, (to - from) * cw, ch], theme::glow(0x1a6dff, 0.45));
                 }
             }
+            let here: Vec<&Link> = links.iter().filter(|l| l.parts.iter().any(|p| p.0 == r)).collect();
             for (c, q) in row.iter().enumerate() {
-                if q.at & term::TAIL != 0 || (q.c == ' ' && q.at & (term::UNDER | term::STRIKE) == 0) {
+                let link = here.iter().find(|l| l.has(r, c));
+                if q.at & term::TAIL != 0 || (q.c == ' ' && link.is_none() && q.at & (term::UNDER | term::STRIKE) == 0) {
                     continue;
                 }
                 let mut col = if q.at & term::INVERSE != 0 { if q.bg == term::DEFAULT { theme::back() } else { rgb(theme::cell(q.bg), 1.0) } } else if q.fg == term::DEFAULT {
                     // Dark writing on a strong colour would be hard to read.
                     if theme::light() && q.bg != term::DEFAULT { theme::on(theme::cell(q.bg)) } else { tx() }
                 } else { rgb(theme::cell(q.fg), 1.0) };
-                if q.at & term::DIM != 0 {
+                let lit = link.is_some_and(|l| Some(*l) == over);
+                if link.is_some() && q.at & term::INVERSE == 0 {
+                    col = if lit { mix(theme::link(), t1(), 0.35) } else { theme::link() };
+                } else if q.at & term::DIM != 0 {
                     col[3] *= 0.6;
                 }
                 let x = x0 + c as f32 * cw;
@@ -727,8 +821,8 @@ impl App {
                     self.t.mono(&self.g, &mut self.b, x, y + base, q.c, q.at & term::BOLD != 0, size, wide, col, 0);
                 }
                 let line = (self.scale * 1.2).round().max(1.0);
-                if q.at & term::UNDER != 0 || q.link > 0 {
-                    self.b.cell([x, y + base + line * 1.6, wide, line], fade(col, if q.at & term::UNDER != 0 { 0.8 } else { 0.35 }));
+                if q.at & term::UNDER != 0 || link.is_some() {
+                    self.b.cell([x, y + base + line * 1.6, wide, if lit { 2.0 * line } else { line }], fade(col, if link.is_none() { 0.8 } else if lit { 1.0 } else { 0.55 }));
                 }
                 if q.at & term::STRIKE != 0 {
                     self.b.cell([x, y + base - size * 0.3, wide, line], col);
@@ -859,38 +953,42 @@ impl App {
     // ── Text field ──
 
     fn paint_field(&mut self, ss: &[Session]) {
-        let o = self.field_o.x.clamp(0.0, 1.0);
-        if o < 0.01 || self.focus.is_none() {
+        let Some(s) = ss.iter().find(|s| self.focus.as_deref() == Some(s.id())) else { return };
+        // It shows once its session is there and the text of the agent has made room.
+        let (o, r) = (s.field_o.x.clamp(0.0, 1.0) * s.o.x.clamp(0.0, 1.0) * (1.0 - s.m.x.clamp(0.0, 1.0)), s.r.now());
+        let o = (2.0 * o - 1.0).max(0.0);
+        if o < 0.01 {
             return;
         }
         let f = self.field.now();
         let glow = self.cfg.glow;
         self.b.alpha = o;
-        self.light.behind(&mut self.b, f, 28.0, glow);
-        let glassy = self.glassy();
-        if glassy < 1.0 {
-            self.b.boxed(f, 28.0, ground(0x08090d, 0.94));
+        self.hot(Rect::new(r.x, f.y, r.w, r.bottom() - f.y), Act::Field);
+        let frame = self.framed();
+        if frame > 0.0 {
+            let glassy = self.glassy();
+            self.b.alpha = o * frame;
+            self.light.from = 0.0;
+            self.light.behind(&mut self.b, f, 28.0, glow);
+            if glassy < 1.0 {
+                self.b.boxed(f, 28.0, ground(0x08090d, 0.94));
+            }
+            self.plate(f, 28.0, 0.3, 0.0);
+            self.light.inside(&mut self.b, f, 28.0, glow);
+            if glassy < 1.0 {
+                self.b.framed(f, 28.0, CLEAR, veil(0.09 * (1.0 - glassy)), 1.0);
+            }
+            self.b.alpha = o;
         }
-        self.plate(f, 28.0, 0.3, 0.0);
-        self.light.inside(&mut self.b, f, 28.0, glow);
-        if glassy < 1.0 {
-            self.b.framed(f, 28.0, CLEAR, veil(0.09 * (1.0 - glassy)), 1.0);
-        }
-        self.hot(f, Act::Field);
         self.b.clip = f;
         let (x, w) = (f.x, f.w);
         let mut y = f.bottom() - self.field_h;
         let focus = self.focus.clone().unwrap_or_default();
-        if let Some(q) = ss.iter().find(|s| s.id() == focus).and_then(|s| s.question.clone()) {
-            let flow = self.flow(&q.list, w - 24.0);
-            let rows = flow.last().map_or(0.0, |l| l.1 + 1.0);
-            for (i, (bx, row, bw, text)) in flow.into_iter().enumerate() {
-                self.answer_button(Rect::new(x + 12.0 + bx, y + 12.0 + row * 46.0, bw, 38.0), &text, i == 0, Act::Answer(focus.clone(), q.list[i].0));
-            }
-            y += rows * 46.0 + 12.0;
+        if let Some(s) = ss.iter().find(|s| s.id() == focus) {
+            y += self.ask_paint(s, x, y, w);
         }
         if !self.hold.is_empty() {
-            let mut bx = x + 12.0;
+            let mut bx = x + EDGE;
             for i in 0..self.hold.len() {
                 let pic = self.pics.get(&self.hold[i]).and_then(|p| p.as_ref()).map(|p| (p.tex, p.w / p.h));
                 let r = Rect::new(bx, y + 12.0, 64.0 * pic.map_or(1.0, |p| p.1.clamp(0.4, 2.4)), 64.0);
@@ -923,7 +1021,7 @@ impl App {
         let ask = ss.iter().find(|s| s.id() == focus).and_then(Session::waiting);
         if let Some((l, button)) = self.boosted_lines(ask) {
             for (i, t) in l.iter().enumerate() {
-                self.txt(x + 24.0, y + 22.0 + 20.0 * i as f32, t, 14.0, 420, t2());
+                self.txt(x + EDGE, y + 22.0 + 20.0 * i as f32, t, 14.0, 420, t2());
             }
             let act = Act::OwnWords;
             let k = self.warm(&act);
@@ -940,7 +1038,7 @@ impl App {
             let act = Act::Quick(i);
             let k = self.warm(&act);
             let k = if held == Some(i) { 1.0 } else { k };
-            let r = Rect::new(x + 12.0 + self.pill_x.get(i).map_or(bx, |s| s.x), y + 11.0, bw, 32.0);
+            let r = Rect::new(x + EDGE + self.pill_x.get(i).map_or(bx, |s| s.x), y + 11.0, bw, 32.0);
             self.b.boxed(r, 16.0, veil(0.07 + 0.08 * k));
             self.mid(r.cx(), r.cy(), &text, 14.0, 420, mix(t2(), t1(), k));
             self.hot(r, act);
@@ -972,7 +1070,8 @@ impl App {
         self.b.clip = Rect::new(left - 4.0, top - 4.0, w - 152.0 - self.pill, 24.0 * show as f32 + 8.0).cut(&f);
         if self.edit.is_empty() {
             let p = if !self.making { T::message } else if self.hold.is_empty() { T::describe } else { T::change_it };
-            let p = self.lang.t(p);
+            let hint = ss.iter().find(|s| s.id() == focus && !self.making).and_then(|s| self.ask_hint(s));
+            let p = self.lang.t(hint.unwrap_or(p));
             let p = match &self.voice {
                 Voice::Listening(r) => {
                     let s = r.since.elapsed().as_secs();
@@ -1015,7 +1114,7 @@ impl App {
             }
             self.t.draw(&self.g, &mut self.b, left, cy, &self.edit.text[a..b], 16.0, 420, if boosting { t2() } else { t1() });
         }
-        if self.window_focus && self.view.is_none() && self.card != Some(Card::Settings) {
+        if self.window_focus && self.view.is_none() && self.card != Some(Card::Settings) && !ss.iter().any(|s| self.secret_on(s)) {
             let on = self.light.busy() || (self.now / 0.53) as i64 % 2 == 0;
             if on {
                 let cy = top + 12.0 + self.caret.1.x - 24.0 * self.first_line as f32;
@@ -1023,7 +1122,10 @@ impl App {
             }
         }
         self.b.free(self.w, self.h);
-        self.light.rim(&mut self.b, f, 28.0, glow);
+        if frame > 0.0 {
+            self.b.alpha = o * frame;
+            self.light.rim(&mut self.b, f, 28.0, glow);
+        }
         self.b.alpha = 1.0;
     }
 
@@ -1182,8 +1284,13 @@ impl App {
             return;
         }
         let round = r.h / 2.0;
-        self.b.boxed(r, round, veil(0.042 * (1.0 - self.glassy())));
-        self.plate(r, round, 0.22, 0.0);
+        // A bright picture needs as much cover here as in the sessions.
+        let (plain, tint) = (1.0 - self.glassy(), 0.7 * self.cfg.glass.tint);
+        if self.wall_there() {
+            self.b.boxed(r, round, fade(theme::back(), self.wall_cover(0.0) * plain));
+        }
+        self.b.boxed(r, round, veil(0.042 * plain));
+        self.plate(r, round, self.wall_cover(0.22 + tint).max(0.22 + tint) - tint, 0.0);
         self.round(r.right() - 28.0, r.cy(), 44.0, icons::TUNE, 19.0, Act::Settings);
         self.round(r.right() - 72.0, r.cy(), 44.0, icons::PLUS, 19.0, Act::New);
         if self.bare {
@@ -1696,6 +1803,7 @@ impl App {
             (Drag::Shade(_), _) | (_, Some(Act::Shade(_))) => C::Crosshair,
             (Drag::Divider { d, .. }, _) => if d.across { C::ColResize } else { C::RowResize },
             (_, Some(Act::Divider(i))) => if self.dividers.get(*i).is_some_and(|d| d.across) { C::ColResize } else { C::RowResize },
+            (Drag::None, Some(Act::Body(_))) if self.over.is_some() => C::Pointer,
             (_, Some(Act::Field | Act::Body(_) | Act::Input(_))) => C::Text,
             _ => C::Default,
         }

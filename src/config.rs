@@ -22,6 +22,8 @@ pub struct Colors {
     pub quiet: String,
     /// Body of the small sessions.
     pub cards: String,
+    /// Links in a terminal. Empty: the blue of the terminal.
+    pub links: String,
     /// Name of a set of terminal colours, see theme.rs.
     pub terminal: String,
     /// Those of the sixteen terminal colours that differ from the set, by the names in theme.rs.
@@ -34,7 +36,7 @@ pub struct Colors {
 impl Default for Colors {
     fn default() -> Self {
         let none = String::new;
-        Self { accent: none(), light: none(), backdrop: none(), asks: none(), background: none(), text: none(), quiet: none(), cards: none(), terminal: "Synagy".into(), sixteen: BTreeMap::new(), agents: true, agent: BTreeMap::new() }
+        Self { accent: none(), light: none(), backdrop: none(), asks: none(), background: none(), text: none(), quiet: none(), cards: none(), links: none(), terminal: "Synagy".into(), sixteen: BTreeMap::new(), agents: true, agent: BTreeMap::new() }
     }
 }
 
@@ -59,7 +61,7 @@ pub struct Motion {
 
 impl Default for Motion {
     fn default() -> Self {
-        Self { speed: 1.0, strength: 1.0, windows: true, field: true, hover: true, follow: true, sway: 1.0, pace: 1.0 }
+        Self { speed: 1.4, strength: 0.25, windows: true, field: true, hover: true, follow: true, sway: 0.8, pace: 0.3 }
     }
 }
 
@@ -90,7 +92,52 @@ pub struct Glass {
 
 impl Default for Glass {
     fn default() -> Self {
-        Self { on: true, blur: 0.0, bend: 1.0, tint: 0.0, shine: 0.1, backdrop: 0.45, wander: true }
+        Self { on: true, blur: 0.0, bend: 1.0, tint: 0.5, shine: 0.15, backdrop: 1.0, wander: true }
+    }
+}
+
+/// The text field below a session.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextField {
+    /// It lies above the session with a frame of its own, instead of being the lower end of it.
+    pub frame: bool,
+    /// How clearly it stands apart without a frame: 0 not at all, 1 as designed, 2 twice as much.
+    pub fade: f32,
+}
+
+impl Default for TextField {
+    fn default() -> Self {
+        Self { frame: false, fade: 1.0 }
+    }
+}
+
+/// A picture behind the sessions, and how it is shown.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wall {
+    pub file: String,
+    /// All of it is seen, instead of filling the window.
+    pub whole: bool,
+    /// 1 to 4 times as large.
+    pub zoom: f32,
+    /// Which part is seen: 0 the left and the upper one, 1 the right and the lower one.
+    pub x: f32,
+    pub y: f32,
+    pub opacity: f32,
+    /// How blurred it is, 0 to 1.
+    pub blur: f32,
+    /// 0 is grey, 1 as it is, 2 twice as colourful.
+    pub colour: f32,
+    /// How much of it the sessions cover, so that their text can be read.
+    pub cover: f32,
+    /// How much of the light behind the glass lies over it.
+    pub light: f32,
+}
+
+impl Default for Wall {
+    fn default() -> Self {
+        Self { file: String::new(), whole: false, zoom: 1.0, x: 0.5, y: 0.5, opacity: 1.0, blur: 0.0, colour: 1.0, cover: 0.6, light: 0.0 }
     }
 }
 
@@ -224,12 +271,16 @@ pub struct Config {
     pub language: String,
     /// Strength of the light: 0 off, 0.55 calm, 1 strong.
     pub glow: f32,
+    /// How round the corners are: 0 not at all, 1 as designed.
+    pub corners: f32,
     /// New words of an agent light up for a moment.
     pub words: bool,
     /// Size of the terminal text in points.
     pub text: f32,
     /// Text that is selected with the mouse is copied right away.
     pub copy_on_select: bool,
+    /// Programs may ask the user something with `scode ask`.
+    pub programs_ask: bool,
     /// How full the memory of an agent is stands in the head of its session.
     pub context: bool,
     /// A shell command that prints one limit per line, see docs/limits.md.
@@ -251,14 +302,18 @@ pub struct Config {
     openrouter_voice_model: String,
     /// Agents that are installed but not offered for new sessions, by name.
     pub hidden_agents: Vec<String>,
+    /// The file of the picture behind the sessions, one of `walls`. Empty: none.
+    pub wall: String,
     pub colors: Colors,
     pub motion: Motion,
     pub glass: Glass,
+    pub field: TextField,
     pub sounds: Sounds,
     pub boost: Boost,
     pub notify: Notify,
     pub quick: Vec<Quick>,
     pub agents: Vec<Own>,
+    pub walls: Vec<Wall>,
 }
 
 impl Default for Config {
@@ -266,9 +321,11 @@ impl Default for Config {
         Self {
             language: String::new(),
             glow: 1.0,
+            corners: 0.5,
             words: true,
             text: 13.0,
             copy_on_select: true,
+            programs_ask: true,
             context: true,
             limits_command: String::new(),
             hidden_limits: vec![],
@@ -279,9 +336,12 @@ impl Default for Config {
             spoken: String::new(),
             voice_models: BTreeMap::new(),
             openrouter_voice_model: String::new(),
+            wall: String::new(),
+            walls: vec![],
             colors: Colors::default(),
             motion: Motion::default(),
             glass: Glass::default(),
+            field: TextField::default(),
             sounds: Sounds::default(),
             boost: Boost::default(),
             notify: Notify::default(),
@@ -377,7 +437,11 @@ mod tests {
         c.colors.agent.insert("claude".into(), "#112233".into());
         c.agents.push(Own { name: "GLM \"5\"".into(), command: "A=1 claude --x 'y'".into(), ..Default::default() });
         c.quick.push(Quick { text: "Run the \"tests\"\nand fix them".into(), send: false, ..Default::default() });
+        assert!(c.wall.is_empty() && c.walls.is_empty());
+        c.wall = "/a \"b\"/c.png".into();
+        c.walls.push(Wall { file: c.wall.clone(), zoom: 1.5, ..Default::default() });
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert!(back.wall == c.wall && back.walls == c.walls);
         assert!(back.quick == c.quick && toml::from_str::<Config>("[[quick]]\ntext = \"a\"").unwrap().quick[0].send);
         assert!(back.agents == c.agents && back.colors.agent == c.colors.agent && back.hidden_limits == c.hidden_limits && back.glow == c.glow && back.glass == c.glass);
     }
