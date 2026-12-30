@@ -129,8 +129,13 @@ fn dialog(kind: Kind, title: &str) -> Option<Option<Vec<PathBuf>>> {
 }
 
 pub fn choose(title: &'static str, none: &'static str, send: Send) {
+    let to = send.clone();
+    choose_to(title, none, send, move |p| to(Msg::Attach(p)));
+}
+/// Pictures for something else than a message.
+pub fn choose_to(title: &'static str, none: &'static str, send: Send, to: impl Fn(PathBuf) + std::marker::Send + 'static) {
     std::thread::spawn(move || match dialog(Kind::Picture, title) {
-        Some(l) => l.into_iter().flatten().for_each(|p| send(Msg::Attach(p))),
+        Some(l) => l.into_iter().flatten().for_each(to),
         None => send(Msg::Note(none.into())),
     });
 }

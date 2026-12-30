@@ -4,6 +4,18 @@
 
 Under Agents, give it a name and the command that starts it. It then stands in the list for new sessions. If Synagy Code knows the program, it says what the agent does. If not, it goes by the screen: the agent works while its screen changes, and is ready when it rests for a moment. It cannot tell a question from an answer then, so there is no **?** for such an agent.
 
+## Questions
+
+What an agent asks stands in a card above the text field, the same for every agent: the command or the folder it is about, the answers with their explanations, and boxes where you can tick more than one. If it asks several things at once, they stand side by side, and at the end you see all your answers before they go out.
+
+- Click an answer or press its number. Where you can tick several, **Next** or `Enter` goes on.
+- Type into the text field to answer in your own words. On a permission that means no, and what to do instead.
+- The x, or `Esc`, leaves the question without an answer.
+
+A long file or a long change stays in the terminal above the card, so you can read all of it before you say yes.
+
+A message that you send while Claude Code works waits until it has time. It stands above the text field then: **Send now** has it read at once, **Edit** brings it back to you. The other agents take such a message up by themselves.
+
 ## An agent is missing
 
 The list for new sessions has every agent whose command is found on this computer, and it is read again each time you open it. **Agent missing?** in that list shows which ones were not found, and the command that was looked for. A desktop app alone is not enough: OpenCode, for example, needs `opencode` in the terminal. Take its version 2 (`npm install -g @opencode/cli`): the older `opencode-ai` stops with "Database is not empty and has no session table" once a newer OpenCode was used on the same computer. On Windows, agents inside WSL are not found.

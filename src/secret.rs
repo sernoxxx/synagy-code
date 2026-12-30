@@ -1,0 +1,121 @@
+//! Keys and passwords in a file such as `.env`: each on a line of its own, readable only by its owner.
+
+use crate::os;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub fn valid(key: &str) -> bool {
+    key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn key_of(line: &str) -> Option<&str> {
+    let l = line.trim_start();
+    let (k, _) = l.strip_prefix("export ").unwrap_or(l).split_once('=')?;
+    Some(k.trim()).filter(|k| valid(k))
+}
+
+/// The names in the file, and whether each has a value.
+pub fn names(file: &Path) -> Vec<(String, bool)> {
+    let t = std::fs::read_to_string(file).unwrap_or_default();
+    t.lines().filter_map(|l| Some((key_of(l)?.to_string(), !matches!(l.split_once('=')?.1.trim(), "" | "\"\"" | "''")))).collect()
+}
+
+/// As it can stand behind the `=`, also for a shell that reads the file.
+fn quoted(v: &str) -> String {
+    if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "_./:+@=~-".contains(c)) {
+        return v.into();
+    }
+    let mut out = String::from("\"");
+    for c in v.chars() {
+        match c {
+            '\\' | '"' | '$' | '`' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// Writes the value into the file. Everything else in there stays as it is, and the old file until the new one is whole.
+pub fn put(file: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    // Behind a link lies the real one.
+    let file = file.canonicalize().unwrap_or(file.to_path_buf());
+    let old = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let line = format!("{key}={}", quoted(value));
+    let mut done = false;
+    let mut out = String::new();
+    for l in old.lines() {
+        if key_of(l) != Some(key) {
+            out += l;
+        } else if !std::mem::replace(&mut done, true) {
+            out += &line;
+        } else {
+            continue;
+        }
+        out.push('\n');
+    }
+    if !done {
+        out += &line;
+        out.push('\n');
+    }
+    let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).map_or(PathBuf::from("."), PathBuf::from);
+    std::fs::create_dir_all(&dir)?;
+    let new = dir.join(format!(".{}.{}.new", file.file_name().map_or("env".into(), |n| n.to_string_lossy()), std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let r = o.open(&new).and_then(|mut f| f.write_all(out.as_bytes()).and_then(|_| f.sync_all())).and_then(|_| std::fs::rename(&new, &file));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    r
+}
+
+/// Keeps the file out of git. Returns the list that it was added to.
+pub fn keep_out_of_git(file: &Path) -> Option<PathBuf> {
+    let file = file.canonicalize().ok()?;
+    let dir = file.parent()?;
+    let git = |a: &[&str]| os::command("git").arg("-C").arg(dir).args(a).output().ok();
+    let root = git(&["rev-parse", "--show-toplevel"]).filter(|o| o.status.success())?;
+    let root = PathBuf::from(String::from_utf8_lossy(&root.stdout).trim_end()).canonicalize().ok()?;
+    let name = file.file_name()?.to_str()?;
+    // 1 says that it is not ignored, anything else that git cannot tell.
+    if git(&["check-ignore", "-q", "--", name])?.status.code() != Some(1) {
+        return None;
+    }
+    let name = file.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/");
+    let list = root.join(".gitignore");
+    let old = std::fs::read_to_string(&list).unwrap_or_default();
+    let gap = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+    std::fs::write(&list, format!("{old}{gap}/{name}\n")).ok()?;
+    Some(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_goes_into_its_file_and_the_rest_stays() {
+        let dir = std::env::temp_dir().join(format!("scode-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("keys");
+        std::fs::write(&f, "# mine\nA=1\nexport KEY=old\nB=\nKEY=twice").unwrap();
+        put(&f, "KEY", "sk-1$x \"y\"\nz").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "# mine\nA=1\nKEY=\"sk-1\\$x \\\"y\\\"\\nz\"\nB=\n");
+        put(&f, "NEW", "sk-abc_1").unwrap();
+        assert_eq!(names(&f), [("A".into(), true), ("KEY".into(), true), ("B".into(), false), ("NEW".into(), true)]);
+        assert!(std::fs::read_to_string(&f).unwrap().ends_with("B=\nNEW=sk-abc_1\n"));
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&f).unwrap().permissions()) & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(valid("_A1") && !valid("1A") && !valid("A B") && !valid(""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

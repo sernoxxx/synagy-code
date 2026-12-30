@@ -91,16 +91,18 @@ void main(){
     float sheen=e*e*e*(0.03*up+lit*hit*0.32)+lit*0.03*exp(-far/36000.0);
     x*=1.0-0.25*e*e*down; x+=c2.rgb*(line*edge+sheen); o=vec4(clamp(x+grain(p),0.0,1.0),1.0)*m*c2.a; }
   else if(kind==10){
-    vec2 z=r.zw, s=q.zw; float t=q.y; vec3 x=u.rgb;
+    vec2 z=r.zw, s=q.zw; float t=q.y; vec3 x=u.rgb*u.a; float al=u.a;
     vec2 A=arc(vec2(0.2*z.x,1.5*z.y)+s+z.y*0.03*vec2(sin(t*0.11),cos(t*0.09)),1.12*z.y,0.2*z.y,-1.25+0.35*sin(t*0.05),5.0);
     vec2 B=arc(vec2(0.88*z.x,-0.6*z.y)+s*1.7+z.y*0.03*vec2(cos(t*0.08),sin(t*0.1)),1.02*z.y,0.16*z.y,1.75+0.3*sin(t*0.06+2.0),6.0);
     vec2 C=arc(vec2(0.6*z.x,0.86*z.y)+s*2.6+z.y*0.04*vec2(sin(t*0.07+1.0),sin(t*0.09)),0.36*z.y,0.1*z.y,-0.5+0.8*sin(t*0.04),4.0);
     vec3 i=vec3(A.x*A.y,B.x*B.y*0.85,C.x*C.y*0.6); vec3 g=vec3(A.x,B.x,C.x); g*=g*g;
-    for(int j=0;j<3;j++) x=mix(x,mix(c.rgb,c2.rgb,g[j]),clamp(i[j]*c.a,0.0,1.0));
-    o=vec4(x+grain(p),1.0); }
+    for(int j=0;j<3;j++){ float w=clamp(i[j]*c.a,0.0,1.0); x=mix(x,mix(c.rgb,c2.rgb,g[j]),w); al=mix(al,1.0,w); }
+    o=vec4(x+grain(p)*al,al); }
   else if(kind==11){ float d=box(a,h,min(q.y,min(h.x,h.y))); vec2 v=clamp(t,0.0,1.0); float hue=q.z>0.5? v.x : u.x;
     vec3 x=clamp(abs(fract(hue+vec3(0.0,2.0,1.0)/3.0)*6.0-3.0)-1.0,0.0,1.0); if(q.z<0.5) x=mix(vec3(1.0),x,v.x)*(1.0-v.y);
     o=vec4(x+grain(p),1.0)*c.a*clamp(0.5-d,0.0,1.0); }
+  else if(kind==12){ vec4 x=texture(pic,mix(u.xy,u.zw,t),-0.5); vec3 g=vec3(dot(x.rgb,vec3(0.2126,0.7152,0.0722)));
+    o=vec4(clamp(mix(g,x.rgb,q.y)+grain(p),0.0,x.a),x.a)*c.a; }
   if(f.y>f.x) o*=smoothstep(f.x,f.y,p.y);
   if(f.w>f.z) o*=1.0-smoothstep(f.z,f.w,p.y);
 }"#;
@@ -134,11 +136,13 @@ pub struct Batch {
     pub soft: [f32; 4],
     /// Opacity of everything that follows.
     pub alpha: f32,
+    /// How round corners are: 1 as designed, 0 not at all.
+    pub round: f32,
 }
 
 impl Batch {
     pub fn new() -> Self {
-        Self { quads: Vec::with_capacity(8192), runs: vec![], cuts: vec![], s: 1.0, clip: Rect::default(), soft: [0.0; 4], alpha: 1.0 }
+        Self { quads: Vec::with_capacity(8192), runs: vec![], cuts: vec![], s: 1.0, clip: Rect::default(), soft: [0.0; 4], alpha: 1.0, round: 1.0 }
     }
     pub fn start(&mut self, w: f32, h: f32, s: f32) {
         self.quads.clear();
@@ -180,11 +184,15 @@ impl Batch {
         let s = self.s;
         [r.x * s, r.y * s, r.w * s, r.h * s]
     }
+    /// The radius of a corner in real pixels, as round as the settings want it.
+    fn corner(&self, r: Rect, radius: f32) -> f32 {
+        if self.round >= 1.0 { radius * self.s } else { radius.min(r.w.min(r.h) / 2.0).max(0.0) * self.round.max(0.0) * self.s }
+    }
     pub fn boxed(&mut self, r: Rect, radius: f32, c: Rgba) {
         self.framed(r, radius, c, [0.0; 4], 0.0);
     }
     pub fn framed(&mut self, r: Rect, radius: f32, c: Rgba, line: Rgba, w: f32) {
-        self.push(self.px(r), [0.0; 4], c, line, [0.0, radius * self.s, w * self.s, 0.0], 0);
+        self.push(self.px(r), [0.0; 4], c, line, [0.0, self.corner(r, radius), w * self.s, 0.0], 0);
     }
     /// A box in real pixels, for terminal cells.
     pub fn cell(&mut self, px: [f32; 4], c: Rgba) {
@@ -197,7 +205,7 @@ impl Batch {
         self.push(px, uv, c, [0.0; 4], [if colored { 2.0 } else { 1.0 }, 0.0, 0.0, 0.0], 0);
     }
     pub fn picture(&mut self, r: Rect, radius: f32, tex: u64, a: f32, uv: [f32; 4]) {
-        self.push(self.px(r), uv, [1.0, 1.0, 1.0, a], [0.0; 4], [3.0, radius * self.s, 0.0, 0.0], tex);
+        self.push(self.px(r), uv, [1.0, 1.0, 1.0, a], [0.0; 4], [3.0, self.corner(r, radius), 0.0, 0.0], tex);
     }
     /// Soft ellipse: `c` in the centre, `c2` at m1, alpha `a2` at m2, nothing at the edge.
     pub fn glow(&mut self, r: Rect, c: Rgba, c2: Rgba, m1: f32, m2: f32, a2: f32) {
@@ -206,20 +214,20 @@ impl Batch {
     /// Light inside a rounded body, rising from (gx, bottom). `rim` > 0 keeps only the edge.
     pub fn lit(&mut self, r: Rect, radius: f32, gx: f32, b: f32, up: f32, rim: f32, c: Rgba, c2: Rgba, m1: f32, m2: f32) {
         let s = self.s;
-        self.push(self.px(r), [gx * s, b * s, up * s, rim * s], c, c2, [5.0, radius * s, m1, m2], 0);
+        self.push(self.px(r), [gx * s, b * s, up * s, rim * s], c, c2, [5.0, self.corner(r, radius), m1, m2], 0);
     }
     /// Glow around a rounded body, only outside, fading in between two heights (0 to 1).
     pub fn halo(&mut self, r: Rect, radius: f32, size: f32, c: Rgba, from: f32, to: f32) {
         let s = self.s;
-        self.push(self.px(r), [from, to, 0.0, 0.0], c, [0.0; 4], [6.0, radius * s, size * s, size * 1.6 * s], 0);
+        self.push(self.px(r), [from, to, 0.0, 0.0], c, [0.0; 4], [6.0, self.corner(r, radius), size * s, size * 1.6 * s], 0);
     }
     /// A box that turns from `c` on the left into `c2` on the right. The higher `bend`, the later.
     pub fn fill(&mut self, r: Rect, radius: f32, c: Rgba, c2: Rgba, bend: f32) {
-        self.push(self.px(r), [0.0; 4], c, c2, [8.0, radius * self.s, bend, 0.0], 0);
+        self.push(self.px(r), [0.0; 4], c, c2, [8.0, self.corner(r, radius), bend, 0.0], 0);
     }
     /// All shades of one hue: from grey to full from left to right, and down to black. Without a hue: all of those.
     pub fn shades(&mut self, r: Rect, radius: f32, hue: Option<f32>) {
-        self.push(self.px(r), [hue.unwrap_or(0.0), 0.0, 0.0, 0.0], [1.0; 4], [0.0; 4], [11.0, radius * self.s, hue.is_none() as u8 as f32, 0.0], 0);
+        self.push(self.px(r), [hue.unwrap_or(0.0), 0.0, 0.0, 0.0], [1.0; 4], [0.0; 4], [11.0, self.corner(r, radius), hue.is_none() as u8 as f32, 0.0], 0);
     }
     pub fn cut(&mut self, blur: f32) {
         self.cuts.push((self.quads.len(), blur));
@@ -231,11 +239,16 @@ impl Batch {
         self.alpha = 1.0;
         let edge = 9.0 + 15.0 * (bend / 60.0).min(1.0);
         let n = self.quads.len();
-        self.push(self.px(r), [bend * s, edge * s, light, 0.0], tint, [shine[0], shine[1], shine[2], a.max(0.002)], [9.0, radius * s, 0.0, 0.0], 0);
+        self.push(self.px(r), [bend * s, edge * s, light, 0.0], tint, [shine[0], shine[1], shine[2], a.max(0.002)], [9.0, self.corner(r, radius), 0.0, 0.0], 0);
         self.alpha = a;
         debug_assert!(self.quads.len() == n + 1);
     }
-    /// The light behind all glass: `c` in its glow, `c2` on its sharp edge, and how far the mouse has moved it.
+    /// The picture behind everything. `colour` is how colourful it is: 0 grey, 1 as it is.
+    pub fn wall(&mut self, r: Rect, tex: u64, a: f32, colour: f32) {
+        self.push(self.px(r), [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, a], [0.0; 4], [12.0, colour, 0.0, 0.0], tex);
+    }
+    /// The light behind all glass: `c` in its glow, `c2` on its sharp edge, and how far the mouse has moved it. It lies
+    /// over what was painted before as far as `back` lets that through.
     pub fn backdrop(&mut self, r: Rect, back: Rgba, c: Rgba, c2: Rgba, time: f32, by: (f32, f32)) {
         self.push(self.px(r), back, c, c2, [10.0, time, by.0 * self.s, by.1 * self.s], 0);
     }

@@ -8,11 +8,15 @@
 | `src/near.rs`, `src/syc.rs`, `src/synagy-talk.rs` | the short commands, which start the `scode` next to them |
 | `src/agents.rs`, `assets/agents` | which agent runs, and whether it works, asks or is done, read from its screen |
 | `src/procs.rs` | the list of processes |
-| `src/term.rs` | reads the frames, finds new words, questions and input boxes |
+| `src/term.rs` | reads the frames, finds new words and input boxes |
+| `src/forms.rs`, `src/asking.rs` | reads what an agent asks, whatever its list looks like, and which keys give the answer. The card that shows it |
+| `src/request.rs`, `src/secret.rs` | `scode ask` and `scode secret`: programs that ask, and keys that go into their file |
 | `src/parts.rs` | finds the questions and answers in what a terminal keeps, and lays out the bar that shows them |
 | `src/wrap.rs` | breaks what a terminal keeps at its words again when it gets another width, and drops what an agent then writes a second time |
 | `src/app.rs` | sessions, places, mouse and keys |
 | `src/view.rs`, `src/light.rs` | drawing and light |
+| `src/links.rs` | finds links in a terminal, also those broken over several lines, and opens them |
+| `src/walls.rs` | the pictures behind the sessions |
 | `src/models.rs` | what models and efforts an agent has, which one it uses, and how to change it |
 | `src/last.rs` | what was picked last with an agent, and how a new session starts with it |
 | `src/runs.rs` | finds the commands that agents have running |

@@ -54,6 +54,7 @@ struct Theme {
     text: u32,
     quiet: Option<u32>,
     card: Option<u32>,
+    link: Option<u32>,
     light: bool,
     base: [u32; 16],
     /// By the colour of the light and the tone of the design.
@@ -62,7 +63,7 @@ struct Theme {
 }
 
 thread_local! {
-    static THEME: RefCell<Theme> = RefCell::new(Theme { tints: [ACCENT; 4], back: 0, text: 0xffffff, quiet: None, card: None, light: false, base: TERMINALS[0].1, tones: HashMap::new(), turned: HashMap::new() });
+    static THEME: RefCell<Theme> = RefCell::new(Theme { tints: [ACCENT; 4], back: 0, text: 0xffffff, quiet: None, card: None, link: None, light: false, base: TERMINALS[0].1, tones: HashMap::new(), turned: HashMap::new() });
 }
 
 /// "#1a6dff", "1a6dff" or "#fff".
@@ -92,6 +93,7 @@ pub fn set(c: &Colors) {
             back,
             text: read(&c.text).unwrap_or(if light { DARK_TEXTS[0] } else { TEXTS[0] }),
             card: read(&c.cards),
+            link: read(&c.links),
             light,
             base: sixteen(c),
             tones: HashMap::new(),
@@ -164,6 +166,11 @@ pub fn quiet(c: u32) -> Rgba {
 }
 pub fn light() -> bool {
     THEME.with_borrow(|t| t.light)
+}
+/// A link in a terminal: the colour picked for it, or the blue of the terminal.
+pub fn link() -> Rgba {
+    let own = THEME.with_borrow(|t| t.link);
+    rgb(own.unwrap_or_else(|| cell(NAMED | 4)), 1.0)
 }
 /// A shadow. On a light background a fraction of it is enough.
 pub fn shade(a: f32) -> Rgba {

@@ -65,6 +65,8 @@ pub enum Page {
     /// Everything about one colour.
     Color(Hue),
     Terminal,
+    /// The pictures behind the sessions.
+    Walls,
     /// Who rewrites messages, and how.
     Writer,
     How,
@@ -87,10 +89,12 @@ pub enum Hue {
     Text,
     Quiet,
     Cards,
+    Link,
     Agent(String),
     /// One of the sixteen of the terminal.
     Sixteen(usize),
 }
+const LINKS: [u32; 8] = [0x5b9dff, 0x2f7bff, 0x6fd3e6, 0x86d79a, 0xf0c674, 0xff8a83, 0xc79bff, 0xffffff];
 const SIXTEEN: [T; 8] = [T::c_black, T::c_red, T::c_green, T::c_yellow, T::c_blue, T::c_magenta, T::c_cyan, T::c_white];
 
 /// What can be picked for Prompt Boost and the sounds.
@@ -105,6 +109,8 @@ pub enum Pick {
     /// Versions from the other repository, or the published ones.
     Internal(bool),
     English(bool),
+    /// Whether all of a picture is seen.
+    Whole(bool),
     Sound(usize),
 }
 
@@ -129,6 +135,7 @@ pub enum Field {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Slide {
     Glow,
+    Corners,
     Size,
     Speed,
     Strength,
@@ -137,8 +144,18 @@ pub enum Slide {
     Tint,
     Shine,
     Backdrop,
+    Fade,
     Sway,
     Pace,
+    /// Of the picture behind the sessions.
+    Zoom,
+    Across,
+    Down,
+    Opacity,
+    Soft,
+    Colour,
+    Cover,
+    Over,
     Volume,
     Sure,
 }
@@ -146,12 +163,14 @@ pub enum Slide {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Toggle {
     Copy,
+    Programs,
     Words,
     Windows,
     Field,
     Hover,
     AgentColors,
     Glass,
+    Frame,
     Wander,
     Follow,
     Sounds,
@@ -172,7 +191,7 @@ pub struct Form {
     pub at: Option<Field>,
     pub edit: Edit,
     /// An agent is only removed by a second click.
-    sure: bool,
+    pub sure: bool,
     /// Where the painted fields and sliders are: with the shift of a text that is too long.
     pub inputs: Vec<(Field, Rect, f32)>,
     pub tracks: Vec<(Slide, Rect)>,
@@ -202,6 +221,21 @@ fn pace_at(t: f32) -> f32 {
 }
 fn step(v: f32, by: f32) -> f32 {
     (v / by).round() * by
+}
+
+/// The value of a picture that a slider sets, and what it is to be.
+fn wall_slide(w: &mut config::Wall, s: Slide, t: f32) -> Option<(&mut f32, f32)> {
+    Some(match s {
+        Slide::Zoom => (&mut w.zoom, step(1.0 + 3.0 * t, 0.05)),
+        Slide::Across => (&mut w.x, step(t, 0.01)),
+        Slide::Down => (&mut w.y, step(t, 0.01)),
+        Slide::Opacity => (&mut w.opacity, step(t, 0.05)),
+        Slide::Soft => (&mut w.blur, step(t, 0.05)),
+        Slide::Colour => (&mut w.colour, step(t * 2.0, 0.05)),
+        Slide::Cover => (&mut w.cover, step(t, 0.05)),
+        Slide::Over => (&mut w.light, step(t, 0.05)),
+        _ => return None,
+    })
 }
 
 fn language(name: &str, sub: &str, tick: bool, act: Act) -> Row {
@@ -324,6 +358,7 @@ impl App {
             Hue::Ground => c.background.clone(),
             Hue::Text => c.text.clone(),
             Hue::Cards => c.cards.clone(),
+            Hue::Link => c.links.clone(),
             Hue::Agent(n) => c.agent.get(n).cloned().unwrap_or_default(),
         }
     }
@@ -338,6 +373,7 @@ impl App {
             Hue::Text => T::writing,
             Hue::Quiet => T::quiet,
             Hue::Cards => T::cards,
+            Hue::Link => T::links,
             Hue::Agent(n) => return AGENTS.iter().find(|a| a.0 == *n).map_or(n.clone(), |a| a.2.into()),
             Hue::Sixteen(i) if *i > 7 => return format!("{} ({})", l.t(SIXTEEN[i - 8]), l.t(T::bright)),
             Hue::Sixteen(i) => SIXTEEN[*i],
@@ -369,6 +405,7 @@ impl App {
             Hue::Ground => c.background = to,
             Hue::Text => c.text = to,
             Hue::Cards => c.cards = to,
+            Hue::Link => c.links = to,
             Hue::Agent(n) if to.is_empty() => {
                 c.agent.remove(n);
             }
@@ -413,6 +450,10 @@ impl App {
             Hue::Text => {
                 let l = if theme::light() { theme::DARK_TEXTS } else { theme::TEXTS };
                 (Some(l[0]), l[1..].to_vec())
+            }
+            Hue::Link => {
+                let plain = theme::cell(theme::NAMED | 4);
+                (Some(plain), LINKS.into_iter().filter(|c| *c != plain).collect())
             }
             Hue::Cards => (None, if theme::light() { theme::LIGHT_CARDS } else { theme::CARDS }.to_vec()),
             Hue::Agent(n) => {
@@ -485,12 +526,14 @@ impl App {
                 let m = &mut self.cfg.motion;
                 let b = match t {
                     Toggle::Copy => &mut self.cfg.copy_on_select,
+                    Toggle::Programs => &mut self.cfg.programs_ask,
                     Toggle::Words => &mut self.cfg.words,
                     Toggle::Windows => &mut m.windows,
                     Toggle::Field => &mut m.field,
                     Toggle::Hover => &mut m.hover,
                     Toggle::AgentColors => &mut self.cfg.colors.agents,
                     Toggle::Glass => &mut self.cfg.glass.on,
+                    Toggle::Frame => &mut self.cfg.field.frame,
                     Toggle::Wander => &mut self.cfg.glass.wander,
                     Toggle::Follow => &mut m.follow,
                     Toggle::Sounds => &mut self.cfg.sounds.on,
@@ -503,12 +546,13 @@ impl App {
                 };
                 *b = !*b;
                 self.changed();
-                if t == Toggle::Glass {
-                    // Plates need a gap around them.
+                if matches!(t, Toggle::Glass | Toggle::Frame) {
+                    // Plates need a gap around them, and a frame does too.
                     self.arrange(false);
                 }
             }
             Act::Choose(p) => self.choose(p),
+            Act::Wall(_) | Act::AddWall | Act::PlainWall | Act::RemoveWall => self.wall_do(a),
             Act::Subscribe(id) => self.subscribe(id),
             Act::Offer(i) => {
                 let id = AGENTS[i].0;
@@ -619,6 +663,11 @@ impl App {
             Pick::Mode(m) => b.mode = m.into(),
             Pick::Level(l) => b.level = l.into(),
             Pick::English(e) => b.english = e,
+            Pick::Whole(on) => {
+                if let Some(w) = self.wall_mut() {
+                    w.whole = on;
+                }
+            }
             Pick::Internal(on) => {
                 if self.form.internal != Some(on) && self.built.is_none() {
                     (self.form.internal, self.built) = (Some(on), Some(0));
@@ -660,9 +709,17 @@ impl App {
     pub fn slide_to(&mut self, s: Slide, x: f32) {
         let Some(r) = self.form.tracks.iter().find(|t| t.0 == s).map(|t| t.1) else { return };
         let t = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+        if let Some((v, to)) = self.wall_mut().and_then(|w| wall_slide(w, s, t)) {
+            if *v != to {
+                *v = to;
+                self.wake();
+            }
+            return;
+        }
         let (m, g) = (&mut self.cfg.motion, &mut self.cfg.glass);
         let (v, to) = match s {
             Slide::Glow => (&mut self.cfg.glow, step(t, 0.05)),
+            Slide::Corners => (&mut self.cfg.corners, step(t, 0.05)),
             Slide::Size => (&mut self.cfg.text, (10.0 + t * 10.0).round()),
             Slide::Speed => (&mut m.speed, speed_at(t)),
             Slide::Strength => (&mut m.strength, step(t * 2.0, 0.05)),
@@ -671,10 +728,12 @@ impl App {
             Slide::Tint => (&mut g.tint, step(t, 0.05)),
             Slide::Shine => (&mut g.shine, step(t, 0.05)),
             Slide::Backdrop => (&mut g.backdrop, step(t, 0.05)),
+            Slide::Fade => (&mut self.cfg.field.fade, step(t * 2.0, 0.05)),
             Slide::Sway => (&mut m.sway, step(t * 3.0, 0.05)),
             Slide::Pace => (&mut m.pace, pace_at(t)),
             Slide::Volume => (&mut self.cfg.sounds.volume, step(t, 0.05)),
             Slide::Sure => (&mut self.cfg.boost.from, step(t, 0.05)),
+            _ => return,
         };
         if *v != to {
             *v = to;
@@ -695,8 +754,18 @@ impl App {
     fn slide_value(&self, s: Slide) -> (f32, String) {
         let percent = |v: f32| format!("{} %", (v * 100.0).round());
         let (m, g) = (&self.cfg.motion, &self.cfg.glass);
+        let w = self.wall().cloned().unwrap_or_default();
         match s {
+            Slide::Zoom => ((w.zoom - 1.0) / 3.0, percent(w.zoom)),
+            Slide::Across => (w.x, percent(w.x)),
+            Slide::Down => (w.y, percent(w.y)),
+            Slide::Opacity => (w.opacity, percent(w.opacity)),
+            Slide::Soft => (w.blur, percent(w.blur)),
+            Slide::Colour => (w.colour / 2.0, percent(w.colour)),
+            Slide::Cover => (w.cover, percent(w.cover)),
+            Slide::Over => (w.light, percent(w.light)),
             Slide::Glow => (self.cfg.glow, percent(self.cfg.glow)),
+            Slide::Corners => (self.cfg.corners, percent(self.cfg.corners)),
             Slide::Size => ((self.cfg.text - 10.0) / 10.0, format!("{}", self.cfg.text)),
             Slide::Speed => ((m.speed / 0.5).max(1.0).log(4.0), percent(m.speed)),
             Slide::Strength => (m.strength / 2.0, percent(m.strength)),
@@ -705,6 +774,7 @@ impl App {
             Slide::Tint => (g.tint, percent(g.tint)),
             Slide::Shine => (g.shine, percent(g.shine)),
             Slide::Backdrop => (g.backdrop, percent(g.backdrop)),
+            Slide::Fade => (self.cfg.field.fade / 2.0, percent(self.cfg.field.fade)),
             Slide::Sway => (m.sway / 3.0, percent(m.sway)),
             Slide::Pace => ((m.pace / 0.25).max(1.0).log(16.0), percent(m.pace)),
             Slide::Volume => (self.cfg.sounds.volume, percent(self.cfg.sounds.volume)),
@@ -864,6 +934,7 @@ impl App {
             Some(Page::Known(i)) => AGENTS[i].2.into(),
             Some(Page::Color(ref h)) => self.hue_name(h),
             Some(Page::Terminal) => self.lang.t(T::terminal_colors).into(),
+            Some(Page::Walls) => self.lang.t(T::walls).into(),
             Some(Page::Writer) => self.lang.t(T::writer).into(),
             Some(Page::How) => self.lang.t(T::how).into(),
             Some(Page::Missing) => self.lang.t(T::missing).into(),
@@ -886,7 +957,7 @@ impl App {
     fn toggle_row(&self, text: T, on: bool, t: Toggle) -> Row {
         Row::Switch { logo: None, text: self.lang.t(text).into(), on, act: Act::Toggle(t) }
     }
-    fn slider(&self, text: T, s: Slide) -> Row {
+    pub fn slider(&self, text: T, s: Slide) -> Row {
         Row::Slider { text: self.lang.t(text).into(), s }
     }
 
@@ -925,6 +996,7 @@ impl App {
                 }
                 v
             }
+            (Some(Page::Walls), _) => self.wall_rows(),
             (Some(Page::Writer), _) => self.writer_rows(),
             (Some(Page::How), _) => self.how_rows(),
             (Some(Page::Missing), _) => {
@@ -958,6 +1030,7 @@ impl App {
             (None, Tab::General) => vec![
                 Row::Go { text: l.t(T::language).into(), logo: None, value: l.name().into(), page: Page::Language },
                 self.toggle_row(T::copy_select, self.cfg.copy_on_select, Toggle::Copy),
+                self.toggle_row(T::programs_ask, self.cfg.programs_ask, Toggle::Programs),
                 self.toggle_row(T::show_context, self.cfg.context, Toggle::Full),
                 self.slider(T::size, Slide::Size),
                 Row::Title(l.t(T::notify).into()),
@@ -966,12 +1039,17 @@ impl App {
             ],
             (None, Tab::Look) => {
                 let line = || Row::Title(String::new());
-                let mut v = vec![self.color_row(Hue::Accent), self.color_row(Hue::Field)];
+                let mut v = vec![Row::Go { text: l.t(T::walls).into(), logo: None, value: self.wall_name(), page: Page::Walls }, line(), self.color_row(Hue::Accent), self.color_row(Hue::Field)];
                 if self.cfg.glass.on {
                     v.push(self.color_row(Hue::Behind));
                 }
-                v.extend([self.color_row(Hue::Asks), self.slider(T::glow, Slide::Glow), line()]);
-                v.extend([Hue::Ground, Hue::Cards, Hue::Text, Hue::Quiet].map(|h| self.color_row(h)));
+                v.extend([self.color_row(Hue::Asks), self.slider(T::glow, Slide::Glow), self.slider(T::corners, Slide::Corners)]);
+                v.extend([Row::Title(l.t(T::text_field).into()), self.toggle_row(T::field_frame, self.cfg.field.frame, Toggle::Frame)]);
+                if !self.cfg.field.frame {
+                    v.push(self.slider(T::field_fade, Slide::Fade));
+                }
+                v.push(line());
+                v.extend([Hue::Ground, Hue::Cards, Hue::Text, Hue::Quiet, Hue::Link].map(|h| self.color_row(h)));
                 v.push(Row::Dots { text: l.t(T::terminal_colors).into(), dots: theme::sixteen(&self.cfg.colors), tick: false, act: Act::Page(Some(Page::Terminal)) });
                 v.extend([line(), item(icons::RESET, l.t(T::plain), Act::Plain)]);
                 v
@@ -1294,6 +1372,7 @@ impl App {
         match row {
             Row::Picker(_) => 246.0,
             Row::Sixteen => 92.0,
+            Row::Walls => self.walls_height(inner),
             Row::Choice { text, options } => {
                 let room = self.t.width(&self.b, text, 15.0, 420) + options.iter().map(|o| self.t.width(&self.b, &o.0, 14.0, 420) + 26.0).sum::<f32>();
                 if options.len() > 2 && inner < 540.0 || room > inner - 20.0 { 84.0 } else { 46.0 }
@@ -1404,6 +1483,7 @@ impl App {
                     self.hot(self.form.shades[i].inset(-8.0), act);
                 }
             }
+            Row::Walls => self.walls_row(r),
             Row::Sixteen => {
                 let l = theme::sixteen(&self.cfg.colors);
                 let step = ((right - left) / 8.0).min(56.0);

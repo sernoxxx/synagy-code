@@ -2,6 +2,22 @@
 
 # Changelog
 
+## 0.5.5
+
+- How round the corners of the window are is up to you: "Round corners" in the settings under "Appearance", down to none at all.
+- Put your own pictures behind the sessions. In the settings under Appearance you add as many as you like, and each one keeps its own size, position, opacity, blur, saturation and cover behind the text.
+- On desktops without title bars, such as niri, Hyprland and Sway, the large sessions can be dragged by their whole upper line again. Since 0.5.3 only the name did that, and the rest of the line moved the window.
+- Links in a session stand out now, and one click opens them. Under the mouse a link lights up and says where it leads. A long address that is broken over several lines works as a whole, links to files open too, and their colour is in the settings.
+- The window starts with a new look: corners half as round, darker glass with more light behind it, and calmer, quicker motion. What you have set in the settings stays, and black and white stays the standard.
+- Programs can ask you something right in their session: `scode ask` shows the question as a card, and the program goes on with your answer. You can switch it off in the settings.
+- Give an agent a key without writing it into the chat: `scode secret` asks for it in the window. The value goes straight into the file.
+- What an agent asks is now a card of the window, the same for every agent. It shows the command, each answer with its explanation, boxes to tick, and several questions side by side.
+- Answer in your own words: type them into the text field. On a permission they mean no, and what to do instead.
+- The text field is now a part of its session, and the text above it fades out softly. In the settings you choose how strong that transition is, or give the text field a frame of its own again.
+- A message that you have begun fits its lines to the text field again when the width of the session changes.
+- A message that waits until Claude Code is done stands above the text field. One click sends it now or brings it back, without a key combination.
+- While a message waits, no stray letter lands in the text field any more
+
 ## 0.5.4
 
 - The window speaks 31 languages, also those that run from right to left. It starts in the language of the computer. General in the settings has the list.

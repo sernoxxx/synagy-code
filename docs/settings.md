@@ -5,9 +5,11 @@ The slider button opens them, with a colour picker for every colour, and every c
 ```toml
 language = ""          # of the window: "en", "de", "ja" …, empty for that of the computer
 glow = 1.0             # the light, 0 to 1
+corners = 0.5          # how round corners are, 0 for none, 1 for the most
 words = true           # new text lights up for a moment
 text = 13.0            # size of the terminal text
 copy_on_select = true  # text selected with the mouse is copied right away
+programs_ask = true    # programs may ask you something in their session, see ask.md
 context = true         # how full the context of a session is, in its head
 subscriptions = ["claude", "codex"]  # limits to show, see limits.md
 limits_command = ""    # see limits.md
@@ -16,6 +18,7 @@ openrouter_model = "google/gemini-nano-banana-3"
 voice = ""             # "local", "openrouter", "openai", "groq" or "deepgram", see speaking.md
 spoken = ""            # the language you speak, empty to have it recognised
 hidden_agents = []     # installed, but not offered for new sessions
+wall = ""              # the file of the picture behind the sessions, one of [[walls]], empty for none
 
 [voice_models]         # model ids of your own, by service
 openrouter = "openai/gpt-transcribe"
@@ -29,6 +32,7 @@ background = ""        # a light one gets dark writing by itself
 cards = ""
 text = ""
 quiet = ""             # small and secondary text
+links = ""             # links in a session, empty for the blue of the terminal
 terminal = "Synagy"    # or Catppuccin, Dracula, Gruvbox, Nord, Solarized, Tokyo Night
 agents = true          # a colour for every agent
 
@@ -42,20 +46,36 @@ red = "#ff6b6b"
 on = true              # off gives plain black surfaces
 bend = 1.0             # how far the edges bend what lies behind them
 blur = 0.0
-tint = 0.0             # how dark it is
-shine = 0.1            # the light on the edges that follows the mouse
-backdrop = 0.45        # the light behind the glass
+tint = 0.5             # how dark it is
+shine = 0.15           # the light on the edges that follows the mouse
+backdrop = 1.0         # the light behind the glass
 wander = true          # that light moves slowly
 
+[[walls]]              # a picture for behind the sessions, one block for each
+file = "/home/me/Pictures/forest.jpg"  # those added in the settings are copied, so the original may go
+whole = false          # true shows all of it instead of filling the window
+zoom = 1.0             # 1 to 4
+x = 0.5                # which part is seen, 0 the left edge and 1 the right one
+y = 0.5                # 0 the upper edge and 1 the lower one
+opacity = 1.0
+blur = 0.0             # 0 to 1
+colour = 1.0           # 0 is grey, 2 twice as colourful
+cover = 0.6            # how much the sessions cover, so that text can be read
+light = 0.0            # how much of the light behind the glass lies over it
+
+[field]                # the text field
+frame = false          # true gives it a frame of its own, above the session
+fade = 1.0             # without a frame: how clearly it stands apart, 0 to 2
+
 [motion]
-speed = 1.0            # 0.5 to 2
-strength = 1.0         # 0 nothing moves, 2 twice as much
+speed = 1.4            # 0.5 to 2
+strength = 0.25        # 0 nothing moves, 2 twice as much
 windows = true         # sessions and cards glide to their place
 field = true           # the light follows your typing
 hover = true           # buttons light up softly
 follow = true          # the light behind the glass moves with the mouse
-sway = 1.0             # how far, 0 to 3
-pace = 1.0             # how fast, 0.25 to 4
+sway = 0.8             # how far, 0 to 3
+pace = 0.3             # how fast, 0.25 to 4
 
 [sounds]
 on = true

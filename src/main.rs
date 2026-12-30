@@ -4,11 +4,13 @@
 
 mod agents;
 mod app;
+mod asking;
 mod changes;
 mod config;
 mod context;
 mod edit;
 mod film;
+mod forms;
 mod gfx;
 mod host;
 mod icons;
@@ -16,6 +18,7 @@ mod keys;
 mod lang;
 mod last;
 mod lever;
+mod links;
 mod light;
 mod sounds;
 mod boost;
@@ -23,12 +26,14 @@ mod check;
 mod limits;
 mod pictures;
 mod procs;
+mod request;
 mod measure;
 mod models;
 mod notify;
 mod os;
 mod parts;
 mod runs;
+mod secret;
 mod server;
 mod session;
 mod settings;
@@ -42,6 +47,7 @@ mod tree;
 mod update;
 mod view;
 mod voice;
+mod walls;
 mod web;
 mod wrap;
 
@@ -67,6 +73,8 @@ const HELP: &str = "Synagy Code: one calm window for all your coding agents
 
 Usage: scode [OPTIONS]        (syc is the same program)
        scode talk <COMMAND>   (or synagy-talk: the agents talk to each other)
+       scode ask <QUESTION>   (a program asks you something in its session)
+       scode secret <KEY>     (a key goes into its file, and not into the chat)
 
   --session <NAME>   A window with agents of its own, apart from the usual ones
   --stop             End all agents and the server that they run in
@@ -169,6 +177,7 @@ impl Main {
         let send: host::Send = Arc::new(move |m| {
             let _ = proxy.lock().unwrap().send_event(m);
         });
+        request::listen(self.session.clone(), send.clone());
         let mut app = app::App::new(gfx, config::Config::load(), host::Host::new(self.session.clone()), send);
         let (size, scale) = (window.inner_size(), window.scale_factor() as f32);
         app.bare = tiled;
@@ -312,8 +321,12 @@ impl ApplicationHandler<host::Msg> for Main {
                 };
                 let text = event.text.as_ref().map(|t| t.to_string());
                 app.key(&event.logical_key, &event.key_without_modifiers(), digit, text.as_deref());
+                app.key_at = std::time::Instant::now();
             }
-            WindowEvent::Ime(Ime::Commit(t)) => app.commit(&t),
+            WindowEvent::Ime(Ime::Commit(t)) => {
+                app.commit(&t);
+                app.key_at = std::time::Instant::now();
+            }
             WindowEvent::CursorMoved { position, .. } => app.moved(position.x as f32 / scale, position.y as f32 / scale),
             WindowEvent::CursorLeft { .. } => {
                 if matches!(app.drag, app::Drag::None) {
@@ -356,6 +369,12 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("talk") {
         std::process::exit(talk::run(&std::env::args().skip(2).collect::<Vec<_>>()));
+    }
+    let own = |f: fn(&[String]) -> i32| std::process::exit(f(&std::env::args().skip(2).collect::<Vec<_>>()));
+    match std::env::args().nth(1).as_deref() {
+        Some("ask") => own(request::ask),
+        Some("secret") => own(request::secret),
+        _ => {}
     }
     let before = update::arrive();
     let (mut session, mut stop) = (None, false);
