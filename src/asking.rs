@@ -1,8 +1,8 @@
 //! The card above the text field: what the agent asks, with buttons for the answers, and what waits until it has time.
 
-use crate::app::{Act, App};
+use crate::app::{Act, App, G, HEAD};
 use crate::forms::{Key, Question, Space};
-use crate::spring::Rect;
+use crate::spring::{Rect, Spring};
 use crate::host::Msg;
 use crate::icons;
 use crate::lang::T;
@@ -41,6 +41,27 @@ struct Lay {
     secret: Option<f32>,
     /// Without what it is about, because there is no room for that. Then the terminal shows it.
     short: bool,
+    /// The width it was made for.
+    w: f32,
+    /// What stands below here stays in sight when the rest is scrolled.
+    fixed: f32,
+    /// How much of its height has room. Without room for all of it, it can be scrolled.
+    view: f32,
+}
+
+/// The card as it stands there now, and how far it is scrolled. The room in the text field is made from the same one that
+/// is painted: with two that are worked out apart, its buttons end up on top of the words below it sooner or later.
+pub struct AskCard {
+    lay: Lay,
+    pub up: Spring,
+    /// Whose question it is, what it asks, and the answer with the mark.
+    of: (String, String, Option<usize>),
+    mark: Option<u8>,
+}
+impl Default for AskCard {
+    fn default() -> Self {
+        Self { lay: Lay::default(), up: Spring::px(0.0, 500.0, 1.0), of: Default::default(), mark: None }
+    }
 }
 
 impl App {
@@ -55,29 +76,29 @@ impl App {
         self.lang.t(if q.space.is_some() { T::secret_save } else if q.tabs.len() > 2 && !q.over() { T::ask_next } else { T::ask_send })
     }
 
-    /// The whole card if it fits, and otherwise only the question and its answers.
-    fn ask_lay(&mut self, q: &Question, w: f32, room: f32) -> Lay {
+    /// The whole card. Without room for it, only the question and its answers if the terminal shows the rest, or else
+    /// all of it to scroll through. A session is `high`, and the text field takes `rest` of that already.
+    fn ask_lay(&mut self, q: &Question, w: f32, high: f32, rest: f32) -> Lay {
         let l = self.ask_rows(q, w);
-        if l.h <= room || q.about.is_empty() && q.list.iter().all(|c| c.note.is_empty()) {
-            return l;
+        let (some, most) = ask_room(high, rest);
+        let less = !q.about.is_empty() || q.list.iter().any(|c| !c.note.is_empty());
+        let mut l = if l.h > some && less && q.top.is_some() {
+            let mut q = q.clone();
+            q.about.clear();
+            q.list.iter_mut().for_each(|c| c.note.clear());
+            Lay { short: true, ..self.ask_rows(&q, w) }
+        } else {
+            l
+        };
+        l.view = l.h.min(most);
+        if l.h - l.fixed > l.view * 0.7 {
+            // There would be nothing left to scroll in.
+            l.fixed = l.h;
         }
-        let mut q = q.clone();
-        if q.top.is_none() && !q.about.is_empty() {
-            // No terminal shows the rest of it, so it stands here that there is more.
-            let mut lines: Vec<String> = q.about.iter().flat_map(|a| self.t.wrap(&self.b, a, w - 2.0 * PAD - 30.0, 14.0, 420)).collect();
-            lines.truncate(lines.len().saturating_sub(((l.h - room) / SMALL).ceil() as usize).max(1));
-            if let Some(l) = lines.last_mut() {
-                l.push_str(" …");
-            }
-            q.about = lines;
-            return self.ask_rows(&q, w);
-        }
-        q.about.clear();
-        q.list.iter_mut().for_each(|c| c.note.clear());
-        Lay { short: true, ..self.ask_rows(&q, w) }
+        l
     }
     fn ask_rows(&mut self, q: &Question, w: f32) -> Lay {
-        let mut l = Lay::default();
+        let mut l = Lay { w, ..Lay::default() };
         let inner = w - 2.0 * PAD;
         let mut y = 16.0;
         if q.tabs.len() > 1 {
@@ -109,6 +130,7 @@ impl App {
             l.about = (y, lines);
             y += SMALL * l.about.1.len() as f32 + 28.0;
         }
+        l.fixed = y;
         if secret {
             l.secret = Some(y + 2.0);
             y += 54.0;
@@ -126,6 +148,7 @@ impl App {
                 l.rows.push((y, h, i, text, note));
                 y += h + 6.0;
             }
+            l.fixed = y;
         } else {
             let list: Vec<(u8, String)> = shown.iter().map(|&i| (q.list[i].n, q.list[i].text.clone())).collect();
             let mut last = -1.0;
@@ -150,23 +173,38 @@ impl App {
         l
     }
 
-    /// The question of the session that has the text field, if the card shows one.
-    fn ask_of<'a>(&self, s: Option<&'a Session>) -> Option<&'a Question> {
-        s.and_then(Session::asked)
-    }
-    /// How high the card may be, so that some of the session is still in sight above it.
-    fn ask_room(s: &Session) -> f32 {
-        (s.r.goal().h - 230.0).max(120.0)
-    }
-    /// How high it is. Where it shows all of the question, the terminal does not show it too.
-    pub fn ask_height(&mut self) -> f32 {
+    /// How high it is, with `rest` for all else in the text field. Where it shows all of the question, the terminal does
+    /// not show it too.
+    pub fn ask_height(&mut self, rest: f32) -> f32 {
         let (mut h, mut card) = (0.0, false);
-        if let Some(q) = self.ask_of(self.focused()).cloned() {
-            let (w, room) = (self.field.goal().w, self.focused().map_or(0.0, Self::ask_room));
-            let l = self.ask_lay(&q, w, room);
-            (h, card) = (l.h, !l.short && q.top.is_some());
-        } else if self.queue_of(self.focused()).is_some() {
-            h = 46.0;
+        let at = self.focused().map(|s| (s.id().to_string(), s.r.goal().h, s.asked().cloned()));
+        if let Some((id, high, Some(q))) = at {
+            let l = self.ask_lay(&q, self.field.goal().w, high, rest);
+            (h, card) = (l.view, !l.short && q.top.is_some());
+            let c = &mut self.ask_card;
+            let of = (id, q.ask.clone(), q.here);
+            if c.of != of {
+                c.up.snap(0.0);
+                (c.of, c.mark) = (of, None);
+            }
+            // The arrow keys may reach an answer that is out of sight.
+            if c.mark != q.marked {
+                let seen = l.view - (l.h - l.fixed);
+                if let Some(r) = l.rows.iter().find(|r| q.marked == Some(q.list[r.2].n)).filter(|_| c.mark.is_some()) {
+                    c.up.t = c.up.t.min(r.0 - 12.0).max(r.0 + r.1 + 12.0 - seen);
+                }
+                c.mark = q.marked;
+            }
+            let end = l.h - l.view;
+            if c.up.t < 0.0 || c.up.t > end {
+                c.up.t = c.up.t.clamp(0.0, end);
+            }
+            c.lay = l;
+        } else {
+            self.ask_card.of = Default::default();
+            if self.queue_of(self.focused()).is_some() {
+                h = 46.0;
+            }
         }
         let ch = self.cell(false).2 / self.scale;
         let focus = self.focus.clone();
@@ -182,39 +220,55 @@ impl App {
         }
         h
     }
+    /// Scrolls the card if the mouse is over it and not all of it has room.
+    pub fn ask_scroll(&mut self, dy: f32, lines: bool) -> bool {
+        let (f, c) = (self.field.now(), &mut self.ask_card);
+        let end = c.lay.h - c.lay.view;
+        if c.of.0.is_empty() || Some(&c.of.0) != self.focus.as_ref() || end < 1.0 || !Rect::new(f.x, f.y, f.w, c.lay.view).has(self.mouse.0, self.mouse.1) {
+            return false;
+        }
+        let to = if lines { c.up.t - dy * 64.0 } else { c.up.x - dy }.clamp(0.0, end);
+        if lines { c.up.t = to } else { c.up.snap(to) }
+        self.wake();
+        true
+    }
 
     /// Paints it with its upper edge at `y`, and returns how high it is.
     pub fn ask_paint(&mut self, s: &Session, x: f32, y: f32, w: f32) -> f32 {
-        let Some(q) = self.ask_of(Some(s)).cloned() else { return self.queue_paint(s, x, y, w) };
-        let (l, id) = (self.ask_lay(&q, w, Self::ask_room(s)), s.id().to_string());
-        for (i, (tx, tw, name, done)) in l.tabs.iter().enumerate() {
-            let act = Act::Turn(id.clone(), i);
-            let (here, k) = (q.here == Some(i), if q.here.is_some() { self.warm(&act) } else { 0.0 });
-            let r = Rect::new(x + tx, y + 12.0, *tw, 30.0);
-            if here || k > 0.01 {
-                self.b.boxed(r, 15.0, veil(if here { 0.14 } else { 0.08 * k }));
-            }
-            let c = if here { t1() } else { mix(t3(), t1(), k) };
-            if *done {
-                self.icon(r.x + 18.0, r.cy(), icons::CHECK, 13.0, 2.4, theme::glow(0x7db4ff, 1.0));
-            }
-            self.txt(r.x + 12.0 + if *done { 18.0 } else { 0.0 }, r.cy(), name, 13.5, 600, c);
-            if q.here.is_some() && !here {
-                self.hot(r, act);
-            }
+        let Some(q) = s.asked().cloned() else { return self.queue_paint(s, x, y, w) };
+        let l = std::mem::take(&mut self.ask_card.lay);
+        let (view, all) = (l.view, self.b.clip);
+        // What is above `fixed` is scrolled, and the rest stands right above the text field.
+        let seen = Rect::new(x, y, w, view - (l.h - l.fixed));
+        let end = l.h - view;
+        if end > 0.5 {
+            let up = self.ask_card.up.x.clamp(0.0, end);
+            self.b.clip = seen.cut(&all);
+            let edge = |k: f32| 0.5 + k.min(26.0);
+            self.b.soft = [seen.y, seen.y + edge(up), seen.bottom() - edge(end - up), seen.bottom()];
+            self.ask_part(s, &q, &l, Rect::new(x, y - up, w, l.h), false);
+            self.b.soft = [0.0; 4];
+            let long = (seen.h - 24.0) * seen.h / l.fixed;
+            self.b.boxed(Rect::new(x + w - 7.0, seen.y + 12.0 + (seen.h - 24.0 - long) * up / end, 3.0, long), 1.5, veil(0.22));
+            self.b.clip = all;
+            self.ask_part(s, &q, &l, Rect::new(x, y - end, w, l.h), true);
+        } else {
+            self.ask_part(s, &q, &l, Rect::new(x, y, w, l.h), false);
+            self.ask_part(s, &q, &l, Rect::new(x, y, w, l.h), true);
         }
-        for (i, t) in l.ask.1.iter().enumerate() {
-            self.txt(x + PAD, y + l.ask.0 + LINE * (i as f32 + 0.5), t, 16.0, 600, t1());
+        self.ask_card.lay = l;
+        view
+    }
+    /// One part of the card: what can be scrolled, or what is `fixed` below that.
+    fn ask_part(&mut self, s: &Session, q: &Question, l: &Lay, card: Rect, fixed: bool) {
+        let (x, y, w, id) = (card.x, card.y, card.w, s.id().to_string());
+        let mine = |top: f32| (top >= l.fixed) == fixed;
+        // While the field changes its width, what stands at the right stays there.
+        let right = w - l.w;
+        if !fixed {
+            self.ask_words(q, l, card, &id);
         }
-        self.round(x + w - 28.0, y + l.ask.0 + LINE / 2.0, 34.0, icons::X, 15.0, Act::Dismiss(id.clone()));
-        if !l.about.1.is_empty() {
-            let r = Rect::new(x + 12.0, y + l.about.0, w - 24.0, SMALL * l.about.1.len() as f32 + 18.0);
-            self.b.boxed(r, 14.0, veil(0.055));
-            for (i, t) in l.about.1.iter().enumerate() {
-                self.txt(x + PAD, r.y + 9.0 + SMALL * (i as f32 + 0.5), t, 14.0, 420, t2());
-            }
-        }
-        for (top, h, i, text, note) in &l.rows {
+        for (top, h, i, text, note) in l.rows.iter().filter(|r| mine(r.0)) {
             let c = &q.list[*i];
             let act = Act::Answer(id.clone(), c.n);
             let k = self.warm(&act);
@@ -239,10 +293,10 @@ impl App {
             }
             self.hot(r, act);
         }
-        for (i, (bx, top, bw, n, text)) in l.flow.iter().enumerate() {
+        for (i, (bx, top, bw, n, text)) in l.flow.iter().enumerate().filter(|f| mine(f.1 .1)) {
             self.answer_button(Rect::new(x + bx, y + top, *bw, 38.0), text, i == 0, Act::Answer(id.clone(), q.list[*n].n));
         }
-        if let Some(top) = l.secret {
+        if let Some(top) = l.secret.filter(|t| mine(*t)) {
             let r = Rect::new(x + 12.0, y + top, w - 24.0, 46.0);
             let n = s.requests.first().map_or(0, |r| r.typed.chars().count());
             self.b.framed(r, 14.0, veil(0.06), theme::glow(0x5b9dff, 0.75), 1.2);
@@ -257,19 +311,49 @@ impl App {
             if self.window_focus && self.secret_on(s) {
                 self.b.boxed(Rect::new(r.x + 14.0 + 11.0 * n.min(dots) as f32, r.cy() - 10.0, 2.0, 20.0), 1.0, theme::glow(0x5b9dff, 1.0));
             }
-            let room = l.on.map_or(0.0, |o| o.0) - PAD - 12.0;
+            let room = l.on.map_or(0.0, |o| o.0 + right) - PAD - 12.0;
             let t = self.t.fit(&self.b, self.lang.t(T::secret_safe), room.max(0.0), 14.0, 420);
             self.txt(x + PAD, r.bottom() + 31.0, &t, 14.0, 420, t3());
         }
-        if let Some((bx, top, bw)) = l.more {
+        if let Some((bx, top, bw)) = l.more.filter(|m| mine(m.1)) {
             let word = self.lang.t(T::ask_more);
             self.answer_button(Rect::new(x + bx, y + top, bw, 38.0), word, false, Act::More(id.clone()));
         }
-        if let Some((bx, top, bw)) = l.on {
-            let word = self.on_word(&q);
-            self.answer_button(Rect::new(x + bx, y + top, bw, 38.0), word, true, Act::Onward(id));
+        if let Some((bx, top, bw)) = l.on.filter(|o| mine(o.1)) {
+            let word = self.on_word(q);
+            self.answer_button(Rect::new(x + bx + right, y + top, bw, 38.0), word, true, Act::Onward(id));
         }
-        l.h
+    }
+    /// The question and what it is about.
+    fn ask_words(&mut self, q: &Question, l: &Lay, card: Rect, id: &str) {
+        let (x, y, w) = (card.x, card.y, card.w);
+        for (i, (tx, tw, name, done)) in l.tabs.iter().enumerate() {
+            let act = Act::Turn(id.into(), i);
+            let (here, k) = (q.here == Some(i), if q.here.is_some() { self.warm(&act) } else { 0.0 });
+            let r = Rect::new(x + tx, y + 12.0, *tw, 30.0);
+            if here || k > 0.01 {
+                self.b.boxed(r, 15.0, veil(if here { 0.14 } else { 0.08 * k }));
+            }
+            let c = if here { t1() } else { mix(t3(), t1(), k) };
+            if *done {
+                self.icon(r.x + 18.0, r.cy(), icons::CHECK, 13.0, 2.4, theme::glow(0x7db4ff, 1.0));
+            }
+            self.txt(r.x + 12.0 + if *done { 18.0 } else { 0.0 }, r.cy(), name, 13.5, 600, c);
+            if q.here.is_some() && !here {
+                self.hot(r, act);
+            }
+        }
+        for (i, t) in l.ask.1.iter().enumerate() {
+            self.txt(x + PAD, y + l.ask.0 + LINE * (i as f32 + 0.5), t, 16.0, 600, t1());
+        }
+        self.round(x + w - 28.0, y + l.ask.0 + LINE / 2.0, 34.0, icons::X, 15.0, Act::Dismiss(id.into()));
+        if !l.about.1.is_empty() {
+            let r = Rect::new(x + 12.0, y + l.about.0, w - 24.0, SMALL * l.about.1.len() as f32 + 18.0);
+            self.b.boxed(r, 14.0, veil(0.055));
+            for (i, t) in l.about.1.iter().enumerate() {
+                self.txt(x + PAD, r.y + 9.0 + SMALL * (i as f32 + 0.5), t, 14.0, 420, t2());
+            }
+        }
     }
 
     // ── What waits until the agent has time ──
@@ -602,7 +686,7 @@ impl App {
 
     /// What stands in the empty text field while an agent asks something.
     pub fn ask_hint(&self, s: &Session) -> Option<T> {
-        let q = self.ask_of(Some(s))?;
+        let q = s.asked()?;
         if !s.requests.is_empty() {
             q.free().then_some(T::ask_words)
         } else if q.free() {
@@ -613,6 +697,13 @@ impl App {
             None
         }
     }
+}
+
+/// How high the card may be in a session that is so high: with some of the session still in sight above it, and at most.
+fn ask_room(high: f32, rest: f32) -> (f32, f32) {
+    let some = (high - 230.0).max(120.0);
+    let all = high - HEAD - G - 10.0 - rest;
+    (some.min(all.max(96.0)), some.max(300.0).min(all).max(96.0))
 }
 
 /// A message with the files that go along with it.
@@ -634,4 +725,23 @@ pub enum Said {
     Later,
     /// There is no place for them in this question.
     Not,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_card_never_reaches_into_the_head_of_its_session() {
+        for high in 240..1400 {
+            // From one line in the text field to eight of them.
+            for rest in [56.0, 80.0, 224.0] {
+                let (some, most) = ask_room(high as f32, rest);
+                assert!((96.0..=most).contains(&some), "{high} {rest}: {some} {most}");
+                assert!(most <= 96.0 || most + rest + G + HEAD < high as f32, "{high} {rest}: {most}");
+            }
+        }
+        // In a high session some of the conversation stays in sight, and a low one gives all that it has.
+        assert_eq!((ask_room(876.0, 56.0), ask_room(430.0, 56.0)), ((646.0, 646.0), (200.0, 298.0)));
+    }
 }

@@ -242,6 +242,12 @@ words! {
     q_commit_2: "Commit this with a short, clear message.", "Committe das mit einer kurzen, klaren Nachricht.";
     q_compact: "Free up context", "Kontext freimachen";
     q_compact_2: "/compact", "/compact";
+    feel: "User experience", "User Experience";
+    features: "Features", "Funktionen";
+    toolbar: "Toolbar", "Leiste";
+    tools_how: "Drag the buttons in the bar at the bottom right to sort them. The one for the settings always stays there.", "Zum Sortieren die Buttons in der Leiste unten rechts ziehen. Der für die Einstellungen bleibt immer da.";
+    tool_size: "Window size", "Fenstergröße";
+    tool_new: "New session", "Neue Session";
     looks: "Appearance", "Aussehen";
     general: "General", "Allgemein";
     motion: "Motion", "Animation";

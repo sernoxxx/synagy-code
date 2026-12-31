@@ -10,11 +10,13 @@ use crate::lang::{self, Lang, T};
 use crate::limits::{self, Needs, Order, Plan, Problem, Source, SERVICES};
 use crate::models;
 use crate::sounds::{self, Sound};
-use crate::spring::{self, Rect};
+use crate::spring::{self, Rect, Spring};
 use crate::theme::{self, ground, ink, veil};
+use crate::tools::Tool;
 use crate::update;
 use crate::voice;
 use crate::view::{blue, item, t1, t2, t3, tx, Row, CLEAR, RED};
+use std::hash::{Hash, Hasher};
 use winit::keyboard::{Key, NamedKey};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -24,24 +26,48 @@ pub enum Tab {
     Glass,
     Motion,
     Sounds,
+    Tools,
     Agents,
     Limits,
     Voice,
     Boost,
     Quick,
 }
-const TABS: [(Tab, T, &str); 10] = [
-    (Tab::General, T::general, icons::TUNE),
-    (Tab::Look, T::looks, icons::DROP),
-    (Tab::Glass, T::glass, icons::GLASS),
-    (Tab::Motion, T::motion, icons::WAVE),
-    (Tab::Sounds, T::sounds, icons::SPEAKER),
-    (Tab::Agents, T::agents, icons::TERMINAL),
-    (Tab::Limits, T::limits_tab, icons::GAUGE),
-    (Tab::Voice, T::voice, icons::MIC),
-    (Tab::Boost, T::boost, icons::PEN),
-    (Tab::Quick, T::quick, icons::BOLT),
+/// Sections that belong together stand behind one name in the list, which folds open. Only one of them is open at a time.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Group {
+    Feel,
+    Agents,
+    Features,
+}
+const GROUPS: [(Group, T, &str); 3] = [(Group::Feel, T::feel, icons::POINTER), (Group::Agents, T::agents, icons::ROBOT), (Group::Features, T::features, icons::GRID)];
+/// In the order of the list, those of a group one after the other.
+const TABS: [(Tab, T, &str, Option<Group>); 11] = [
+    (Tab::General, T::general, icons::TUNE, None),
+    (Tab::Look, T::looks, icons::DROP, Some(Group::Feel)),
+    (Tab::Glass, T::glass, icons::GLASS, Some(Group::Feel)),
+    (Tab::Motion, T::motion, icons::WAVE, Some(Group::Feel)),
+    (Tab::Sounds, T::sounds, icons::SPEAKER, Some(Group::Feel)),
+    (Tab::Tools, T::toolbar, icons::BAR, Some(Group::Feel)),
+    (Tab::Agents, T::agents, icons::TERMINAL, Some(Group::Agents)),
+    (Tab::Limits, T::limits_tab, icons::GAUGE, Some(Group::Agents)),
+    (Tab::Voice, T::voice, icons::MIC, Some(Group::Features)),
+    (Tab::Boost, T::boost, icons::PEN, Some(Group::Features)),
+    (Tab::Quick, T::quick, icons::BOLT, Some(Group::Features)),
 ];
+fn group_of(t: Tab) -> Option<Group> {
+    TABS.iter().find(|k| k.0 == t).and_then(|k| k.3)
+}
+/// How tall a section of a group is, compared to one that stands alone, and the size of its name.
+const SUB: f32 = 0.87;
+const SMALL: f32 = 14.0;
+
+/// How tall a line of the list is, so that it finds room with any of the groups open and never jumps.
+fn line_height(room: f32) -> f32 {
+    let of = |g: Group| TABS.iter().filter(|t| t.3 == Some(g)).count();
+    let lines = TABS.iter().filter(|t| t.3.is_none()).count() + GROUPS.len();
+    46f32.min(room / (lines as f32 + SUB * GROUPS.iter().map(|g| of(g.0)).max().unwrap_or(0) as f32))
+}
 
 /// Quick commands to start with: what the button says, and what is sent.
 pub const SUGGESTED: [(T, T); 8] = [
@@ -112,6 +138,8 @@ pub enum Pick {
     /// Whether all of a picture is seen.
     Whole(bool),
     Sound(usize),
+    /// A button of the bar at the bottom right.
+    Tool(Tool),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -184,6 +212,8 @@ pub enum Toggle {
 
 pub struct Form {
     pub tab: Tab,
+    /// The group that is open in the list.
+    pub open: Option<Group>,
     pub page: Option<Page>,
     /// Where the page was opened from, if that was another page.
     pub from: Option<Page>,
@@ -207,7 +237,7 @@ pub struct Form {
 
 impl Form {
     pub fn new() -> Self {
-        Self { tab: Tab::General, page: None, from: None, at: None, edit: Edit::default(), sure: false, inputs: vec![], tracks: vec![], hsv: [0.0; 3], shades: [Rect::default(); 2], hooked: vec![], internal: update::internal() }
+        Self { tab: Tab::General, open: None, page: None, from: None, at: None, edit: Edit::default(), sure: false, inputs: vec![], tracks: vec![], hsv: [0.0; 3], shades: [Rect::default(); 2], hooked: vec![], internal: update::internal() }
     }
 }
 
@@ -469,6 +499,7 @@ impl App {
         match a {
             Act::Tab(t) => {
                 self.form.tab = t;
+                self.form.open = group_of(t).or(self.form.open);
                 self.form.page = None;
                 self.form.from = None;
                 self.card_scroll.snap(0.0);
@@ -480,6 +511,7 @@ impl App {
                     self.form.hooked = ["claude", "codex"].into_iter().filter(|a| boost::by_itself(a)).collect();
                 }
             }
+            Act::Fold(g) => self.form.open = Some(g).filter(|g| self.form.open != Some(*g)),
             Act::Page(p) => {
                 // A colour can be opened from the page of an agent or that of the terminal, and leads back there.
                 self.form.from = if matches!(p, Some(Page::Color(_))) { self.form.page.take() } else { None };
@@ -675,6 +707,7 @@ impl App {
                 }
                 return;
             }
+            Pick::Tool(t) => self.switch_tool(t),
             Pick::Sound(i) => {
                 let (name, .., sound) = sounds::ALL[i];
                 let on = !sounds::on(&self.cfg.sounds, name);
@@ -1090,6 +1123,11 @@ impl App {
                 }
                 v
             }
+            (None, Tab::Tools) => {
+                let mut v = vec![Row::Note(l.t(T::tools_how).into())];
+                v.extend(self.all_tools().into_iter().map(Row::Tool));
+                v
+            }
             (None, Tab::Boost) => self.boost_rows(),
             (None, Tab::Quick) => {
                 let mut v = vec![Row::Note(l.t(if self.cfg.quick.is_empty() { T::quick_none } else { T::quick_how }).into())];
@@ -1282,6 +1320,94 @@ impl App {
 
     // ── Drawing ──
 
+    /// The sections at the left.
+    fn paint_list(&mut self, r: Rect, tight: bool) {
+        let step = line_height(r.h);
+        let mut y = r.y;
+        for (tab, text, icon, group) in TABS {
+            let Some(g) = group else {
+                self.section(Rect::new(r.x, y, r.w, step - 4.0), tab, text, icon, 15.0, tight);
+                y += step;
+                continue;
+            };
+            // The whole group is drawn at its first section.
+            if TABS.iter().find(|t| t.3 == group).is_none_or(|t| t.0 != tab) {
+                continue;
+            }
+            let l: Vec<_> = TABS.iter().filter(|t| t.3 == group).collect();
+            let k = self.unfolded(g);
+            let one = step * SUB;
+            let more = k * (one * l.len() as f32 + 2.0);
+            let body = Rect::new(r.x, y, r.w, step - 4.0 + more);
+            self.b.boxed(body, 14.0, veil(0.045 * k));
+            self.group(Rect { h: step - 4.0, ..body }, g, k, tight);
+            if k > 0.01 {
+                let alpha = self.b.alpha;
+                self.b.clip = Rect { y: y + step - 4.0, h: more, ..body };
+                self.b.alpha = alpha * k;
+                for (i, t) in l.iter().enumerate() {
+                    // They come out from below the name.
+                    let at = y + step - 2.0 + one * (i as f32 - 1.0 + k);
+                    self.section(Rect::new(r.x + 4.0, at, r.w - 8.0, one - 2.0), t.0, t.1, t.2, SMALL, tight);
+                }
+                self.b.free(self.w, self.h);
+                self.b.alpha = alpha;
+            }
+            y += step + more;
+        }
+    }
+
+    /// How far a group is open, on its way there.
+    fn unfolded(&mut self, g: Group) -> f32 {
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        format!("group{g:?}").hash(&mut hs);
+        let to = (self.form.open == Some(g)) as u8 as f32;
+        let s = self.slide.entry(hs.finish()).or_insert((Spring::unit(to, 320.0, 1.0), Spring::unit(0.0, 1.0, 1.0)));
+        if s.0.t != to {
+            s.0.t = to;
+            self.awake = true;
+        }
+        s.0.x.clamp(0.0, 1.0)
+    }
+
+    /// The name of a group. While it is closed, it shows that the open section is one of its own.
+    fn group(&mut self, q: Rect, g: Group, open: f32, tight: bool) {
+        let Some(&(_, text, icon)) = GROUPS.iter().find(|k| k.0 == g) else { return };
+        let act = Act::Fold(g);
+        let own = if group_of(self.form.tab) == Some(g) { 1.0 - open } else { 0.0 };
+        let k = self.warm(&act);
+        self.b.boxed(q, 14.0, veil(0.1 * own + 0.06 * k * (1.0 - own)));
+        let c = mix(mix(t3(), t1(), k), t1(), own);
+        let arrow = icons::TURN[(open * (icons::TURN.len() - 1) as f32).round() as usize];
+        if tight {
+            self.icon(q.x + 18.0, q.cy(), icon, 18.0, 1.9, c);
+            self.icon(q.right() - 9.0, q.cy(), arrow, 10.0, 2.4, c);
+        } else {
+            self.icon(q.x + 23.0, q.cy(), icon, 18.0, 1.9, c);
+            let text = self.t.fit(&self.b, self.lang.t(text), q.w - 80.0, 15.0, 420);
+            self.txt(q.x + 46.0, q.cy(), &text, 15.0, 420, c);
+            self.icon(q.right() - 18.0, q.cy(), arrow, 13.0, 2.2, c);
+        }
+        self.hot(q, act);
+    }
+
+    /// One section, smaller if it belongs to a group.
+    fn section(&mut self, q: Rect, tab: Tab, text: T, icon: &'static str, size: f32, tight: bool) {
+        let act = Act::Tab(tab);
+        let on = self.form.tab == tab;
+        let sub = size < 15.0;
+        let k = self.warm(&act);
+        self.b.boxed(q, if sub { 10.0 } else { 14.0 }, veil(if on { 0.1 } else { 0.06 * k }));
+        let c = if on { t1() } else { mix(t3(), t1(), k) };
+        let x = q.x + if !sub { 23.0 } else if tight { 19.0 } else { 29.0 };
+        self.icon(x, q.cy(), icon, if sub { 16.0 } else { 18.0 }, 1.9, c);
+        if !tight {
+            let text = self.t.fit(&self.b, self.lang.t(text), q.right() - x - 35.0, size, 420);
+            self.txt(x + 23.0, q.cy(), &text, size, 420, c);
+        }
+        self.hot(q, act);
+    }
+
     pub fn paint_settings(&mut self) {
         let r = Rect::new(0.0, 0.0, (self.w - 2.0 * G).min(800.0), (self.h - 2.0 * G).min(620.0));
         let r = Rect { x: ((self.w - r.w) / 2.0).round(), y: ((self.h - r.h) / 2.0).round(), ..r };
@@ -1296,24 +1422,11 @@ impl App {
         self.body(body, 24.0, 0.36, ground(0x0f1016, 1.0), 0.11);
         self.hot(r, Act::Nothing);
 
-        // As wide as the longest name of a tab, which differs from language to language.
-        let wide = |s: &mut Self| TABS.iter().map(|t| s.t.width(&s.b, s.lang.t(t.1), 15.0, 420)).fold(0.0, f32::max);
-        let nav = if tight { 60.0 } else { (wide(self) + 74.0).clamp(196.0, 250.0) };
-        let step = 46f32.min((r.h - 28.0 - 24.0) / TABS.len() as f32);
-        for (i, (tab, text, icon)) in TABS.into_iter().enumerate() {
-            let act = Act::Tab(tab);
-            let on = self.form.tab == tab;
-            let k = self.warm(&act);
-            let q = Rect::new(r.x + 10.0, r.y + 14.0 + step * i as f32, nav - 14.0, step - 4.0);
-            self.b.boxed(q, 14.0, veil(if on { 0.1 } else { 0.06 * k }));
-            let c = if on { t1() } else { mix(t3(), t1(), k) };
-            self.icon(q.x + 23.0, q.cy(), icon, 18.0, 1.9, c);
-            if !tight {
-                let text = self.t.fit(&self.b, self.lang.t(text), q.right() - q.x - 58.0, 15.0, 420);
-                self.txt(q.x + 46.0, q.cy(), &text, 15.0, 420, c);
-            }
-            self.hot(q, act);
-        }
+        // As wide as the longest name, which differs from language to language. A group also has its arrow.
+        let names = TABS.iter().map(|t| (t.1, if t.3.is_some() { SMALL } else { 15.0 }, if t.3.is_some() { 8.0 } else { 0.0 })).chain(GROUPS.iter().map(|g| (g.1, 15.0, 22.0)));
+        let wide = names.map(|(t, size, more)| self.t.width(&self.b, self.lang.t(t), size, 420) + more).fold(0.0, f32::max);
+        let nav = if tight { 60.0 } else { (wide + 74.0).clamp(196.0, 250.0) };
+        self.paint_list(Rect::new(r.x + 10.0, r.y + 14.0, nav - 14.0, r.h - 28.0 - 24.0), tight);
         // The version, small below the list. A click shows what is new in it.
         let (v, size) = (format!("Vers. {}", update::MINE), if tight { 10.0 } else { 12.0 });
         let x = if tight { r.x + 3.0 + (nav - self.t.width(&self.b, &v, size, 420)) / 2.0 } else { r.x + 24.0 };
@@ -1388,6 +1501,15 @@ impl App {
         let left = r.x + 14.0;
         let right = r.right() - 14.0;
         match row {
+            Row::Tool(t) => {
+                let act = Act::Choose(Pick::Tool(t));
+                let on = self.tool_on(t);
+                self.icon(left + 9.0, r.cy(), t.icon(), 18.0, 1.9, if on { t1() } else { t3() });
+                let text = self.lang.t(t.name());
+                self.short(left + 32.0, r.cy(), text, r.right() - 104.0 - left, 15.0, 420, tx());
+                self.knob(r, on, &act);
+                self.hot(r, act);
+            }
             Row::Slider { text, s } => {
                 let named = self.short(left, r.cy(), &text, r.w * 0.4, 15.0, 420, tx());
                 let (v, label) = self.slide_value(s);
@@ -1600,5 +1722,22 @@ mod tests {
         assert_eq!((speed_at(0.0), speed_at(0.5), speed_at(1.0)), (0.5, 1.0, 2.0));
         assert_eq!((pace_at(0.0), pace_at(0.5), pace_at(1.0)), (0.25, 1.0, 4.0));
         assert_eq!((step(0.52, 0.05) * 100.0).round(), 50.0);
+    }
+
+    #[test]
+    fn the_list_finds_room_with_any_group_open() {
+        for (g, ..) in GROUPS {
+            let l: Vec<usize> = (0..TABS.len()).filter(|i| TABS[*i].3 == Some(g)).collect();
+            assert!(l.len() > 1 && l[l.len() - 1] - l[0] == l.len() - 1, "{g:?} is torn apart");
+        }
+        for room in [270.0, 400.0, 568.0] {
+            let step = line_height(room);
+            let alone = TABS.iter().filter(|t| t.3.is_none()).count() + GROUPS.len();
+            for (g, ..) in GROUPS {
+                let own = TABS.iter().filter(|t| t.3 == Some(g)).count() as f32;
+                assert!(step * (alone as f32 + SUB * own) <= room + 0.01, "{g:?} in {room}");
+            }
+        }
+        assert_eq!(line_height(568.0), 46.0);
     }
 }

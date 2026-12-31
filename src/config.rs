@@ -141,6 +141,15 @@ impl Default for Wall {
     }
 }
 
+/// The buttons at the bottom right, by the names in tools.rs.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Toolbar {
+    /// From left to right. One that is not in here stands where it was designed.
+    pub order: Vec<String>,
+    pub hidden: Vec<String>,
+}
+
 /// Which sounds there are, and how loud, 0 to 1. Only those are on that say something one would miss.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -308,6 +317,7 @@ pub struct Config {
     pub motion: Motion,
     pub glass: Glass,
     pub field: TextField,
+    pub toolbar: Toolbar,
     pub sounds: Sounds,
     pub boost: Boost,
     pub notify: Notify,
@@ -342,6 +352,7 @@ impl Default for Config {
             motion: Motion::default(),
             glass: Glass::default(),
             field: TextField::default(),
+            toolbar: Toolbar::default(),
             sounds: Sounds::default(),
             boost: Boost::default(),
             notify: Notify::default(),

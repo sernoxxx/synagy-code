@@ -15,6 +15,7 @@ use crate::spring::{Rect, Spring};
 use crate::term::{self, Screen};
 use crate::theme::{self, ground, ink, on_accent, veil, Tint};
 use crate::tiny;
+use crate::tools::{Fit, Tool};
 use crate::voice::{self, Voice};
 use crate::web;
 use crate::os;
@@ -54,6 +55,8 @@ pub enum Row {
     Note(String),
     Item { icon: Option<&'static str>, logo: Option<&'static str>, text: String, sub: String, right: String, tick: bool, act: Act },
     Switch { logo: Option<&'static str>, text: String, on: bool, act: Act },
+    /// A button of the bar at the bottom right, and whether it is shown.
+    Tool(Tool),
     Choice { text: String, options: Vec<(String, Act, bool)> },
     Service(crate::limits::Limit),
     /// A command that runs, and since when.
@@ -172,6 +175,7 @@ impl App {
         }
         self.numbers = self.sessions.iter().filter(|s| !s.gone).map(|s| s.id().to_string()).collect();
         self.place_model();
+        self.settle_field();
         let mut ss = std::mem::take(&mut self.sessions);
         for s in ss.iter_mut().filter(|s| s.m.x < 0.5) {
             self.pane(s);
@@ -218,7 +222,11 @@ impl App {
             self.txt(r.x + 18.0, r.cy(), &n, 15.0, 600, t1());
         }
         let (x, y) = self.mouse;
-        let h = if matches!(self.drag, Drag::None | Drag::Press { .. }) { self.hit(x, y) } else { None };
+        let h = match self.drag {
+            Drag::None | Drag::Press { .. } => self.hit(x, y),
+            Drag::Tool { t, .. } => Some(t.act()),
+            _ => None,
+        };
         if h != self.hover {
             self.hover = h;
             self.peek = true;
@@ -408,6 +416,7 @@ impl App {
         let mut foot = 18.0;
         if m > 0.5 || (s.role == Role::Big && !mine) {
             foot = self.answers(s, r, if m > 0.5 { 14.0 } else { self.pad(&r) }, o);
+            s.below = foot;
         }
         let shown = s.runs_o.x.clamp(0.0, 1.0);
         let line = m > 0.5 && r.h >= 110.0;
@@ -673,37 +682,67 @@ impl App {
         let mut list = q.list.iter().map(|c| (c.n, c.text.clone())).collect::<Vec<_>>();
         // The terminal does not show what a program asks, so it stands here. Without room for all of it there are no
         // buttons, and a click opens the session.
-        let mut words = vec![];
-        if !s.requests.is_empty() {
-            let max = (((r.h - 90.0) / 21.0).max(1.0) as usize).min(8);
+        let asks = !s.requests.is_empty();
+        let mut words: Vec<(String, bool)> = vec![];
+        // Nothing of it may reach into the head.
+        let room = r.h - HEAD - 2.0;
+        if asks {
             for (t, first) in std::iter::once((&self.ask_title(q), true)).chain(q.about.iter().map(|a| (a, false))) {
                 words.extend(self.t.wrap(&self.b, t, r.w - 2.0 * pad, 14.0, if first { 600 } else { 420 }).into_iter().map(|l| (l, first)));
             }
-            if words.len() * 21 + 64 > r.h as usize || words.len() > max {
+            let lines = |used: f32| (((room - used) / 21.0).max(0.0) as usize).min(8);
+            let mut max = lines(if list.is_empty() { 0.0 } else { 46.0 });
+            if words.len() > max {
+                list.clear();
+                max = lines(0.0);
+            }
+            if words.len() > max {
                 words.truncate(max);
                 if let Some(l) = words.last_mut() {
-                    l.0 += " …";
+                    l.0 = self.t.fit(&self.b, &format!("{} …", l.0), r.w - 2.0 * pad, 14.0, if l.1 { 600 } else { 420 });
                 }
-                list.clear();
             }
+        } else if room < 38.0 {
+            list.clear();
         }
         if list.is_empty() && words.is_empty() {
             return 18.0;
         }
-        let max = ((r.h - 90.0 - 21.0 * words.len() as f32) / 46.0).max(1.0) as usize;
+        // Without words the terminal shows the question, so some of it stays in sight.
+        let max = ((room - if asks { 21.0 * words.len() as f32 } else { 34.0 }) / 46.0).max(1.0) as usize;
         let flow = self.flow(&list, r.w - 2.0 * pad);
         let rows = flow.last().map_or(0, |f| f.1 as usize + 1).min(max);
         let h = (rows as f32 * 46.0 - 8.0).max(0.0);
         let top = r.bottom() - h - 14.0;
+        // Answers without room are counted. Nobody shall think that the ones in sight are all.
+        let mut shown: Vec<_> = flow.into_iter().filter(|f| (f.1 as usize) < rows).collect();
+        let mut rest = None;
+        while shown.len() < list.len() {
+            let more = format!("+{}", list.len() - shown.len());
+            let (mw, room) = (self.t.width(&self.b, &more, 15.0, 600) + 32.0, r.w - 2.0 * pad);
+            let last = shown.len().wrapping_sub(1);
+            let Some((x, row, w, text)) = shown.last_mut() else { break };
+            if *x + *w + 8.0 + mw > room && *x > 0.0 {
+                shown.pop();
+                continue;
+            }
+            if *x + *w + 8.0 + mw > room {
+                *w = room - 8.0 - mw;
+                *text = self.t.fit(&self.b, &list[last].1, room - 40.0 - mw, 15.0, 600);
+            }
+            rest = Some((*x + *w + 8.0, *row, mw, more));
+            break;
+        }
         self.b.alpha = o;
         let over = if words.is_empty() { 0.0 } else { 21.0 * words.len() as f32 + 8.0 };
         for (i, (l, first)) in words.iter().enumerate() {
             self.txt(r.x + pad, top - over + 10.0 + 21.0 * i as f32, l, 14.0, if *first { 600 } else { 420 }, if *first { t1() } else { t2() });
         }
-        for (i, (x, row, w, text)) in flow.into_iter().enumerate() {
-            if (row as usize) < rows {
-                self.answer_button(Rect::new(r.x + pad + x, top + row * 46.0, w, 38.0), &text, i == 0, Act::Answer(s.id().into(), list[i].0));
-            }
+        for (i, (x, row, w, text)) in shown.into_iter().enumerate() {
+            self.answer_button(Rect::new(r.x + pad + x, top + row * 46.0, w, 38.0), &text, i == 0, Act::Answer(s.id().into(), list[i].0));
+        }
+        if let Some((x, row, w, text)) = rest {
+            self.answer_button(Rect::new(r.x + pad + x, top + row * 46.0, w, 38.0), &text, false, Act::Small(s.id().into()));
         }
         h + over + 26.0
     }
@@ -1258,7 +1297,7 @@ impl App {
 
     fn marks_row(&mut self) {
         let ss = std::mem::take(&mut self.sessions);
-        let step = 46f32.min((self.w - 140.0 - self.zoom_room()) / ss.len().max(1) as f32);
+        let step = 46f32.min((self.w - self.tools.goal().w - 42.0) / ss.len().max(1) as f32);
         for (i, s) in ss.iter().enumerate() {
             let (x, act) = (G + 22.0 + i as f32 * step, Act::Mark(s.id().into()));
             let on = self.focus.as_deref() == Some(s.id());
@@ -1271,13 +1310,21 @@ impl App {
         self.sessions = ss;
     }
 
-    /// The button for a new version, and how much room it takes. It fills up while that is made ready.
-    fn update_button(&mut self, right: f32, cy: f32, tight: bool) -> f32 {
-        if self.news_o.x < 0.01 {
-            return 0.0;
-        }
+    /// How wide the button for a new version is. A narrow bar only has room for its picture.
+    fn update_width(&mut self) -> f32 {
         let words = [T::update, T::updating].map(|t| self.lang.t(t));
-        let w = if tight { 38.0 } else { words.iter().map(|t| self.t.width(&self.b, t, 14.0, 600)).fold(0.0, f32::max) + 28.0 };
+        if self.tight() { 38.0 } else { words.iter().map(|t| self.t.width(&self.b, t, 14.0, 600)).fold(0.0, f32::max) + 28.0 }
+    }
+    /// The room it takes, `there` is how far it is there at all.
+    pub fn update_room(&mut self, there: f32) -> f32 {
+        if there < 0.01 { 0.0 } else { (self.update_width() + 10.0) * there }
+    }
+    /// The button for a new version. It fills up while that is made ready.
+    fn update_button(&mut self, right: f32, cy: f32) {
+        if self.news_o.x < 0.01 {
+            return;
+        }
+        let w = self.update_width();
         let r = Rect::new(right - w, cy - 19.0, w, 38.0);
         let k = self.warm(&Act::Update);
         self.b.alpha = self.news_o.x;
@@ -1287,10 +1334,10 @@ impl App {
         self.b.boxed(r, 19.0, mix(blue(), theme::glow(0x3d86ff, 1.0), k));
         self.b.free(self.w, self.h);
         let ink = mix(t1(), on_accent(), part);
-        if tight { self.icon(r.cx(), cy, icons::UPDATE, 17.0, 2.0, ink) } else { self.mid(r.cx(), cy, words[self.built.is_some() as usize], 14.0, 600, ink) }
+        let word = self.lang.t(if self.built.is_some() { T::updating } else { T::update });
+        if self.tight() { self.icon(r.cx(), cy, icons::UPDATE, 17.0, 2.0, ink) } else { self.mid(r.cx(), cy, word, 14.0, 600, ink) }
         self.b.alpha = 1.0;
         self.hot(r, Act::Update);
-        w + 10.0
     }
 
     fn toolbar(&mut self) {
@@ -1306,27 +1353,22 @@ impl App {
         }
         self.b.boxed(r, round, veil(0.042 * plain));
         self.plate(r, round, self.wall_cover(0.22 + tint).max(0.22 + tint) - tint, 0.0);
+        // A right click works everywhere on it.
+        self.hot(r, Act::Nothing);
         self.round(r.right() - 28.0, r.cy(), 44.0, icons::TUNE, 19.0, Act::Settings);
-        self.round(r.right() - 72.0, r.cy(), 44.0, icons::PLUS, 19.0, Act::New);
-        if self.bare {
-            self.round(r.right() - 116.0, r.cy(), 44.0, if self.zoomed { icons::SMALLER } else { icons::LARGER }, 19.0, Act::Zoom);
-        }
-        let tight = r.w < 480.0;
-        let taken = 104.0 + self.zoom_room() + self.update_button(r.right() - 98.0 - self.zoom_room(), r.cy(), tight) * self.news_o.x;
-        if self.narrow() {
-            return;
-        }
+        let left = self.paint_tools(r);
+        self.update_button(left - 4.0, r.cy());
+    }
+
+    /// Lays out the limits first, so that the hover body fits them. `room` is what the other buttons leave.
+    pub fn limits_fit(&mut self, room: f32) -> Option<Fit> {
+        let tight = self.tight();
         let mut l: Vec<_> = self.limits.iter().filter(|l| self.shown(&l.name)).cloned().collect();
         if l.is_empty() {
-            return;
+            return None;
         }
-        let k = self.warm(&Act::Limits);
-        let mut x = r.x + 16.0;
-        let start = r.x + 6.0;
-        // Lay out first, so that the hover body fits its content.
         let mut widths = |tight: bool| -> Vec<f32> { l.iter().map(|q| if q.money.is_some() { 23.0 + self.t.width(&self.b, q.money.as_deref().unwrap_or(""), 14.0, 600) } else if tight { 26.0 } else { 34.0 + self.t.width(&self.b, &format!("{} %", q.tightest()), 14.0, 600) }).collect() };
         let whole = |ws: &[f32]| ws.iter().sum::<f32>() + 18.0 * (ws.len() - 1) as f32 + 22.0;
-        let room = r.w - taken;
         // Rings alone if there is no room for the numbers, and nothing that is cut in half.
         let mut ws = widths(tight);
         let tight = tight || whole(&ws) > room;
@@ -1337,10 +1379,17 @@ impl App {
             ws.pop();
             l.pop();
         }
-        let whole = whole(&ws).min(room);
-        self.b.boxed(Rect::new(start, r.cy() - 22.0, whole, 44.0), 22.0, veil(0.06 * k));
-        self.b.clip = Rect::new(start, r.y, whole, r.h);
-        for (q, w) in l.iter().zip(&ws) {
+        let w = whole(&ws).min(room).max(0.0);
+        Some(Fit { list: l, ws, tight, w })
+    }
+
+    pub fn limits_button(&mut self, r: Rect, fit: &Fit) {
+        let k = self.warm(&Act::Limits);
+        let mut x = r.x + 10.0;
+        let body = Rect::new(r.x, r.cy() - 22.0, fit.w, 44.0);
+        self.b.boxed(body, 22.0, veil(0.06 * k));
+        self.b.clip = Rect::new(r.x, r.y, fit.w, r.h).cut(&self.tools.now());
+        for (q, w) in fit.list.iter().zip(&fit.ws) {
             let full = q.tightest() >= 80;
             let ink = mix(t2(), t1(), k);
             if let Some(m) = &q.money {
@@ -1354,14 +1403,30 @@ impl App {
                     Some(p) => self.icon(x + 13.0, r.cy(), p, 12.0, 0.0, ink),
                     None => self.mid(x + 13.0, r.cy(), &q.name.chars().take(1).collect::<String>(), 12.0, 700, ink),
                 }
-                if !tight {
+                if !fit.tight {
                     self.txt(x + 34.0, r.cy(), &format!("{} %", q.tightest()), 14.0, 600, if full { warning() } else { ink });
                 }
             }
             x += w + 18.0;
         }
-        self.hot(Rect::new(start, r.cy() - 22.0, whole, 44.0), Act::Limits);
+        self.hot(body, Act::Limits);
         self.b.free(self.w, self.h);
+    }
+
+    /// The switch at the right end of a row. It slides when it changes.
+    pub fn knob(&mut self, r: Rect, on: bool, act: &Act) {
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        format!("switch{act:?}").hash(&mut hs);
+        let s = self.slide.entry(hs.finish()).or_insert((Spring::unit(on as u8 as f32, 380.0, 0.75), Spring::unit(0.0, 1.0, 1.0)));
+        if s.0.t != on as u8 as f32 {
+            s.0.t = on as u8 as f32;
+            self.awake = true;
+        }
+        let k = s.0.x;
+        let b = Rect::new(r.right() - 60.0, r.cy() - 14.0, 46.0, 28.0);
+        self.b.halo(b, 14.0, 8.0, theme::glow(0x1e68ff, 0.6 * k.clamp(0.0, 1.0) * self.cfg.glow), -1.0, 0.0);
+        self.b.framed(b, 14.0, mix(veil(0.14), blue(), k), theme::glow(0x7db4ff, k.clamp(0.0, 1.0)), 1.0);
+        self.b.boxed(Rect::new(b.x + 3.0 + 18.0 * k, b.y + 3.0, 22.0, 22.0), 11.0, mix(t1(), on_accent(), k.clamp(0.0, 1.0)));
     }
 
     pub fn card_rows(&mut self, c: &Card) -> Vec<Row> {
@@ -1679,18 +1744,7 @@ impl App {
                     x += 28.0;
                 }
                 self.short(x, r.cy(), &text, r.right() - 72.0 - x, 15.0, 420, tx());
-                let mut hs = std::collections::hash_map::DefaultHasher::new();
-                format!("switch{act:?}").hash(&mut hs);
-                let s = self.slide.entry(hs.finish()).or_insert((Spring::unit(on as u8 as f32, 380.0, 0.75), Spring::unit(0.0, 1.0, 1.0)));
-                if s.0.t != on as u8 as f32 {
-                    s.0.t = on as u8 as f32;
-                    self.awake = true;
-                }
-                let k = s.0.x;
-                let b = Rect::new(r.right() - 60.0, r.cy() - 14.0, 46.0, 28.0);
-                self.b.halo(b, 14.0, 8.0, theme::glow(0x1e68ff, 0.6 * k.clamp(0.0, 1.0) * self.cfg.glow), -1.0, 0.0);
-                self.b.framed(b, 14.0, mix(veil(0.14), blue(), k), theme::glow(0x7db4ff, k.clamp(0.0, 1.0)), 1.0);
-                self.b.boxed(Rect::new(b.x + 3.0 + 18.0 * k, b.y + 3.0, 22.0, 22.0), 11.0, mix(t1(), on_accent(), k.clamp(0.0, 1.0)));
+                self.knob(r, on, &act);
                 self.hot(r, act);
             }
             Row::Choice { text, options } => {
@@ -1849,7 +1903,7 @@ impl App {
     pub fn pointer(&self) -> winit::window::CursorIcon {
         use winit::window::CursorIcon as C;
         match (&self.drag, &self.hover) {
-            (Drag::Pane { .. } | Drag::Shot { .. } | Drag::Quick { .. }, _) => C::Grabbing,
+            (Drag::Pane { .. } | Drag::Shot { .. } | Drag::Quick { .. } | Drag::Tool { .. }, _) => C::Grabbing,
             (Drag::Side { .. }, _) | (_, Some(Act::Side)) => C::ColResize,
             (Drag::Shade(_), _) | (_, Some(Act::Shade(_))) => C::Crosshair,
             (Drag::Divider { d, .. }, _) => if d.across { C::ColResize } else { C::RowResize },

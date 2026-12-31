@@ -2,6 +2,12 @@
 
 # Changelog
 
+## 0.5.8
+
+- What an agent or a program asks always stands above the text field now, never on top of it. A question that is too long for its session can be scrolled, and the buttons for the answers stay in sight. In a small card `+2` says that there are more answers.
+- The settings are easier to look through. What belongs together stands behind one name that opens with a click: User experience, Agents and Features.
+- You can arrange the bar at the bottom right now. Drag its buttons to sort them. A right click on it opens the settings, where you hide what you do not need.
+
 ## 0.5.7
 
 - Ultracode can be turned on and off below the effort of Claude Code. In Codex the same place has Fast and Persistent, for the models that offer them. What is on stands beside the model in the text field.
