@@ -82,6 +82,8 @@ pub struct Session {
     pub form: bool,
     /// Whether our card shows all of it, so that the terminal can end above it.
     pub card: bool,
+    /// The room for its answers at its lower end, while the text field is somewhere else.
+    pub below: f32,
     /// The question that was just answered, and when. It may stand there a moment longer.
     pub answered: Option<(Question, f64)>,
     /// What the agent hears after a no, once it listens again, and since when that waits.
@@ -213,6 +215,7 @@ impl Session {
             requests: vec![],
             form: false,
             card: false,
+            below: 18.0,
             answered: None,
             then: None,
             queue: None,

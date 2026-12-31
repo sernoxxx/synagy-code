@@ -308,6 +308,10 @@ fn tabs(s: &Screen, r: usize, l: &Line) -> Option<(Vec<(String, bool)>, Option<u
         looks.push(paint(&row[(from..to).find(|&i| row[i].c.is_alphanumeric()).unwrap_or(from)]));
         out.push((name.to_string(), done));
     }
+    // Claude Code has a tick at the one that sends from the beginning. Here it would say that they are sent.
+    if let Some(l) = out.last_mut() {
+        l.1 = false;
+    }
     // The one with a ground of its own is open, or else the one that looks different.
     let ground = row[l.at.saturating_sub(1)].bg;
     let raised = |x: &(u32, u32, u8)| x.1 != ground || x.2 & INVERSE != 0;
@@ -699,6 +703,7 @@ mod tests {
         let tabs = "←  ☒ Database  \x1b[7m ☐ Extras \x1b[0m  ✔ Submit  →";
         let q = read(60, &format!("{RULE}\n{tabs}\n\nWhat else shall I add?\n\n❯ 1. [ ] Tests\n         Write tests for it\n  2. [✔] Docs\n  3. [ ] Type something else\n     Next\n\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel"));
         assert_eq!((q.here, q.tabs.len(), q.tabs[0].clone()), (Some(1), 3, ("Database".into(), true)));
+        assert_eq!(q.tabs[2], ("Submit".into(), false), "nothing is sent yet");
         assert_eq!((q.list[0].note.as_str(), q.list[0].ticked, q.list[1].ticked), ("Write tests for it", Some(false), Some(true)));
         assert!(q.list[2].own && q.many());
         assert_eq!((q.on(), q.turn(2)), (vec![Named("tab")], vec![Named("tab")]));

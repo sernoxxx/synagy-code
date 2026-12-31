@@ -67,6 +67,10 @@ light = 0.0            # how much of the light behind the glass lies over it
 frame = false          # true gives it a frame of its own, above the session
 fade = 1.0             # without a frame: how clearly it stands apart, 0 to 2
 
+[toolbar]              # the bar at the bottom right, see below
+order = []             # from left to right: "limits", "size", "new"
+hidden = []            # the same names
+
 [motion]
 speed = 1.4            # 0.5 to 2
 strength = 0.25        # 0 nothing moves, 2 twice as much
@@ -114,6 +118,12 @@ English, Deutsch, Español, Français, Italiano, Português (Brasil), Nederlands
 The letters come from the fonts of the computer. If it has none for a language, the window stays in English and says so. Found a wrong word? The texts are in [assets/lang](../assets/lang), one file per language.
 
 The settings window also has pages for [your own agents](agents.md), [voice input](speaking.md), [Prompt Boost](prompt-boost.md) and [limits](limits.md).
+
+## The bar at the bottom right
+
+Drag its buttons to sort them. What stands left of the limits goes to the left end, the rest to the right one. A right click on the bar opens its page in the settings, where each button can be hidden. The one for the settings always stays at the right end.
+
+Hidden buttons still have their [keys](keys.md), such as `Alt` `N` for a new session.
 
 ## Sounds
 

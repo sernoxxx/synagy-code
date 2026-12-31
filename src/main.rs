@@ -45,6 +45,7 @@ mod term;
 mod text;
 mod theme;
 mod tiny;
+mod tools;
 mod tree;
 mod update;
 mod view;

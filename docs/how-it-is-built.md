@@ -15,6 +15,7 @@
 | `src/wrap.rs` | breaks what a terminal keeps at its words again when it gets another width, and drops what an agent then writes a second time |
 | `src/app.rs` | sessions, places, mouse and keys |
 | `src/view.rs`, `src/light.rs` | drawing and light |
+| `src/tools.rs` | the bar at the bottom right: its buttons, their order, and dragging them |
 | `src/links.rs` | finds links in a terminal, also those broken over several lines, and opens them |
 | `src/walls.rs` | the pictures behind the sessions |
 | `src/models.rs` | what models and efforts an agent has, which one it uses, and how to change it |

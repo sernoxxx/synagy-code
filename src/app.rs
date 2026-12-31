@@ -1,6 +1,6 @@
 //! The window's state: which session is where, what the mouse and keys do. Drawing lives in view.rs.
 
-use crate::asking::Said;
+use crate::asking::{AskCard, Said};
 use crate::boost;
 use crate::check::{Check, Do};
 use crate::config::{self, Config, Quick};
@@ -21,13 +21,14 @@ use crate::parts::{Bar, Part};
 use crate::pictures;
 use crate::runs;
 use crate::session::{without_notes, Boosted, Given, Role, Session, Shot};
-use crate::settings::{Field, Form, Hue, Page, Pick, Slide, Tab, Toggle};
+use crate::settings::{Field, Form, Group, Hue, Page, Pick, Slide, Tab, Toggle};
 use crate::sounds::{Player, Sound};
 use crate::speech::{self, Post, Speech};
 use crate::spring::{Rect, RectSpring, Spring};
 use crate::term::{self, Screen};
 use crate::text::{self, Text};
 use crate::theme::Tint;
+use crate::tools::{Slot, Tool};
 use crate::tree::{self, Divider, Node, Side};
 use crate::update::{self, News};
 use crate::tiny;
@@ -159,6 +160,8 @@ pub enum Act {
     Missing,
     Settings,
     Tab(Tab),
+    /// Opens a group in the list of the settings, or closes it.
+    Fold(Group),
     Page(Option<Page>),
     /// A colour, or the standard one.
     Paint(Hue, Option<u32>),
@@ -283,6 +286,8 @@ pub enum Drag {
     Shot { path: PathBuf },
     /// The button of a quick command, and how far left of the mouse it begins.
     Quick { i: usize, by: f32 },
+    /// The same for one of the bar at the bottom right.
+    Tool { t: Tool, by: f32 },
 }
 
 pub struct Ghost {
@@ -399,8 +404,16 @@ pub struct App {
     share: Option<f32>,
     pub dividers: Vec<Divider>,
     pub tools: RectSpring,
+    /// How its buttons move, and which ones stood there last.
+    pub slots: HashMap<Tool, Slot>,
+    pub tools_were: Vec<Tool>,
     pub field: RectSpring,
     pub field_h: f32,
+    /// How much of that is for the lines, and for what stands above them.
+    lines_h: f32,
+    above_h: f32,
+    /// What the agent in focus asks, as it stands above them.
+    pub ask_card: AskCard,
     /// The quick commands that find room in the text field: x, width, text.
     pub pills: Vec<(f32, f32, String)>,
     pub pill_x: Vec<Spring>,
@@ -574,8 +587,13 @@ impl App {
             share: None,
             dividers: vec![],
             tools: RectSpring::new(Rect::default(), 200.0, 0.95),
+            slots: HashMap::new(),
+            tools_were: vec![],
             field: RectSpring::new(Rect::default(), 260.0, 0.95),
             field_h: 56.0,
+            lines_h: 56.0,
+            above_h: 0.0,
+            ask_card: AskCard::default(),
             pills: vec![],
             pill_x: vec![],
             edit: Edit::default(),
@@ -716,10 +734,6 @@ impl App {
     }
     pub fn narrow(&self) -> bool {
         self.w < 760.0
-    }
-    /// The room for the button that changes the size of the window.
-    pub fn zoom_room(&self) -> f32 {
-        if self.bare { 44.0 } else { 0.0 }
     }
 
     fn state_file(&self) -> PathBuf {
@@ -1268,8 +1282,8 @@ impl App {
                 place.insert(id.clone(), (r, Role::Small));
             }
         }
-        let wide = self.zoom_room() + if self.news.is_some() || self.built.is_some() { 142.0 } else { 98.0 };
-        let t = if narrow { Rect::new(w - G - wide, G, wide, 54.0) } else { Rect::new(w - G - self.side, h - G - 56.0, self.side, 56.0) };
+        let wide = self.tools_width();
+        let t = if narrow { Rect::new(w - G - wide, G, wide, 54.0) } else { Rect::new(w - G - wide, h - G - 56.0, wide, 56.0) };
         if snap { self.tools.snap(t) } else { self.tools.to(t) }
 
         let dragged = match &self.drag {
@@ -1348,9 +1362,9 @@ impl App {
         }
         let Some((r, o)) = self.focused().map(|s| (s.r.goal(), s.field_o.x)) else { return };
         let side = if self.cfg.field.frame { G } else { self.inset(&r) };
-        if self.field.w.t != r.w - 2.0 * side {
-            // The lines have to fit the new width.
-            self.field.w.t = r.w - 2.0 * side;
+        let wide = r.w - 2.0 * side;
+        // The lines have to fit the width, and the answers the height of the session, which it may only have since now.
+        if std::mem::replace(&mut self.field.w.t, wide) != wide || self.above() != self.above_h {
             self.fold();
         }
         let f = Rect::new(r.x + side, r.bottom() - G - self.field_h, r.w - 2.0 * side, self.field_h);
@@ -1459,16 +1473,9 @@ impl App {
         let show = out.len().min(8);
         self.first_line = self.first_line.min(out.len() - show).max((row + 1).saturating_sub(show)).min(row);
         self.lines = out;
-        let mut h = 32.0 + 24.0 * show as f32;
-        if !self.hold.is_empty() {
-            h += 78.0;
-        }
-        if self.making {
-            h += 44.0;
-        }
-        let ask = self.focused().and_then(Session::waiting);
-        h += self.boosted_lines(ask).map_or(0.0, |l| 20.0 * l.0.len() as f32 + 18.0);
-        h += self.ask_height();
+        self.lines_h = 32.0 + 24.0 * show as f32;
+        self.above_h = self.above();
+        self.field_h = self.lines_h + self.above_h;
         self.pills = self.quick_row();
         self.pill_x.truncate(self.pills.len());
         for (i, p) in self.pills.iter().enumerate() {
@@ -1477,10 +1484,27 @@ impl App {
                 None => self.pill_x.push(Spring::px(p.0, 260.0, 0.9)),
             }
         }
-        if !self.pills.is_empty() {
+    }
+    /// The room for all that stands above the lines in the text field.
+    fn above(&mut self) -> f32 {
+        let mut h = if self.hold.is_empty() { 0.0 } else { 78.0 };
+        if self.making {
+            h += 44.0;
+        }
+        let ask = self.focused().and_then(Session::waiting);
+        h += self.boosted_lines(ask).map_or(0.0, |l| 20.0 * l.0.len() as f32 + 18.0);
+        if !self.quick_row().is_empty() {
             h += 42.0;
         }
-        self.field_h = h;
+        h + self.ask_height(self.lines_h + h)
+    }
+    /// Looks before each picture whether that room is still right. A question comes, changes and goes in many ways, and a
+    /// session gets another size, and nothing of it may ever end up on top of the lines.
+    pub fn settle_field(&mut self) {
+        if self.above() != self.above_h {
+            self.fold();
+            self.place_field(false);
+        }
     }
     /// The line above a message that was rewritten: what it says, and the width of the button that takes it back.
     pub fn boosted_lines(&mut self, ask: Option<String>) -> Option<(Vec<String>, f32)> {
@@ -2787,7 +2811,7 @@ impl App {
     }
     /// Where the text of a large session ends: above the text field, or above its answers.
     pub fn text_end(&self, s: &Session) -> f32 {
-        let (k, alone) = (s.field_o.x.clamp(0.0, 1.0), 20.0 + s.question.as_ref().map_or(0.0, |_| 46.0));
+        let (k, alone) = (s.field_o.x.clamp(0.0, 1.0), s.below.max(20.0));
         s.r.now().bottom() - alone - (self.field.now().h + G + 22.0 - alone) * k
     }
 
@@ -2884,6 +2908,10 @@ impl App {
                 self.pill_x[i].snap(left);
                 self.drag = Drag::Quick { i, by };
             }
+            Drag::Tool { t, by } => {
+                let (t, by) = (*t, *by);
+                self.move_tool(t, x - by);
+            }
             Drag::Slide(s) => self.slide_to(*s, x),
             Drag::Lever => self.lever.pull(x),
             Drag::Input => {
@@ -2897,6 +2925,9 @@ impl App {
     }
 
     fn begin(&mut self, act: Act, right: bool, x: f32, y: f32) {
+        if !right && self.lift_tool(&act, x, y) {
+            return;
+        }
         match act {
             Act::Small(id) => self.lift(id, true, x, y),
             Act::Head(id) => self.lift(id, false, x, y),
@@ -2973,6 +3004,8 @@ impl App {
         let inside = self.card.is_some() && self.card_r.has(x, y);
         if self.card.is_some() && !inside {
             let keep = matches!(act, Some(Act::Plus | Act::Sources | Act::Voice | Act::Limits | Act::New | Act::Settings));
+            // While one arranges the bar, its page stays open beside it.
+            let keep = keep || self.card == Some(Card::Settings) && self.form.tab == Tab::Tools && self.on_tools(x, y);
             if !keep {
                 self.card = None;
             }
@@ -3102,6 +3135,10 @@ impl App {
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Press { act, right, .. } => {
                 if right {
+                    if self.on_tools(x, y) {
+                        self.open(Card::Settings);
+                        return self.set(Act::Tab(Tab::Tools));
+                    }
                     let id = match act {
                         Act::Small(id) | Act::Head(id) | Act::Body(id) | Act::Mark(id) | Act::Grip(Some(id)) => id,
                         Act::Voice => return self.open(Card::Voice),
@@ -3168,6 +3205,7 @@ impl App {
                 self.fold();
                 self.cfg.save();
             }
+            Drag::Tool { .. } => self.cfg.save(),
             Drag::Slide(s) => self.slid(s),
             Drag::Shade(_) => self.cfg.save(),
             Drag::Lever => self.lever.let_go(self.now),
@@ -3299,6 +3337,9 @@ impl App {
         }
         if self.check.is_some() {
             return self.check_scroll(dy, lines);
+        }
+        if self.ask_scroll(dy, lines) {
+            return;
         }
         if self.hit(x, y) == Some(Act::Web) {
             if let (Some((x, y)), Some(p)) = (self.on_page(x, y), &self.pause) {
@@ -3784,8 +3825,9 @@ impl App {
             }
         }
         self.sessions.retain(|s| !s.gone || s.o.x > 0.01);
+        m |= self.step_tools(big, soft);
         m |= self.tools.step(big) | self.field.step(big) | self.caret.0.step(dt) | self.caret.1.step(dt) | self.card_o.step(big) | self.place.step(big) | self.place_o.step(big);
-        m |= self.card_scroll.step(dt);
+        m |= self.card_scroll.step(dt) | self.ask_card.up.step(dt);
         m |= self.check_tick(big);
         let held = if let Drag::Quick { i, .. } = self.drag { Some(i) } else { None };
         for (_, x) in self.pill_x.iter_mut().enumerate().filter(|p| Some(p.0) != held) {

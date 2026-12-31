@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "synagy-code"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "alacritty_terminal",
  "arboard",
