@@ -11,6 +11,11 @@
 | `src/term.rs` | reads the frames, finds new words and input boxes |
 | `src/forms.rs`, `src/asking.rs` | reads what an agent asks, whatever its list looks like, and which keys give the answer. The card that shows it |
 | `src/request.rs`, `src/secret.rs` | `scode ask` and `scode secret`: programs that ask, and keys that go into their file |
+| `src/safe.rs`, `src/keeper.rs`, `assets/vault.html` | the [vault](vault.md) as the window shows it, and the process that holds it: only that one ever has the keys, and there is no way to ask it for one. It gives what is open to the one of the next version, and without a window it stays as long as the server runs. Whatever asks a service with a key gives curl `safe::way` first, or a key from the vault does not work there |
+| `src/find.rs` | finds the keys that lie in files of the user, takes them out again, and tells which ones stood in a conversation. Runs only in the process of the vault |
+| `src/known.rs` | which server a key is for, by its name, by itself, or by an address beside it |
+| `src/guard.rs` | what each system does so that nobody but the window gets to that process |
+| `src/vault.rs`, `src/ssh.rs`, `src/broker.rs` | the encrypted file, signing with SSH keys, and what puts the real key into a request on its way to the server |
 | `src/parts.rs` | finds the questions and answers in what a terminal keeps, and lays out the bar that shows them |
 | `src/wrap.rs` | breaks what a terminal keeps at its words again when it gets another width, and drops what an agent then writes a second time |
 | `src/app.rs` | sessions, places, mouse and keys |

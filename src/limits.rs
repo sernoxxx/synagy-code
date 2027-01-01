@@ -79,6 +79,8 @@ pub struct Limit {
     pub name: String,
     pub bars: Vec<Bar>,
     pub money: Option<String>,
+    /// The money is not what is left, but what was used this month.
+    pub spent: bool,
 }
 
 impl Limit {
@@ -255,7 +257,11 @@ fn look(s: &Source, command: &str) -> Result<Vec<Limit>, Problem> {
                 "claude" => claude(&run(ask_claude(), "", 60)?),
                 "codex" => codex(&ask_codex("account/rateLimits/read")?),
                 "gemini" => gemini(&read(&run(ask_agy(), "", 40)?)?),
-                "openrouter" => openrouter(&get(s, "https://openrouter.ai/api/v1/credits", "Bearer ")?),
+                // Only a key for managing the account may see its credit. Any other one knows about itself.
+                "openrouter" => match get(s, "https://openrouter.ai/api/v1/credits", "Bearer ") {
+                    Err(Problem::Refused) => openrouter_key(&get(s, "https://openrouter.ai/api/v1/key", "Bearer ")?),
+                    v => openrouter(&v?),
+                },
                 // Its documentation does not mention this address, and tools disagree about the header.
                 "zai" => {
                     let u = "https://api.z.ai/api/monitor/usage/quota/limit";
@@ -349,7 +355,7 @@ fn get(s: &Service, url: &str, word: &str) -> Result<Value, Problem> {
     let key = config::key(s.id, env).ok_or(Problem::Missing)?;
     let mut c = os::command("curl");
     c.args(["-sS", "-m", "20", "-K", "-", "-H", "Accept: application/json", "-w", "\n%{http_code}", url]);
-    let t = run(c, &format!("header = \"Authorization: {word}{key}\"\n"), 30)?;
+    let t = run(c, &format!("{}header = \"Authorization: {word}{key}\"\n", crate::safe::way(s.id)), 30)?;
     let (body, code) = t.rsplit_once('\n').unwrap_or((&t, ""));
     match code {
         "200" => read(body),
@@ -488,6 +494,13 @@ fn openrouter(v: &Value) -> Limit {
     let d = &v["data"];
     let left = d["total_credits"].as_f64().zip(d["total_usage"].as_f64()).map(|(a, b)| format!("${:.2}", a - b));
     Limit { money: left, ..Default::default() }
+}
+/// What is left of the limit of this key. If it has none, what it used, with a minus so that nobody takes it for credit.
+fn openrouter_key(v: &Value) -> Limit {
+    let d = &v["data"];
+    let (left, used) = (d["limit_remaining"].as_f64(), d["usage_monthly"].as_f64());
+    let money = left.map(|m| format!("${m:.2}")).or(used.map(|m| format!("−${m:.2}")));
+    Limit { money, spent: left.is_none(), ..Default::default() }
 }
 
 fn zai(v: &Value) -> Limit {
@@ -809,6 +822,9 @@ mod tests {
         assert_eq!(g.bars, [bar("5h", 2.0, When::Unknown), bar("Week", 10.0, When::At(days(2027, 1, 2) * 86400))]);
 
         assert_eq!(openrouter(&json!({"data": {"total_credits": 50.0, "total_usage": 31.24}})).money.as_deref(), Some("$18.76"));
+        let key = |v: Value| openrouter_key(&json!({"data": v}));
+        assert_eq!(key(json!({"limit": 100, "limit_remaining": 74.5, "usage_monthly": 25.5})), Limit { money: Some("$74.50".into()), ..Default::default() });
+        assert_eq!(key(json!({"limit": null, "limit_remaining": null, "usage_monthly": 3.2})), Limit { money: Some("−$3.20".into()), spent: true, ..Default::default() });
 
         let z = zai(&json!({"data": {"limits": [{"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 42}, {"type": "TOKENS_LIMIT", "unit": 6, "number": 1, "percentage": 9, "nextResetTime": 1779792169974i64}, {"type": "TIME_LIMIT", "unit": 5, "number": 1, "percentage": 0}]}}));
         assert_eq!(z.bars, [bar("5h", 42.0, When::Unknown), bar("Week", 9.0, When::At(1779792169))]);
@@ -829,7 +845,7 @@ mod tests {
         assert_eq!([of(100.0), bar("5h", 3.0, When::At(now + 17000)), bar("5h", 40.0, When::Unknown)].map(|b| b.outlook(now)), [None; 3]);
         // What is used up first counts, or else the longest window.
         let week = |used: f64| bar("Week", used, When::At(now + 2 * 86400));
-        let both = |a: f64, b: f64| Limit { name: "Claude".into(), bars: vec![of(a), week(b)], money: None }.outlook(now).map(|(b, o)| (b.label.clone(), o));
+        let both = |a: f64, b: f64| Limit { name: "Claude".into(), bars: vec![of(a), week(b)], ..Default::default() }.outlook(now).map(|(b, o)| (b.label.clone(), o));
         assert_eq!(both(80.0, 90.0), Some(("5h".into(), Outlook::Until(now + 2250))));
         assert_eq!(both(20.0, 50.0), Some(("Week".into(), Outlook::Spare(30))));
         assert!(matches!(both(20.0, 90.0), Some((l, Outlook::Until(_))) if l == "Week"));

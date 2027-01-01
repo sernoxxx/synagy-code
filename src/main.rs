@@ -12,9 +12,12 @@ mod edit;
 mod film;
 mod forms;
 mod gfx;
+mod guard;
 mod host;
 mod icons;
+mod keeper;
 mod keys;
+mod known;
 mod lang;
 mod last;
 mod lever;
@@ -22,6 +25,7 @@ mod links;
 mod light;
 mod sounds;
 mod boost;
+mod broker;
 mod check;
 mod limits;
 mod pictures;
@@ -33,13 +37,16 @@ mod notify;
 mod os;
 mod parts;
 mod runs;
+mod safe;
 mod secret;
+mod find;
 mod server;
 mod session;
 mod settings;
 mod sherpa;
 mod speech;
 mod spring;
+mod ssh;
 mod talk;
 mod term;
 mod text;
@@ -48,6 +55,7 @@ mod tiny;
 mod tools;
 mod tree;
 mod update;
+mod vault;
 mod view;
 mod voice;
 mod walls;
@@ -78,6 +86,7 @@ Usage: scode [OPTIONS]        (syc is the same program)
        scode talk <COMMAND>   (or synagy-talk: the agents talk to each other)
        scode ask <QUESTION>   (a program asks you something in its session)
        scode secret <KEY>     (a key goes into its file, and not into the chat)
+       scode vault            (Programs use a key from the vault without having it)
 
   --session <NAME>   A window with agents of its own, apart from the usual ones
   --stop             End all agents and the server that they run in
@@ -181,7 +190,9 @@ impl Main {
             let _ = proxy.lock().unwrap().send_event(m);
         });
         request::listen(self.session.clone(), send.clone());
+        let safe = safe::Safe::new(self.session.as_deref(), send.clone());
         let mut app = app::App::new(gfx, config::Config::load(), host::Host::new(self.session.clone()), send);
+        app.safe = safe;
         let (size, scale) = (window.inner_size(), window.scale_factor() as f32);
         app.bare = tiled;
         app.untold = std::mem::take(&mut self.changes);
@@ -276,6 +287,8 @@ impl ApplicationHandler<host::Msg> for Main {
                 let stood = update::Stood { full: w.fullscreen().is_some(), max: w.is_maximized(), size: w.inner_size().into(), at: w.outer_position().ok().map(Into::into), width: app.w };
                 app.leave();
                 notify::clear();
+                #[cfg(target_os = "linux")]
+                app.safe.hand_over();
                 update::change(&self.wire, &stood);
                 return el.exit();
             }
@@ -377,6 +390,8 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("ask") => own(request::ask),
         Some("secret") => own(request::secret),
+        Some("vault") => own(keeper::command),
+        Some("keeper") => own(keeper::run),
         _ => {}
     }
     let before = update::arrive();

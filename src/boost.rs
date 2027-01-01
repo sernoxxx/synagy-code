@@ -165,7 +165,7 @@ fn decide(c: &Boost, text: &str, context: &str) -> Option<(f64, f64)> {
             ),
         },
     });
-    let v = post(GATE.2, &[format!("Authorization: Bearer {key}")], &body, 8).ok()?;
+    let v = post(GATE.0, GATE.2, &[format!("Authorization: Bearer {key}")], &body, 8).ok()?;
     let of = |k: &str| v["answers"][k]["noul"].as_f64();
     let (needs, off) = (of("needs_boost"), of("seems_off"));
     (needs.is_some() || off.is_some()).then(|| (needs.unwrap_or(0.0), off.unwrap_or(0.0)))
@@ -256,14 +256,14 @@ fn write(c: &Boost, w: &Writer, told: &str, ask: &str) -> Result<String, String>
         if !effort.is_empty() {
             body["output_config"] = json!({"effort": effort});
         }
-        let v = post(url, &[format!("x-api-key: {key}"), "anthropic-version: 2026-10-21".into()], &body, LONGEST)?;
+        let v = post(w.id, url, &[format!("x-api-key: {key}"), "anthropic-version: 2026-10-21".into()], &body, LONGEST)?;
         return Ok(v["content"].as_array().map_or(String::new(), |l| l.iter().filter_map(|b| b["text"].as_str()).collect()));
     }
     let mut body = json!({"model": model, "messages": [{"role": "system", "content": told}, {"role": "user", "content": ask}]});
     if !effort.is_empty() {
         if w.id == "openrouter" { body["reasoning"] = json!({"effort": effort}) } else { body["reasoning_effort"] = effort.into() }
     }
-    let v = post(url, &[format!("Authorization: Bearer {key}")], &body, LONGEST)?;
+    let v = post(w.id, url, &[format!("Authorization: Bearer {key}")], &body, LONGEST)?;
     Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or("").into())
 }
 
@@ -307,11 +307,12 @@ fn by_plan(program: &str, model: &str, effort: &str, told: &str, ask: &str) -> R
 
 /// Sends JSON and reads JSON. Headers and body go in through a pipe: neither the key nor the message shows up in the
 /// list of processes or on the disk.
-fn post(url: &str, headers: &[String], body: &Value, secs: u64) -> Result<Value, String> {
+fn post(id: &str, url: &str, headers: &[String], body: &Value, secs: u64) -> Result<Value, String> {
     let says = |e: std::io::Error| e.to_string();
     let mut c = os::command("curl").args(["-sS", "-m", &secs.to_string(), "-K", "-", url]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(says)?;
     if let Some(mut i) = c.stdin.take() {
         let quoted = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = i.write_all(crate::safe::way(id).as_bytes());
         for h in headers.iter().map(String::as_str).chain(["Content-Type: application/json"]) {
             let _ = writeln!(i, "header = \"{}\"", quoted(h));
         }

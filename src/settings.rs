@@ -7,8 +7,10 @@ use crate::edit::Edit;
 use crate::gfx::{fade, mix, rgb};
 use crate::icons;
 use crate::lang::{self, Lang, T};
+use crate::known;
 use crate::limits::{self, Needs, Order, Plan, Problem, Source, SERVICES};
 use crate::models;
+use crate::safe;
 use crate::sounds::{self, Sound};
 use crate::spring::{self, Rect, Spring};
 use crate::theme::{self, ground, ink, veil};
@@ -30,6 +32,7 @@ pub enum Tab {
     Agents,
     Limits,
     Voice,
+    Vault,
     Boost,
     Quick,
 }
@@ -42,7 +45,7 @@ pub enum Group {
 }
 const GROUPS: [(Group, T, &str); 3] = [(Group::Feel, T::feel, icons::POINTER), (Group::Agents, T::agents, icons::ROBOT), (Group::Features, T::features, icons::GRID)];
 /// In the order of the list, those of a group one after the other.
-const TABS: [(Tab, T, &str, Option<Group>); 11] = [
+const TABS: [(Tab, T, &str, Option<Group>); 12] = [
     (Tab::General, T::general, icons::TUNE, None),
     (Tab::Look, T::looks, icons::DROP, Some(Group::Feel)),
     (Tab::Glass, T::glass, icons::GLASS, Some(Group::Feel)),
@@ -54,6 +57,7 @@ const TABS: [(Tab, T, &str, Option<Group>); 11] = [
     (Tab::Voice, T::voice, icons::MIC, Some(Group::Features)),
     (Tab::Boost, T::boost, icons::PEN, Some(Group::Features)),
     (Tab::Quick, T::quick, icons::BOLT, Some(Group::Features)),
+    (Tab::Vault, T::vault, icons::LOCK, None),
 ];
 fn group_of(t: Tab) -> Option<Group> {
     TABS.iter().find(|k| k.0 == t).and_then(|k| k.3)
@@ -88,6 +92,7 @@ pub enum Page {
     Own(usize),
     /// The key for a service that writes down speech.
     Key(&'static str),
+    Vault(safe::Nook),
     /// Everything about one colour.
     Color(Hue),
     Terminal,
@@ -150,6 +155,7 @@ pub enum Field {
     Limits,
     /// The model of a service that writes down speech.
     Voice(&'static str),
+    Vault(safe::Slot),
     /// For Prompt Boost: the model that decides, the one that writes, wishes, and names to spell right.
     Decider,
     Writer,
@@ -192,6 +198,7 @@ pub enum Slide {
 pub enum Toggle {
     Copy,
     Programs,
+    Vault,
     Words,
     Windows,
     Field,
@@ -251,6 +258,12 @@ fn pace_at(t: f32) -> f32 {
 }
 fn step(v: f32, by: f32) -> f32 {
     (v / by).round() * by
+}
+
+/// What stands there for a letter that nobody shall see.
+const DOT: &str = "•";
+fn dots(t: &str) -> String {
+    DOT.repeat(t.chars().count())
 }
 
 /// The value of a picture that a slider sets, and what it is to be.
@@ -332,6 +345,13 @@ impl App {
             (None, r) => self.found.push((s, r)),
         }
         self.gather();
+    }
+    /// A service has another key, so it is asked again.
+    pub fn key_is_new(&mut self, id: &str) {
+        self.found.retain(|f| !matches!(f.0, Source::Service(i) if SERVICES[i].id == id));
+        if let Some(s) = limits::service(id) {
+            let _ = self.limits_to.send(Order::Again(s.id));
+        }
     }
     /// Whether the command for all reports a service of this name.
     fn told(&self, name: &str) -> bool {
@@ -513,15 +533,22 @@ impl App {
             }
             Act::Fold(g) => self.form.open = Some(g).filter(|g| self.form.open != Some(*g)),
             Act::Page(p) => {
+                self.safe.others.clear();
                 // A colour can be opened from the page of an agent or that of the terminal, and leads back there.
-                self.form.from = if matches!(p, Some(Page::Color(_))) { self.form.page.take() } else { None };
+                let one = |p: &Option<Page>| matches!(p, Some(Page::Vault(safe::Nook::Find(_))));
+                if one(&p) {
+                    self.safe.scroll = self.card_scroll.x;
+                }
+                // Back in the list, where it was before.
+                let to = if one(&self.form.page) && !one(&p) { self.safe.scroll } else { 0.0 };
+                self.form.from = if one(&p) || matches!(p, Some(Page::Color(_))) { self.form.page.take() } else { None };
                 if p == Some(Page::Writer) {
                     for a in ["claude", "codex", "agy"].into_iter().filter(|a| config::find(a).is_some()) {
                         models::load(&self.models, a, &self.send);
                     }
                 }
                 self.form.page = p;
-                self.card_scroll.snap(0.0);
+                self.card_scroll.snap(to);
                 self.prune();
             }
             Act::Paint(h, c) => {
@@ -558,6 +585,7 @@ impl App {
                 let m = &mut self.cfg.motion;
                 let b = match t {
                     Toggle::Copy => &mut self.cfg.copy_on_select,
+                    Toggle::Vault => &mut self.cfg.vault_auto,
                     Toggle::Programs => &mut self.cfg.programs_ask,
                     Toggle::Words => &mut self.cfg.words,
                     Toggle::Windows => &mut m.windows,
@@ -596,13 +624,13 @@ impl App {
                 let Some(k) = config::as_key(&text) else { return self.say(T::key_none, 4.0) };
                 match config::save_key(id, k) {
                     Ok(()) => {
-                        self.found.retain(|f| !matches!(f.0, Source::Service(i) if SERVICES[i].id == id));
-                        let _ = self.limits_to.send(Order::Again(id));
+                        self.key_is_new(id);
                         self.say(T::key_kept, 4.0);
                     }
                     Err(e) => self.note = Some((e.to_string(), self.now + 6.0)),
                 }
             }
+            Act::Vault(d) => self.vault_do(d),
             Act::AddAgent => {
                 self.cfg.agents.push(Own::default());
                 self.form.sure = false;
@@ -725,6 +753,7 @@ impl App {
     pub fn prune(&mut self) {
         self.form.at = None;
         self.form.sure = false;
+        self.vault_forget();
         if !matches!(self.form.page, Some(Page::Quick(_))) && self.cfg.quick.iter().any(|q| q.text.trim().is_empty()) {
             self.cfg.quick.retain(|q| !q.text.trim().is_empty());
             self.quick_changed();
@@ -831,6 +860,7 @@ impl App {
             Field::Name => self.own().map_or(String::new(), |a| a.name.clone()),
             Field::Command => self.own().map_or(String::new(), |a| a.command.clone()),
             Field::Limits => self.own().map_or(String::new(), |a| a.limits_command.clone()),
+            Field::Vault(s) => self.safe.text(*s),
             Field::Voice(id) => self.cfg.voice_models.get(*id).cloned().unwrap_or_default(),
             Field::Decider => self.cfg.boost.gate_model.clone(),
             Field::Writer => boost::who(&self.cfg.boost).and_then(|w| self.cfg.boost.models.get(w.id)).cloned().unwrap_or_default(),
@@ -854,6 +884,7 @@ impl App {
         };
         let b = &mut self.cfg.boost;
         match f {
+            Field::Vault(s) => return self.safe.type_in(s, t),
             Field::Voice(id) => put(&mut self.cfg.voice_models, id),
             Field::Writer => {
                 if let Some(w) = boost::who(b) {
@@ -895,8 +926,9 @@ impl App {
     }
     /// Leaves the field. A command for limits runs only now, not after every letter.
     pub fn leave_field(&mut self) {
-        if matches!(self.form.at.take(), Some(Field::Limits | Field::Name)) {
-            self.follow_plan();
+        match self.form.at.take() {
+            Some(Field::Limits | Field::Name) => self.follow_plan(),
+            _ => {}
         }
     }
     pub fn insert_field(&mut self, t: &str) {
@@ -906,7 +938,12 @@ impl App {
     }
     pub fn caret_in(&mut self, f: &Field, x: f32) -> usize {
         let Some((r, shift)) = self.form.inputs.iter().find(|i| i.0 == *f).map(|i| (i.1, i.2)) else { return 0 };
-        self.t.nearest(&self.b, &self.form.edit.text, x - r.x - 12.0 + shift, 14.0, 420)
+        let text = &self.form.edit.text;
+        if matches!(f, Field::Vault(s) if s.hidden()) {
+            let i = self.t.nearest(&self.b, &dots(text), x - r.x - 12.0 + shift, 14.0, 420) / DOT.len();
+            return text.char_indices().nth(i).map_or(text.len(), |c| c.0);
+        }
+        self.t.nearest(&self.b, text, x - r.x - 12.0 + shift, 14.0, 420)
     }
 
     /// Keys while an input field has them.
@@ -914,6 +951,10 @@ impl App {
         let (ctrl, shift) = (self.mods.control_key(), self.mods.shift_key());
         let e = &mut self.form.edit;
         match key {
+            Key::Named(NamedKey::Enter) if matches!(self.form.at, Some(Field::Vault(_))) => {
+                self.leave_field();
+                return self.vault_enter();
+            }
             Key::Named(NamedKey::Escape | NamedKey::Enter) => return self.leave_field(),
             Key::Named(NamedKey::Tab) => {
                 let l: Vec<Field> = self.form.inputs.iter().map(|i| i.0.clone()).collect();
@@ -937,6 +978,7 @@ impl App {
             Key::Named(NamedKey::Space) => e.insert(" "),
             _ if ctrl => match letter {
                 Some('a') => return e.all(),
+                Some('c' | 'x') if matches!(self.form.at, Some(Field::Vault(s)) if s.hidden()) => return,
                 Some('c' | 'x') => {
                     let Some(t) = e.picked_text().map(String::from) else { return };
                     if letter == Some('x') {
@@ -974,6 +1016,7 @@ impl App {
             Some(Page::Language) => self.lang.t(T::language).into(),
             Some(Page::Spoken) => self.lang.t(T::spoken).into(),
             Some(Page::Key(id)) => format!("{} {}", self.lang.t(T::key_for), voice::api(id).map_or("", |a| a.name)),
+            Some(Page::Vault(ref n)) => self.vault_title(n),
             Some(Page::Quick(_)) => self.quick_page().map(|q| q.label().to_string()).filter(|n| !n.is_empty()).unwrap_or(self.lang.t(T::quick_new).into()),
             Some(Page::Own(_)) => self.own().map(|a| a.name.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(self.lang.t(T::new_agent).into()),
             None => TABS.iter().find(|t| t.0 == self.form.tab).map_or("", |t| self.lang.t(t.1)).into(),
@@ -1002,10 +1045,13 @@ impl App {
                 if self.cfg.colors.agents {
                     v.push(self.color_row(Hue::Agent(AGENTS[*i].0.into())));
                 }
+                v.extend(self.vault_key_rows(&format!("agent:{}", AGENTS[*i].0), known::wanted(AGENTS[*i].0), true));
                 v
             }
             // The title of the window says already whose key it is.
             (Some(Page::Key(id)), _) => self.card_rows(&Card::Key(id)).split_off(1),
+            (Some(Page::Vault(n)), _) => self.vault_page_rows(n),
+            (None, Tab::Vault) => self.vault_rows(),
             (Some(Page::Own(i)), _) => self.agent_rows(*i),
             (Some(Page::Quick(i)), _) => {
                 let Some(q) = self.cfg.quick.get(*i) else { return vec![] };
@@ -1158,7 +1204,7 @@ impl App {
                 v.push(item(icons::HELP, l.t(T::missing), Act::Missing));
                 if !self.agents.is_empty() {
                     v.push(Row::Title(l.t(T::installed).into()));
-                    v.extend(self.agents.iter().map(|&i| Row::Agent { logo: icons::logo(AGENTS[i].0), text: AGENTS[i].2.into(), sub: String::new(), color: self.color_of(AGENTS[i].0), act: Act::Page(Some(Page::Known(i))) }));
+                    v.extend(self.agents.iter().map(|&i| Row::Agent { logo: icons::logo(AGENTS[i].0), text: AGENTS[i].2.into(), sub: self.vault_key(&format!("agent:{}", AGENTS[i].0)).unwrap_or_default(), color: self.color_of(AGENTS[i].0), act: Act::Page(Some(Page::Known(i))) }));
                 }
                 v
             }
@@ -1208,7 +1254,8 @@ impl App {
             v.push(Row::Input { text: l.t(T::decider).into(), f: Field::Decider, hint: boost::DECIDER.into() });
             v.push(self.slider(T::from, Slide::Sure));
         } else if b.gate == "model" {
-            v.extend([Row::Note(l.t(T::decider_key).into()), item(icons::LINK, l.t(T::key_get), Act::KeyPage(boost::DECIDER_PAGE)), item(icons::CLIP, l.t(T::key_paste), Act::KeyFor("openrouter"))]);
+            v.push(Row::Note(l.t(T::decider_key).into()));
+            v.extend(self.need_key("openrouter", "OPENROUTER_API_KEY", boost::DECIDER_PAGE));
         }
         v.push(Row::Title(String::new()));
         let w = boost::who(b);
@@ -1229,8 +1276,8 @@ impl App {
                 let tick = now.is_some_and(|n| n.id == w.id);
                 let right = if w.ready() { String::new() } else { l.t(if plan { T::not_there } else { T::needs_key }).into() };
                 v.push(Row::Item { icon: None, logo: icons::logo(w.logo).or(Some("")), text: w.name.into(), sub: String::new(), right, tick, act: Act::Choose(Pick::Writer(w.id)) });
-                if let Some(Way::Key(_, page, _)) = tick.then_some(&w.way).filter(|_| !w.ready()) {
-                    v.extend([item(icons::LINK, l.t(T::key_get), Act::KeyPage(page)), item(icons::CLIP, l.t(T::key_paste), Act::KeyFor(w.id))]);
+                if let Some(Way::Key(env, page, _)) = tick.then_some(&w.way) {
+                    v.extend(if w.ready() { self.vault_key_rows(w.id, &[env], false) } else { self.need_key(w.id, env, page) });
                 }
             }
         }
@@ -1305,15 +1352,26 @@ impl App {
                 let t = if *e == Problem::Missing { T::install_it } else { T::sign_in };
                 v.push(Row::Note(l.t(t).replace("{}", p)));
             }
-            (Needs::Key(_, page), r) if !s.ready() || matches!(r, Some(Err(Problem::Refused | Problem::Missing))) => {
+            (Needs::Key(env, page), r) if !s.ready() || matches!(r, Some(Err(Problem::Refused | Problem::Missing))) => {
                 if s.ready() {
                     v.push(Row::Note(l.t(T::key_wrong).into()));
                 }
-                v.push(item(icons::LINK, l.t(T::key_get), Act::KeyPage(page)));
-                v.push(item(icons::CLIP, l.t(T::key_paste), Act::KeyFor(id)));
+                v.extend(self.need_key(id, env, page));
             }
             (_, Some(Err(Problem::Says(t)))) => v.push(Row::Note(format!("{} {t}", l.t(T::no_answer)))),
             _ => {}
+        }
+        // The one from the vault stands there as long as it is used.
+        if let (Needs::Key(env, _), false) = (s.needs, v.iter().any(|r| matches!(r, Row::Key { .. }))) {
+            v.splice(0..0, self.vault_key_rows(id, &[env], false));
+        }
+        v
+    }
+    /// How a service gets its key: from the vault if a fitting one is in there, or else as a new one.
+    pub fn need_key(&self, id: &'static str, env: &'static str, page: &'static str) -> Vec<Row> {
+        let mut v = self.vault_key_rows(id, &[env], true);
+        if v.is_empty() || self.safe.others == id {
+            v.extend([item(icons::LINK, self.lang.t(T::key_get), Act::KeyPage(page)), item(icons::CLIP, self.lang.t(T::key_paste), Act::KeyFor(id))]);
         }
         v
     }
@@ -1678,17 +1736,23 @@ impl App {
         let act = Act::Input(f.clone());
         let mine = self.form.at.as_ref() == Some(&f);
         let k = self.warm(&act);
-        let text = if mine { self.form.edit.text.clone() } else { self.text_of(&f) };
+        let mut text = if mine { self.form.edit.text.clone() } else { self.text_of(&f) };
+        let hidden = matches!(f, Field::Vault(s) if s.hidden());
+        if hidden {
+            text = dots(&text);
+        }
+        // Where something is among the dots.
+        let at = |s: &Self, i: usize| if hidden { s.form.edit.text[..i].chars().count() * DOT.len() } else { i };
         let wrong = matches!(f, Field::Hex(_)) && !text.trim().is_empty() && theme::read(&text).is_none();
         let line = if wrong { RED } else if mine { blue() } else { veil(0.1) };
         self.b.framed(r, 11.0, veil(0.05 + 0.03 * k), line, if mine || wrong { 1.5 } else { 1.0 });
         let clip = self.b.clip;
         self.b.clip = Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h).cut(&clip);
-        let caret = if mine { self.t.caret(&self.b, &text, self.form.edit.at, 14.0, 420) } else { 0.0 };
+        let caret = if mine { self.t.caret(&self.b, &text, at(self, self.form.edit.at), 14.0, 420) } else { 0.0 };
         let shift = (caret - (r.w - 26.0)).max(0.0);
         let x = r.x + 12.0 - shift;
         if let Some((a, b)) = self.form.edit.picked().filter(|_| mine) {
-            let [a, b] = [a, b].map(|i| self.t.caret(&self.b, &text, i, 14.0, 420));
+            let [a, b] = [a, b].map(|i| self.t.caret(&self.b, &text, at(self, i), 14.0, 420));
             self.b.boxed(Rect::new(x + a.min(b), r.cy() - 10.0, (b - a).abs(), 20.0), 4.0, theme::glow(theme::ACCENT, 0.5));
         }
         if text.is_empty() {

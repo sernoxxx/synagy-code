@@ -132,6 +132,10 @@ pub fn load(lists: &Lists, agent: &'static str, send: &Send) {
 fn output(name: &str, args: &[&str]) -> String {
     let mut c = limits::program(name);
     c.args(args);
+    // It has more models with a key, and only looks whether there is one. The real one stays in the vault.
+    if let Some(var) = crate::safe::variable(name) {
+        c.env(var, "vault").args(crate::host::alone(name));
+    }
     limits::run(c, "", 25).unwrap_or_default()
 }
 

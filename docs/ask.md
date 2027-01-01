@@ -39,6 +39,8 @@ You type or paste the value into the card, and only dots show there. If you are 
 
 A key that the file has already is not asked for again, unless `--replace` is there. `scode secret list` shows the names in the file, without the values.
 
+There is also [the vault](vault.md): a key in it stays encrypted, and a program can use it without ever having it.
+
 This cannot be switched off, because otherwise a key would end up in the conversation. The file itself is not encrypted: an agent that may read your files can open this one too, so forbid it that if your agent has such a rule.
 
 ## Tell your agents

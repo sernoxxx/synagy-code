@@ -804,6 +804,7 @@ mod tests {
             s.mode(agent, &s.input_box().unwrap())
         };
         assert_eq!(mode("claude", "  Opus 5.6\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents").as_deref(), Some("Auto"));
+        assert_eq!(mode("claude", "  ⏵⏵ bypass permissions on (shift+tab to cycle)").as_deref(), Some("Bypass permissions"));
         assert_eq!(mode("claude", "  ⏸ manual mode on").as_deref(), Some("Manual"));
         assert_eq!(mode("claude", "  ⏵⏵ accept edits on (shift+tab to cycle)").as_deref(), Some("Accept edits"));
         assert_eq!(mode("claude", "  ? for shortcuts"), None);

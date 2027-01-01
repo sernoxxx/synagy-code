@@ -9,6 +9,7 @@ use crate::icons;
 use crate::lang::T;
 use crate::links::{self, Link};
 use crate::pictures;
+use crate::safe::End;
 use crate::session::{Role, Session};
 use crate::settings::{Field, Hue, Page, Slide};
 use crate::spring::{Rect, Spring};
@@ -54,6 +55,8 @@ pub enum Row {
     Title(String),
     Note(String),
     Item { icon: Option<&'static str>, logo: Option<&'static str>, text: String, sub: String, right: String, tick: bool, act: Act },
+    /// A key, and the field at its end: it says yes to it, takes it away again, or shows the others.
+    Key { text: String, sub: String, end: End, act: Act, side: Act },
     Switch { logo: Option<&'static str>, text: String, on: bool, act: Act },
     /// A button of the bar at the bottom right, and whether it is shown.
     Tool(Tool),
@@ -1498,7 +1501,10 @@ impl App {
             }
             Card::Key(id) => {
                 let Some(a) = voice::api(id) else { return vec![] };
-                vec![Row::Title(format!("{} {}", l.t(T::key_for), a.name)), item(icons::LINK, l.t(T::key_get), Act::KeyPage(a.page)), item(icons::CLIP, l.t(T::key_paste), Act::KeyPaste), Row::Note(l.t(T::key_stays).into())]
+                let mut v = vec![Row::Title(format!("{} {}", l.t(T::key_for), a.name))];
+                v.extend(self.vault_key_rows(id, &[a.env], true));
+                v.extend([item(icons::LINK, l.t(T::key_get), Act::KeyPage(a.page)), item(icons::CLIP, l.t(T::key_paste), Act::KeyPaste), Row::Note(l.t(T::key_stays).into())]);
+                v
             }
             Card::Limits => {
                 let mut v = vec![Row::Title(l.t(T::limits).into())];
@@ -1677,6 +1683,7 @@ impl App {
             Row::Title(_) => 38.0,
             Row::Note(t) => 12.0 + 19.0 * self.t.wrap(&self.b, t, inner, 13.0, 420).len() as f32,
             Row::Item { sub, .. } if !sub.is_empty() => 52.0,
+            Row::Key { .. } => 52.0,
             Row::Run(t, _) => 14.0 + 20.0 * self.t.wrap(&self.b, t, inner - 78.0, 14.0, 420).len().min(6) as f32,
             Row::Lever { .. } => 76.0,
             Row::Service(l) => 44.0 + 24.0 * l.bars.len() as f32 + if l.outlook(crate::limits::now()).is_some() { 24.0 } else { 0.0 },
@@ -1733,6 +1740,7 @@ impl App {
                 }
                 self.hot(r, act);
             }
+            Row::Key { text, sub, end, act, side } => self.key_row(r, &text, &sub, end, act, side),
             Row::Switch { logo, text, on, act } => {
                 let mut x = left;
                 if let Some(l) = logo {
@@ -1763,7 +1771,7 @@ impl App {
                 x += 26.0;
                 self.txt(x, y, &l.name, 15.0, 650, t1());
                 if let Some(m) = &l.money {
-                    let t = format!("{m} {}", self.lang.t(T::left));
+                    let t = format!("{} {}", m.trim_start_matches('−'), self.lang.t(if l.spent { T::spent } else { T::left }));
                     let w = self.t.width(&self.b, &t, 15.0, 650);
                     self.txt(r.right() - 14.0 - w, y, &t, 15.0, 650, t1());
                 }

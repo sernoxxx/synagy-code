@@ -290,6 +290,8 @@ pub struct Config {
     pub copy_on_select: bool,
     /// Programs may ask the user something with `scode ask`.
     pub programs_ask: bool,
+    /// Sessions in auto mode use what is in the normal level of the vault without a question.
+    pub vault_auto: bool,
     /// How full the memory of an agent is stands in the head of its session.
     pub context: bool,
     /// A shell command that prints one limit per line, see docs/limits.md.
@@ -336,6 +338,7 @@ impl Default for Config {
             text: 13.0,
             copy_on_select: true,
             programs_ask: true,
+            vault_auto: true,
             context: true,
             limits_command: String::new(),
             hidden_limits: vec![],
@@ -401,8 +404,11 @@ pub fn as_key(t: &str) -> Option<&str> {
     ((16..=300).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))).then_some(t)
 }
 
-/// The key of a provider: the one saved here, or else the one of the environment.
+/// The key of a provider: the one from the vault, which is only a stand-in, the one saved here, or that of the environment.
 pub fn key(id: &str, env: &str) -> Option<String> {
+    if let Some(k) = crate::safe::lent(id) {
+        return Some(k);
+    }
     let file = std::fs::read_to_string(dir().join(format!("{id}.key"))).ok();
     [file, std::env::var(env).ok()].into_iter().flatten().find_map(|k| as_key(&k).map(String::from))
 }

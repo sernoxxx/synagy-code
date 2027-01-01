@@ -7,6 +7,7 @@ use crate::host::Msg;
 use crate::icons;
 use crate::lang::T;
 use crate::request::Request;
+use crate::safe::Want;
 use crate::secret;
 use crate::session::Session;
 use crate::gfx::mix;
@@ -67,13 +68,13 @@ impl Default for AskCard {
 impl App {
     pub fn ask_title(&self, q: &Question) -> String {
         match &q.ask {
-            a if q.space == Some(Space::Secret) => self.lang.t(T::secret_ask).replace("{}", a),
+            a if q.space == Some(Space::Secret) && a != self.lang.t(T::vault_ask) => self.lang.t(T::secret_ask).replace("{}", a),
             a if a.is_empty() => self.lang.t(T::ask_ready).into(),
             a => a.clone(),
         }
     }
     fn on_word(&self, q: &Question) -> &'static str {
-        self.lang.t(if q.space.is_some() { T::secret_save } else if q.tabs.len() > 2 && !q.over() { T::ask_next } else { T::ask_send })
+        self.lang.t(if q.ask == self.lang.t(T::vault_ask) { T::vault_open } else if q.space.is_some() { T::secret_save } else if q.tabs.len() > 2 && !q.over() { T::ask_next } else { T::ask_send })
     }
 
     /// The whole card. Without room for it, only the question and its answers if the terminal shows the rest, or else
@@ -312,7 +313,12 @@ impl App {
                 self.b.boxed(Rect::new(r.x + 14.0 + 11.0 * n.min(dots) as f32, r.cy() - 10.0, 2.0, 20.0), 1.0, theme::glow(0x5b9dff, 1.0));
             }
             let room = l.on.map_or(0.0, |o| o.0 + right) - PAD - 12.0;
-            let t = self.t.fit(&self.b, self.lang.t(T::secret_safe), room.max(0.0), 14.0, 420);
+            let t = match s.requests.first().and_then(|r| r.want) {
+                None => T::secret_safe,
+                Some(Want::Value) => T::vault_safe,
+                Some(_) => T::vault_password,
+            };
+            let t = self.t.fit(&self.b, self.lang.t(t), room.max(0.0), 14.0, 420);
             self.txt(x + PAD, r.bottom() + 31.0, &t, 14.0, 420, t3());
         }
         if let Some((bx, top, bw)) = l.more.filter(|m| mine(m.1)) {
@@ -440,7 +446,12 @@ impl App {
         let s = &mut self.sessions[i];
         if let Some(r) = s.requests.first() {
             if r.meant() {
-                s.requests.remove(0).picked(n);
+                let mut r = s.requests.remove(0);
+                if r.want.is_none() {
+                    r.picked(n);
+                } else if self.vault_answer(&mut r, n) {
+                    self.sessions[i].requests.insert(0, r);
+                }
                 self.request_over();
             }
             return;
@@ -494,7 +505,7 @@ impl App {
         let now = self.now;
         let Some(i) = self.at(id) else { return };
         if !self.sessions[i].requests.is_empty() {
-            self.sessions[i].requests.remove(0).reply(json!({"no": true}));
+            self.sessions[i].requests.remove(0).no();
             return self.request_over();
         }
         self.sessions[i].stopped = now;
@@ -581,10 +592,10 @@ impl App {
         for c in r.q.list.iter_mut().filter(|c| c.text.is_empty()) {
             c.text = self.lang.t(if c.n == 1 { T::yes } else { T::no }).into();
         }
-        if r.secret.is_none() && !self.cfg.programs_ask {
-            return r.reply(json!({"nobody": "off"}));
+        if r.secret.is_none() && r.want.is_none() && !self.cfg.programs_ask {
+            return r.nobody("off");
         }
-        let Some(i) = self.at(&r.session).filter(|&i| !self.sessions[i].gone) else { return r.reply(json!({"nobody": "other"})) };
+        let Some(i) = self.at(&r.session).filter(|&i| !self.sessions[i].gone) else { return r.nobody("other") };
         let id = r.session.clone();
         self.sessions[i].requests.push(r);
         self.ring(&id);
@@ -672,7 +683,13 @@ impl App {
         if l.first().is_none_or(|r| r.typed.is_empty()) {
             return;
         }
-        let r = l.remove(0);
+        let mut r = l.remove(0);
+        if r.want.is_some() {
+            if self.vault_answer(&mut r, 1) {
+                self.sessions[i].requests.insert(0, r);
+            }
+            return self.request_over();
+        }
         let done = r.secret.as_ref().map(|(key, file)| secret::put(file, key, &r.typed));
         match done {
             Some(Err(e)) => {

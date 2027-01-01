@@ -269,7 +269,7 @@ fn openrouter(model: &str, text: &str, shape: &str, from: Option<&Path>) -> Resu
     // The key goes in through a pipe, so that it never shows up in the list of processes.
     let mut c = os::command("curl").args(["-sS", "-m", "240", "-K", "-", "-H", "Content-Type: application/json", "--data-binary"]).arg(format!("@{}", file.display())).arg("https://openrouter.ai/api/v1/chat/completions").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     if let Some(mut i) = c.stdin.take() {
-        let _ = writeln!(i, "header = \"Authorization: Bearer {}\"", key().ok_or("OPENROUTER_API_KEY")?);
+        let _ = writeln!(i, "{}header = \"Authorization: Bearer {}\"", crate::safe::way("openrouter"), key().ok_or("OPENROUTER_API_KEY")?);
     }
     let o = c.wait_with_output().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_slice(&o.stdout).map_err(|_| last_line(&o))?;

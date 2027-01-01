@@ -4,23 +4,26 @@ use crate::app::{Act, App, Drag};
 use crate::icons;
 use crate::lang::T;
 use crate::limits::Limit;
+use crate::safe::Do;
 use crate::spring::{Rect, Spring};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tool {
     Limits,
+    Vault,
     Zoom,
     New,
 }
 
 impl Tool {
     /// As designed, from left to right. The settings always stand at the right end, and cannot be hidden: they lead back.
-    pub const ALL: [Tool; 3] = [Tool::Limits, Tool::Zoom, Tool::New];
+    pub const ALL: [Tool; 4] = [Tool::Limits, Tool::Vault, Tool::Zoom, Tool::New];
 
     /// What it is called in the settings file.
     pub fn id(self) -> &'static str {
         match self {
             Tool::Limits => "limits",
+            Tool::Vault => "vault",
             Tool::Zoom => "size",
             Tool::New => "new",
         }
@@ -28,6 +31,7 @@ impl Tool {
     pub fn name(self) -> T {
         match self {
             Tool::Limits => T::limits_tab,
+            Tool::Vault => T::vault,
             Tool::Zoom => T::tool_size,
             Tool::New => T::tool_new,
         }
@@ -35,6 +39,7 @@ impl Tool {
     pub fn icon(self) -> &'static str {
         match self {
             Tool::Limits => icons::GAUGE,
+            Tool::Vault => icons::LOCK,
             Tool::Zoom => icons::LARGER,
             Tool::New => icons::PLUS,
         }
@@ -42,6 +47,7 @@ impl Tool {
     pub fn act(self) -> Act {
         match self {
             Tool::Limits => Act::Limits,
+            Tool::Vault => Act::Vault(Do::Show),
             Tool::Zoom => Act::Zoom,
             Tool::New => Act::New,
         }
@@ -126,6 +132,7 @@ impl App {
     pub fn has_tool(&self, t: Tool) -> bool {
         match t {
             Tool::Limits => self.limits.iter().any(|l| self.shown(&l.name)),
+            Tool::Vault => self.vault_lock().is_some(),
             Tool::Zoom => self.bare,
             Tool::New => true,
         }
@@ -147,7 +154,7 @@ impl App {
     fn tool_width(&mut self, t: Tool) -> f32 {
         match t {
             Tool::Limits => 0.0,
-            Tool::Zoom | Tool::New => ONE,
+            Tool::Vault | Tool::Zoom | Tool::New => ONE,
         }
     }
     /// Whether the bar has no room for words.
@@ -220,6 +227,7 @@ impl App {
                         self.limits_button(at, f);
                     }
                 }
+                Tool::Vault => self.round(at.cx(), at.cy(), ONE, self.vault_lock().unwrap_or(t.icon()), 19.0, t.act()),
                 Tool::Zoom => self.round(at.cx(), at.cy(), ONE, if self.zoomed { icons::SMALLER } else { icons::LARGER }, 19.0, t.act()),
                 Tool::New => self.round(at.cx(), at.cy(), ONE, t.icon(), 19.0, t.act()),
             }

@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 
 /// What stands between the folders of a path.
 pub const SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
@@ -32,6 +33,67 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         c.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     c
+}
+
+/// A command that this one only stands in front of, in the same terminal.
+pub fn along(program: &str) -> Command {
+    #[cfg(unix)]
+    return Command::new(program);
+    #[cfg(windows)]
+    {
+        // Windows itself only knows those that end with .exe.
+        let file = if program.contains(SEPARATORS) { None } else { find(program) }.unwrap_or_else(|| program.into());
+        // Without a terminal it would open one.
+        if unsafe { windows_sys::Win32::System::Console::GetConsoleCP() } == 0 { command(file) } else { Command::new(file) }
+    }
+}
+/// Runs it until it ends, and returns what it ended with. Ctrl+C is for the command, and if this here is stopped, so is the
+/// command.
+#[cfg(unix)]
+pub fn stay_with(mut c: Command) -> std::io::Result<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+    static IT: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn nothing(_: libc::c_int) {}
+    extern "C" fn along(n: libc::c_int) {
+        if IT.load(Relaxed) > 0 {
+            unsafe { libc::kill(IT.load(Relaxed), n) };
+        }
+    }
+    unsafe {
+        for n in [libc::SIGINT, libc::SIGQUIT] {
+            libc::signal(n, nothing as *const () as libc::sighandler_t);
+        }
+        for n in [libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(n, along as *const () as libc::sighandler_t);
+        }
+        #[cfg(target_os = "linux")]
+        std::os::unix::process::CommandExt::pre_exec(&mut c, || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
+            Ok(())
+        });
+    }
+    let mut p = c.spawn()?;
+    IT.store(p.id() as i32, Relaxed);
+    let r = p.wait()?;
+    Ok(r.code().unwrap_or_else(|| 128 + r.signal().unwrap_or(0)))
+}
+#[cfg(windows)]
+pub fn stay_with(mut c: Command) -> std::io::Result<i32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+    let mut p = c.spawn()?;
+    unsafe {
+        SetConsoleCtrlHandler(None, 1);
+        // The group ends with the last who holds it, and that is only this process.
+        let group = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut how = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        how.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(group, JobObjectExtendedLimitInformation, (&raw const how).cast(), size_of_val(&how) as u32);
+        AssignProcessToJobObject(group, p.as_raw_handle());
+    }
+    Ok(p.wait()?.code().unwrap_or(1))
 }
 
 /// A line of the user, run by the shell of this system.
@@ -154,6 +216,34 @@ pub fn zone() -> i64 {
 pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(windows)]
 pub use uds_windows::{UnixListener as Listener, UnixStream as Stream};
+/// A connection that one part of the program reads from while another writes. Where a process is closed to others, see
+/// `guard`, Windows makes no second one of it, so both have the same.
+#[derive(Clone)]
+pub struct Both(Arc<Stream>);
+impl Both {
+    pub fn new(s: Stream) -> Self {
+        Self(Arc::new(s))
+    }
+}
+impl std::ops::Deref for Both {
+    type Target = Stream;
+    fn deref(&self) -> &Stream {
+        &self.0
+    }
+}
+impl Read for Both {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(b)
+    }
+}
+impl Write for Both {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&*self.0).flush()
+    }
+}
 
 /// A folder that nobody else can look into. On Windows it lies in one that sees to that.
 pub fn only_mine(_dir: &Path) -> std::io::Result<()> {
@@ -349,6 +439,17 @@ pub fn console() {
 /// Windows has a tar of its own, and the one that comes with Git would not understand its paths.
 pub fn tar() -> PathBuf {
     if cfg!(windows) { std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), PathBuf::from).join("System32").join("tar.exe") } else { "tar".into() }
+}
+
+/// A text that names the command for the vault. PowerShell does not wait for `scode`, because that one opens windows.
+pub fn named(t: &str) -> String {
+    if cfg!(windows) { t.replace("scode vault", "syc vault") } else { t.into() }
+}
+
+/// The ssh that comes with Windows.
+pub fn own_ssh() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("SystemRoot").filter(|_| cfg!(windows))?).join(r"System32\OpenSSH\ssh.exe");
+    p.is_file().then_some(p)
 }
 
 /// Loads a file from the internet, or what is still missing of it. `tell` hears how much is there. Returns false if

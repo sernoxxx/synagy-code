@@ -48,12 +48,12 @@ pub struct Api {
     pub id: &'static str,
     pub name: &'static str,
     pub logo: &'static str,
-    env: &'static str,
+    pub env: &'static str,
     /// The model that is used until another one is picked.
     pub model: &'static str,
     /// Where one gets a key.
     pub page: &'static str,
-    url: &'static str,
+    pub url: &'static str,
 }
 
 pub const APIS: [Api; 4] = [
@@ -1030,7 +1030,7 @@ fn ask(a: &Api, url: &str, model: &str, spoken: Option<Lang>, key: &str, file: &
     let mut c = c.arg(url).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(says)?;
     // The key goes in through a pipe, so that it never shows up in the list of processes.
     if let Some(mut i) = c.stdin.take() {
-        let _ = writeln!(i, "header = \"Authorization: {word} {key}\"");
+        let _ = writeln!(i, "{}header = \"Authorization: {word} {key}\"", crate::safe::way(a.id));
     }
     let o = c.wait_with_output().map_err(says)?;
     if !o.status.success() {

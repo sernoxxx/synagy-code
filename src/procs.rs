@@ -12,7 +12,7 @@ pub struct Proc {
     pub group: i32,
 }
 
-pub use list::{args, cwd, table, uptime};
+pub use list::{args, cwd, env, table, uptime};
 
 /// Everything that a terminal has in front, the one that was started first at the beginning. `shell` is what the
 /// terminal was opened with, and `group` what the system says is in front.
@@ -69,6 +69,12 @@ mod list {
         b.split(|c| *c == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
     }
 
+    /// One of its variables, as it was started with.
+    pub fn env(pid: i32, name: &str) -> Option<String> {
+        let b = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        b.split(|c| *c == 0).find_map(|e| Some(String::from_utf8_lossy(e.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?).into_owned()))
+    }
+
     pub fn cwd(pid: i32) -> Option<String> {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into())
     }
@@ -104,6 +110,15 @@ mod list {
         // A program may have taken the place of another one in the same process.
         s.refresh_processes_specifics(ProcessesToUpdate::Some(&[Pid::from_u32(pid as u32)]), false, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
         s.process(Pid::from_u32(pid as u32)).map_or(vec![], |p| p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect())
+    }
+
+    /// macOS keeps those of its own programs to itself.
+    pub fn env(pid: i32, name: &str) -> Option<String> {
+        let mut all = ALL.lock().unwrap();
+        let s = all.get_or_insert_with(System::new);
+        let pid = Pid::from_u32(pid as u32);
+        s.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, ProcessRefreshKind::nothing().with_environ(UpdateKind::Always));
+        s.process(pid)?.environ().iter().find_map(|e| Some(e.to_str()?.strip_prefix(name)?.strip_prefix('=')?.to_string()))
     }
 
     pub fn cwd(pid: i32) -> Option<String> {

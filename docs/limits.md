@@ -5,7 +5,9 @@ Switch on the plans you have under Limits.
 | Plan | How it is asked |
 | --- | --- |
 | Claude, Codex, Gemini | Through the agent's own program (`claude`, `codex`, `agy`), which has to be signed in. Your sign-in stays there, Synagy Code does not read it, and asking uses nothing of your plan |
-| OpenRouter, z.ai, Kimi | With a key. Copy it and click "Paste the copied key", or set `OPENROUTER_API_KEY`, `Z_AI_API_KEY` or `KIMI_CODE_API_KEY` |
+| OpenRouter, z.ai, Kimi | With a key. If one is in the [vault](vault.md), its name stands there and a click on the tick is enough. Otherwise copy it and click "Paste the copied key", or set `OPENROUTER_API_KEY`, `Z_AI_API_KEY` or `KIMI_CODE_API_KEY` |
+
+OpenRouter only tells the credit to a management key. With a normal one you see what is left of the limit of that key, or with a minus what it used this month.
 
 z.ai and Kimi are built from public descriptions and not yet tested with a real plan. z.ai does not document its address, so it may stop working one day.
 
