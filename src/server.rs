@@ -48,6 +48,12 @@ fn file(session: Option<&str>, end: &str) -> PathBuf {
 pub fn socket(session: Option<&str>) -> PathBuf {
     file(session, "sock")
 }
+/// Comes back once no server of this name runs.
+pub fn over(session: Option<&str>) {
+    if let Ok(l) = std::fs::File::open(file(session, "lock")) {
+        let _ = l.lock();
+    }
+}
 /// The names of all servers that may be running.
 pub fn names() -> Vec<String> {
     let l = std::fs::read_dir(folder()).into_iter().flatten().flatten().map(|f| f.path());
@@ -636,8 +642,16 @@ impl Server {
             // Started from the Dock, nothing says that text is UTF-8.
             c.env("LC_CTYPE", "UTF-8");
         }
+        if let Some(at) = crate::ssh::socket(self.name.as_deref(), env.get("SSH_AUTH_SOCK")) {
+            c.env("SSH_AUTH_SOCK", at);
+            // The ssh that Git for Windows brings along cannot reach it, but the one of Windows can.
+            if let Some(ssh) = os::own_ssh().filter(|_| !env.contains_key("GIT_SSH")) {
+                c.env("GIT_SSH", ssh);
+            }
+        }
         c.cwd(&cwd);
         let mut child = pty.slave.spawn_command(c).map_err(|e| says(&e))?;
+        crate::ssh::shell(child.process_id().unwrap_or(0) as i32, &id);
         drop(pty.slave);
         let mut out = pty.master.try_clone_reader().map_err(|e| says(&e))?;
         let mut to = pty.master.take_writer().map_err(|e| says(&e))?;

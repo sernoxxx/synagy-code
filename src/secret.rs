@@ -3,6 +3,7 @@
 use crate::os;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 pub fn valid(key: &str) -> bool {
     key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -37,6 +38,78 @@ fn quoted(v: &str) -> String {
     out + "\""
 }
 
+/// The name and the value on a line. Nothing if it is no such line, or one that only a shell can work out.
+fn read(line: &str) -> Option<(&str, Zeroizing<String>)> {
+    let (name, v) = (key_of(line)?, line.split_once('=')?.1.trim());
+    let mut out = Zeroizing::new(String::new());
+    let quote = v.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let Some(q) = quote else {
+        let v = v.split(" #").next().unwrap_or_default().trim_end();
+        let plain = !v.contains(|c: char| c.is_whitespace() || c == '`') && !v.contains("$(") && !v.contains("${");
+        out.push_str(v);
+        return plain.then_some((name, out));
+    };
+    let mut c = v[1..].chars();
+    loop {
+        match c.next()? {
+            e if e == q => break,
+            '\\' if q == '"' => match c.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                e => out.push(e),
+            },
+            '`' if q == '"' => return None,
+            '$' if q == '"' && c.as_str().starts_with(['(', '{']) => return None,
+            e => out.push(e),
+        }
+    }
+    let rest = c.as_str().trim();
+    (rest.is_empty() || rest.starts_with('#')).then_some((name, out))
+}
+/// Whether a value begins here that only ends on a later line, and with what.
+fn goes_on(line: &str) -> Option<char> {
+    key_of(line)?;
+    let v = line.split_once('=')?.1.trim();
+    v.chars().next().filter(|q| matches!(q, '"' | '\'') && !v[1..].contains(*q))
+}
+/// Goes through the lines, and says of each whether it belongs to a value that is longer than a line.
+fn lines(t: &str, mut each: impl FnMut(&str, bool)) {
+    let mut open = None;
+    for l in t.split_inclusive('\n') {
+        let inside = open.is_some();
+        match open {
+            Some(q) if l.contains(q) => open = None,
+            Some(_) => {}
+            None => open = goes_on(l),
+        }
+        each(l, inside || open.is_some());
+    }
+}
+
+/// All names and values in such a file.
+pub fn all(t: &str) -> Vec<(String, Zeroizing<String>)> {
+    let mut out = vec![];
+    lines(t, |l, long| out.extend(read(l).filter(|_| !long).map(|(k, v)| (k.to_string(), v))));
+    out
+}
+
+/// Puts another line in the place of those for which there is one. The file keeps its rights.
+pub fn change(file: &Path, line: impl Fn(&str, &str) -> Option<String>) -> std::io::Result<()> {
+    let old = Zeroizing::new(std::fs::read_to_string(file)?);
+    let mut out = Zeroizing::new(String::new());
+    lines(&old, |l, long| match read(l).filter(|_| !long).and_then(|(k, v)| line(k, &v)) {
+        Some(new) => {
+            out.push_str(&new);
+            out.push_str(&l[l.trim_end_matches(['\r', '\n']).len()..]);
+        }
+        None => out.push_str(l),
+    });
+    if out == old {
+        return Ok(());
+    }
+    replace(file, &out, Some(std::fs::metadata(file)?.permissions()))
+}
+
 /// Writes the value into the file. Everything else in there stays as it is, and the old file until the new one is whole.
 pub fn put(file: &Path, key: &str, value: &str) -> std::io::Result<()> {
     // Behind a link lies the real one.
@@ -63,6 +136,11 @@ pub fn put(file: &Path, key: &str, value: &str) -> std::io::Result<()> {
         out += &line;
         out.push('\n');
     }
+    replace(&file, &out, None)
+}
+
+/// The file is always whole: the old one, or the new one.
+fn replace(file: &Path, t: &str, rights: Option<std::fs::Permissions>) -> std::io::Result<()> {
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).map_or(PathBuf::from("."), PathBuf::from);
     std::fs::create_dir_all(&dir)?;
     let new = dir.join(format!(".{}.{}.new", file.file_name().map_or("env".into(), |n| n.to_string_lossy()), std::process::id()));
@@ -70,7 +148,7 @@ pub fn put(file: &Path, key: &str, value: &str) -> std::io::Result<()> {
     o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let r = o.open(&new).and_then(|mut f| f.write_all(out.as_bytes()).and_then(|_| f.sync_all())).and_then(|_| std::fs::rename(&new, &file));
+    let r = o.open(&new).and_then(|mut f| f.write_all(t.as_bytes()).and_then(|_| f.sync_all())).and_then(|_| rights.map_or(Ok(()), |r| std::fs::set_permissions(&new, r))).and_then(|_| std::fs::rename(&new, file));
     if r.is_err() {
         let _ = std::fs::remove_file(&new);
     }
@@ -117,5 +195,21 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert!(valid("_A1") && !valid("1A") && !valid("A B") && !valid(""));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn values_are_read_as_they_were_written() {
+        for v in ["sk-1$x \"y\"\nz", "plain", "with # in it", "a'b`c\\d"] {
+            assert_eq!(read(&format!("KEY={}", quoted(v))).unwrap().1.as_str(), v);
+        }
+        let one = |l: &str| read(l).map(|(k, v)| format!("{k}:{}", *v));
+        assert_eq!(one(" export A = 'x y' # mine").as_deref(), Some("A:x y"));
+        assert_eq!(one("A=x#y # mine").as_deref(), Some("A:x#y"));
+        for bad in ["# A=1", "A=$(pass show a)", "A=\"${B}c\"", "A=1; export B=2", "A=\"x", "A='x' y"] {
+            assert_eq!(one(bad), None, "{bad}");
+        }
+        // What stands inside of a longer value is no line of its own.
+        let l = all("A=1\nPEM=\"-----BEGIN\nB=2\n-----END\"\r\nC=3\n");
+        assert_eq!(l.iter().map(|k| k.0.as_str()).collect::<Vec<_>>(), ["A", "C"]);
     }
 }

@@ -4,7 +4,8 @@
 
 use crate::forms::{Choice, Question, Space};
 use crate::host::{Msg, Send};
-use crate::os::{self, Listener, Stream};
+use crate::os::{self, Both, Listener, Stream};
+use crate::safe::Want;
 use crate::{secret, server};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,6 +56,8 @@ pub struct Request {
     pub session: String,
     pub q: Question,
     pub secret: Option<(String, PathBuf)>,
+    /// What the vault wants, if it is the one that asks.
+    pub want: Option<Want>,
     /// What was typed for a secret so far.
     pub typed: String,
     /// Since when it is the one that is shown.
@@ -63,7 +66,7 @@ pub struct Request {
     pub on: bool,
     /// Whether the answers are yes and no.
     plain: bool,
-    line: Stream,
+    line: Box<dyn Write + std::marker::Send>,
 }
 
 impl Request {
@@ -74,7 +77,23 @@ impl Request {
     /// Whether keys go into the box for a secret. Whoever is in the middle of a sentence when it comes up goes on with
     /// that sentence, until there is a short break.
     pub fn takes_keys(&self, last: Instant) -> bool {
-        self.secret.is_some() && (self.on || self.meant() && last.elapsed() > Duration::from_millis(800))
+        self.q.space == Some(Space::Secret) && (self.on || self.meant() && last.elapsed() > Duration::from_millis(800))
+    }
+    pub fn of_vault(n: u64, session: String, q: Question, want: Want, line: Box<dyn Write + std::marker::Send>) -> Self {
+        Self { n, session, q, secret: None, want: Some(want), typed: String::new(), seen: None, on: false, plain: false, line }
+    }
+    /// The user does not want to, or nobody can answer.
+    pub fn no(self) {
+        self.end(json!({"no": true}));
+    }
+    pub fn nobody(self, why: &str) {
+        self.end(json!({"nobody": why}));
+    }
+    fn end(self, mut v: Value) {
+        if self.want.is_some() {
+            v = json!({"do": "answer", "n": self.n << 1 >> 1, "nobody": !v["nobody"].is_null()});
+        }
+        self.reply(v);
     }
     pub fn reply(mut self, v: Value) {
         let _ = writeln!(self.line, "{v}");
@@ -111,8 +130,8 @@ pub fn listen(session: Option<String>, send: Send) {
 
 fn take(line: Stream, send: Send) {
     static COUNT: AtomicU64 = AtomicU64::new(1);
-    let Ok(copy) = line.try_clone() else { return };
-    let mut read = BufReader::new(copy.take(200_000));
+    let line = Both::new(line);
+    let mut read = BufReader::new(line.clone().take(200_000));
     let mut t = String::new();
     if read.read_line(&mut t).is_err() {
         return;
@@ -132,7 +151,7 @@ fn take(line: Stream, send: Send) {
         about.insert(0, clean(&short.unwrap_or(file.clone()).to_string_lossy()));
     }
     let q = Question::new(clean(&w.ask), about, list, space);
-    send(Msg::Request(Box::new(Request { n, session: w.session, q, secret: w.secret, typed: String::new(), seen: None, on: false, plain, line })));
+    send(Msg::Request(Box::new(Request { n, session: w.session, q, secret: w.secret, want: None, typed: String::new(), seen: None, on: false, plain, line: Box::new(line) })));
     // Nothing more comes, only the end: the program was stopped, or it has its answer.
     let _ = read.read_line(&mut t);
     send(Msg::RequestGone(n));

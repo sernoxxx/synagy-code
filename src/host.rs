@@ -1,6 +1,6 @@
 //! The way to the server that the agents live in: asking it things, following what changes, and live terminals.
 
-use crate::os::{self, Stream};
+use crate::os::{self, Both, Stream};
 use crate::parts::Place;
 use crate::server;
 use base64::Engine;
@@ -45,6 +45,8 @@ pub enum Start {
     Shell,
     /// The program of a known agent.
     Kind(&'static str),
+    /// The same, with a key from the vault: its variable, or which key goes into it.
+    Keyed(&'static str, String),
     Own { name: String, command: String },
 }
 
@@ -61,6 +63,8 @@ pub enum Msg {
     /// A program asks the user something, and it is gone or has its answer.
     Request(Box<crate::request::Request>),
     RequestGone(u64),
+    /// The vault has something to say.
+    Vault(Value),
     /// Everything that agents have running, by session.
     Runs(Vec<(String, Vec<crate::runs::Run>)>),
     /// The model and effort of a session.
@@ -269,6 +273,12 @@ impl Host {
             let (own, bare) = match what {
                 Start::Shell => (None, None),
                 Start::Kind(program) => (None, Some(reach(program))),
+                // PowerShell only waits for the smaller program, and only the first word of a line needs a sign for a path.
+                Start::Keyed(program, key) => {
+                    let me = reach(if cfg!(windows) { "syc" } else { "scode" });
+                    let own = alone(program).map_or(String::new(), |a| format!(" {a}"));
+                    (None, Some(format!("{me} vault run {key} -- {}{own}", reach(program).trim_start_matches("& "))))
+                }
                 Start::Own { name, command } => (Some(name), Some(command)),
             };
             // A server from before an update only knows `run`.
@@ -281,6 +291,17 @@ impl Host {
             }
         });
     }
+}
+
+/// OpenCode 2 has a service in the background that asks the models, and that one would not know the key.
+pub fn alone(program: &str) -> Option<&'static str> {
+    let version = || crate::limits::run({ let mut c = crate::limits::program(program); c.arg("--version"); c }, "", 10).unwrap_or_default();
+    (program == "opencode" && second(&version())).then_some("--standalone")
+}
+/// Whether this is version 2 or newer: "opencode v2.2.5", or only "1.4.0".
+fn second(t: &str) -> bool {
+    let n = t.split_whitespace().last().unwrap_or_default().trim_start_matches('v').split('.').next().and_then(|n| n.parse::<u32>().ok());
+    n.is_some_and(|n| n > 1)
 }
 
 /// How a shell finds this program: by its name, or by its whole path if PATH does not lead there.
@@ -296,15 +317,15 @@ fn reach(program: &str) -> String {
 
 /// A live terminal: its frames come over one connection, and the keys go back over the same one.
 pub struct Live {
-    line: Option<Stream>,
+    line: Option<Both>,
     pub size: (usize, usize),
 }
 
 impl Live {
     pub fn open(h: &Host, id: &str, gen: u64, size: (usize, usize), send: Send) -> std::io::Result<Self> {
-        let mut line = Stream::connect(&h.socket)?;
+        let mut line = Both::new(Stream::connect(&h.socket)?);
         writeln!(line, "{}", json!({"method": "attach", "params": {"id": id, "cols": size.0, "rows": size.1, "parts": true}}))?;
-        let mut from = BufReader::new(line.try_clone()?);
+        let mut from = BufReader::new(line.clone());
         let id = id.to_string();
         std::thread::spawn(move || {
             let mut head = String::new();
@@ -365,5 +386,15 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_the_second_version() {
+        assert_eq!(["opencode v2.2.5\n", "3.0", "1.4.0", "opencode v1.18.2", "", "no"].map(second), [true, true, false, false, false, false]);
     }
 }

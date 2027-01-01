@@ -10,6 +10,7 @@ words = true           # new text lights up for a moment
 text = 13.0            # size of the terminal text
 copy_on_select = true  # text selected with the mouse is copied right away
 programs_ask = true    # programs may ask you something in their session, see ask.md
+vault_auto = true      # sessions use SSH keys and passwords from the vault without asking, see vault.md
 context = true         # how full the context of a session is, in its head
 subscriptions = ["claude", "codex"]  # limits to show, see limits.md
 limits_command = ""    # see limits.md
@@ -117,7 +118,7 @@ English, Deutsch, Español, Français, Italiano, Português (Brasil), Nederlands
 
 The letters come from the fonts of the computer. If it has none for a language, the window stays in English and says so. Found a wrong word? The texts are in [assets/lang](../assets/lang), one file per language.
 
-The settings window also has pages for [your own agents](agents.md), [voice input](speaking.md), [Prompt Boost](prompt-boost.md) and [limits](limits.md).
+The settings window also has pages for [your own agents](agents.md), [voice input](speaking.md), [Prompt Boost](prompt-boost.md), [limits](limits.md) and [the vault](vault.md).
 
 ## The bar at the bottom right
 

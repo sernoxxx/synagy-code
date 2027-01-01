@@ -55,9 +55,10 @@ Tell your agents about it, for example in `CLAUDE.md` or `AGENTS.md`. More in [A
 ```sh
 scode ask "Deploy now?"                      # a card in the session, and the program goes on with your answer
 scode secret OPENAI_API_KEY                  # you type it into the window, and not into the chat
+scode vault run OPENAI_API_KEY -- ./draw.py  # it uses the key from the vault, and never has it
 ```
 
-More in [Programs that ask](docs/ask.md).
+More in [Programs that ask](docs/ask.md) and [The vault](docs/vault.md).
 
 ## See who needs you
 

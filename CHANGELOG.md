@@ -2,6 +2,14 @@
 
 # Changelog
 
+## 0.5.9
+
+- An agent uses SSH keys and passwords from Synagy Vault without asking. For an API key it asks once, and your yes counts for the whole session. You can turn on the question for SSH keys and passwords in the settings under Vault.
+- You no longer have to type the keys that you have already: Synagy Vault finds them in files such as .env, in ~/.ssh and in exports of password managers. You choose what it takes over, and agents that help you with it only hear the names.
+- Synagy Code uses the keys in Synagy Vault as well: turn on OpenRouter under Limits, for example, and the key that fits stands right below it. One click is enough. Agents such as OpenCode can start with one too.
+- Synagy Vault only needs your phone once while your sessions run, no longer after each update or when the screen was locked. If you closed the window in between, your password is enough.
+- Synagy Vault keeps your keys encrypted on your computer, and agents can use your API and SSH keys without ever seeing them. The window asks you first. The normal level for SSH keys and passwords opens with a password, the deep one for API keys only with your phone or a security key.
+
 ## 0.5.8
 
 - What an agent or a program asks always stands above the text field now, never on top of it. A question that is too long for its session can be scrolled, and the buttons for the answers stay in sight. In a small card `+2` says that there are more answers.

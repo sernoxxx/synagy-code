@@ -27,7 +27,9 @@ case "$target" in
         sed "s/VERSION/$version/" assets/Info.plist >"$app/Contents/Info.plist"
         codesign --force --sign - "$app/Contents/MacOS/syc"
         codesign --force --sign - "$app/Contents/MacOS/synagy-talk"
-        codesign --force --sign - "$app"
+        # With the hardened runtime no other program of the user can read its memory, and with it the keys in the vault. What
+        # it would forbid too stands in the list: the microphone, and the engine for speech, which somebody else signed.
+        codesign --force --options runtime --entitlements assets/entitlements.plist --sign - "$app"
         file="$name.tar.gz"
         COPYFILE_DISABLE=1 tar --uid 0 --gid 0 -czf "dist/$file" -C dist synagy-code
         ;;

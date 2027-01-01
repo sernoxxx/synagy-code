@@ -1,0 +1,71 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Synagy Vault</title>
+<style nonce="{{NONCE}}">
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0b0d; color: #ededf0; font: 16px/1.55 system-ui, sans-serif; }
+  main { max-width: 480px; padding: 32px; }
+  h1 { font-size: 26px; line-height: 1.25; margin: 0 0 12px; }
+  p { margin: 0 0 24px; color: #b4b4bd; }
+  button { font: inherit; font-weight: 600; padding: 10px 22px; border: 0; border-radius: 12px; background: #ededf0; color: #0b0b0d; cursor: pointer; }
+  button:focus-visible { outline: 2px solid #5b9dff; outline-offset: 3px; }
+  code { display: block; margin: 0 0 24px; padding: 18px 20px; border: 1px solid #33333a; border-radius: 12px; font: 600 21px/1.6 ui-monospace, monospace; letter-spacing: .04em; color: #ededf0; }
+  [hidden] { display: none; }
+  @media print { body { display: block; background: none; color: #000; } p, code { color: #000; } button { display: none; } }
+</style>
+<main>
+  <h1 id="title" dir="auto"></h1>
+  <p id="text" dir="auto"></p>
+  <code id="code" hidden></code>
+  <button id="go"></button>
+</main>
+<script nonce="{{NONCE}}">
+const d = {{DATA}}, $ = id => document.getElementById(id);
+const bytes = t => Uint8Array.from(atob(t.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const text = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+const show = (title, more, button) => { $('title').textContent = title; $('text').textContent = more; $('go').hidden = !button; $('go').textContent = button || ''; };
+const first = c => c.getClientExtensionResults().prf?.results?.first;
+// Loaded again, this page counts as opened twice. So its address does not stay in the browser.
+const here = location.pathname;
+history.replaceState(null, '', '/');
+let made;
+async function ask() {
+  const prf = { eval: { first: bytes(d.ask) } }, challenge = crypto.getRandomValues(new Uint8Array(32));
+  const ids = d.ids.map(id => ({ type: 'public-key', id: bytes(id) }));
+  if (d.connect && !made) {
+    const c = await navigator.credentials.create({ publicKey: {
+      challenge, rp: { id: 'localhost', name: 'Synagy Code' }, user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'Synagy Vault', displayName: 'Synagy Vault' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }], excludeCredentials: ids,
+      authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' }, hints: ['hybrid', 'security-key'], extensions: { prf }, timeout: 180000 } });
+    if (!c.getClientExtensionResults().prf?.enabled && !first(c)) throw new Error('prf');
+    made = { id: c.rawId, key: first(c) };
+  }
+  // Some only answer with their key when they are asked a second time.
+  if (!made?.key) {
+    const c = await navigator.credentials.get({ publicKey: { challenge, rpId: 'localhost', allowCredentials: made ? [{ type: 'public-key', id: made.id }] : ids, userVerification: 'required', hints: ['hybrid', 'security-key'], extensions: { prf }, timeout: 180000 } });
+    if (!first(c)) throw new Error('prf');
+    made = { id: c.rawId, key: first(c) };
+  }
+  const r = await fetch(here, { method: 'POST', body: JSON.stringify({ word: d.word, id: text(made.id), key: text(made.key) }) });
+  return r.json();
+}
+async function go() {
+  $('go').disabled = true;
+  try {
+    const r = await ask();
+    if (r.code) {
+      show(d.code, d.code_text, d.print);
+      $('code').textContent = r.code;
+      $('code').hidden = false;
+      $('go').onclick = () => print();
+    } else if (r.ok) show(d.done, d.close); else throw new Error('no');
+  } catch (e) {
+    if (!d.connect) made = null;
+    show(d.title, d.cannot, d.go);
+  }
+  $('go').disabled = false;
+}
+show(d.title, d.text, d.go);
+$('go').onclick = go;
+</script>

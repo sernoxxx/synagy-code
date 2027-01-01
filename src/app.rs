@@ -184,6 +184,7 @@ pub enum Act {
     Subscribe(&'static str),
     /// The copied key belongs to this service.
     KeyFor(&'static str),
+    Vault(crate::safe::Do),
     AddAgent,
     RemoveAgent(usize),
     /// Sends a quick command.
@@ -504,6 +505,9 @@ pub struct App {
     pub now: f64,
     /// When the last key was pressed.
     pub key_at: Instant,
+    pub safe: crate::safe::Safe,
+    /// When the vault was started again.
+    pub safe_at: f64,
     pub awake: bool,
     pub window_focus: bool,
     pub voice: Voice,
@@ -660,6 +664,8 @@ impl App {
             numbers: vec![],
             now: 0.0,
             key_at: Instant::now(),
+            safe: Default::default(),
+            safe_at: -9.0,
             awake: true,
             window_focus: true,
             voice: Voice::Off,
@@ -958,6 +964,7 @@ impl App {
         }
         if !self.known {
             self.known = true;
+            self.safe.catch_up();
             let saved = self.saved();
             if saved.session == self.host.session.clone().unwrap_or_default() {
                 self.order.sort_by_key(|i| saved.order.iter().position(|o| o == i).unwrap_or(usize::MAX));
@@ -1840,6 +1847,11 @@ impl App {
         }
         self.clip.as_mut()
     }
+    pub fn clip_clear(&mut self) {
+        if let Some(c) = self.clipboard() {
+            let _ = c.clear();
+        }
+    }
     pub fn clip_text(&mut self) -> String {
         self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default()
     }
@@ -2026,7 +2038,7 @@ impl App {
             s.draft.clear();
         }
     }
-    fn use_voice(&mut self, id: &str) {
+    pub fn use_voice(&mut self, id: &str) {
         self.cfg.voice = id.into();
         self.cfg.save();
         if self.card == Some(Card::Settings) { self.form.page = None } else { self.card = None }
@@ -2056,6 +2068,9 @@ impl App {
                 n.feed(text.as_bytes(), true);
                 let first = s.source.rows == 0;
                 s.source = n;
+                if let Some(b) = s.source.input_box().filter(|b| b.text.is_empty()) {
+                    s.mode = s.source.mode(s.pane.agent.as_deref().unwrap_or(""), &b);
+                }
                 let (asked, form) = (s.question.clone(), s.form);
                 s.read();
                 let rings = s.form && !form && !first;
@@ -2076,6 +2091,7 @@ impl App {
             }
             Msg::Request(r) => self.requested(*r),
             Msg::RequestGone(n) => self.request_gone(n),
+            Msg::Vault(v) => self.vault_said(v),
             Msg::Frame(id, gen, w, h, bytes) => self.live_frame(id, gen, w, h, bytes),
             Msg::Place(id, gen, mut p) => {
                 if let Some(s) = self.at(&id).map(|i| &mut self.sessions[i]).filter(|s| s.gen == gen) {
@@ -2242,6 +2258,7 @@ impl App {
                 }
             }
             Msg::Created(id) => {
+                self.has_started(&id);
                 let at = self.want.take().and_then(|w| w.1);
                 self.want = Some((id, at));
             }
@@ -2652,7 +2669,10 @@ impl App {
                         Some(o) => Start::Own { name: o.name.trim().into(), command: o.command.trim().into() },
                         None => return,
                     },
-                    Act::Start(Some(k)) => Start::Kind(AGENTS[k].1),
+                    Act::Start(Some(k)) => match self.starts_with(AGENTS[k].0) {
+                        Some(key) => Start::Keyed(AGENTS[k].1, key),
+                        None => Start::Kind(AGENTS[k].1),
+                    },
                     _ => Start::Shell,
                 };
                 let with = if let Act::Start(Some(k)) = a { Some((AGENTS[k].0, last::start(AGENTS[k].0))) } else { None };
