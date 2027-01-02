@@ -28,7 +28,7 @@ The list for new sessions has every agent whose command is found on this compute
 
 ## Model and effort
 
-Both stand in the text field of a session. Click them to pick another, always from what this agent offers. Pull the effort with the mouse or turn it with the wheel. This works with Claude Code, Codex, Antigravity, OpenCode and Hermes, and it is done with the agent's own command. What that means for each of them stands under [Good to know](good-to-know.md).
+Both stand in the text field of a session. Click them to pick another, always from what this agent offers. Pull the effort with the mouse or turn it with the wheel. This works with Claude Code, Codex, Antigravity, OpenCode, Grok and Hermes, and it is done with the agent's own command. What that means for each of them stands under [Good to know](good-to-know.md).
 
 What an agent has beside its levels stands below them as a switch: **Ultracode** in Claude Code, **Fast** and **Persistent** in Codex, for the models that offer them. Ultracode and Fast use more of your limit. Fast and Persistent only count for the session you turn them on in.
 

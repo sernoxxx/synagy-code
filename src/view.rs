@@ -766,6 +766,7 @@ impl App {
             s.small_cols = cols.max(8);
             s.small = term::small(&s.source, s.small_cols, s.question.is_none());
         }
+        s.small.ground = s.source.ground.filter(|_| s.pane.agent.is_some());
         self.b.alpha = o;
         self.b.soft = [r.y + 46.0, r.y + 70.0, r.bottom() - foot + 2.0, r.bottom() - foot + 16.0];
         let top = (r.bottom() - foot + s.small_off.x) * self.scale - s.small.rows as f32 * ch;
@@ -811,6 +812,8 @@ impl App {
         let now = self.now as f32;
         let glow = self.cfg.glow;
         let power = self.cfg.motion.strength;
+        // An agent that fills the whole screen with a colour of its own would cover the window, so that one is left out.
+        let ground = s.ground.filter(|_| !plain);
         if let Some(l) = over {
             self.link_light(l, x0, y0, cw, ch);
         }
@@ -828,7 +831,7 @@ impl App {
                 while c < s.cols && bg(c) == b {
                     c += 1;
                 }
-                if b != term::DEFAULT && b != 0 {
+                if b != term::DEFAULT && b != 0 && Some(b) != ground {
                     self.b.cell([x0 + a as f32 * cw, y, (c - a) as f32 * cw, ch], if b == WRITING { tx() } else { rgb(theme::cell(b), 1.0) });
                 }
             }

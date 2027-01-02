@@ -1158,11 +1158,12 @@ impl App {
         let e = effort.unwrap_or(used.effort.clone());
         let e = if m.efforts.contains(&e) { e } else { String::new() };
         let s = &mut self.sessions[i];
-        let new = Used { model: if whole { m.name.clone() } else { used.model.clone() }, effort: e.clone(), persistent: false, ..used };
+        let new = Used { model: if whole { m.name.clone() } else { used.model.clone() }, effort: e.clone(), persistent: false, fast: used.fast && m.extras.contains(&Extra::Fast), ..used };
+        let fast = new.fast;
         if whole {
             s.wanted = Some((new.clone(), s.uses()));
         }
-        self.tell_agent(i, new, move |h, id| models::change(h, id, agent, &m, &e, whole));
+        self.tell_agent(i, new, move |h, id| models::change(h, id, agent, &m, &e, fast, whole));
     }
 
     /// Turns something of the agent on or off, whichever it is not.
@@ -1175,8 +1176,9 @@ impl App {
         }
         let used = self.sessions[i].uses();
         let Some(m) = self.models_of(id).into_iter().find(|m| models::same(m, &used.model) && m.extras.contains(&x)) else { return };
+        let Some(agent) = self.sessions[i].pane.agent.as_deref().and_then(models::known) else { return };
         let on = !used.has(x);
-        self.tell_agent(i, used.with(x, on), move |h, id| models::turn(h, id, &m, x, on));
+        self.tell_agent(i, used.with(x, on), move |h, id| models::turn(h, id, agent, &m, x, on));
     }
 
     /// Shows what was picked right away, while the agent is told.
@@ -2067,7 +2069,7 @@ impl App {
                 let mut n = Screen::new(longest, 0);
                 n.feed(text.as_bytes(), true);
                 let first = s.source.rows == 0;
-                s.source = n;
+                s.source = n.beside().unwrap_or(n);
                 if let Some(b) = s.source.input_box().filter(|b| b.text.is_empty()) {
                     s.mode = s.source.mode(s.pane.agent.as_deref().unwrap_or(""), &b);
                 }
@@ -3601,6 +3603,8 @@ impl App {
         }
         self.revive();
         let now = self.now;
+        // Esc stops an agent. Grok only says then that it wants Ctrl+C for that.
+        let b = if b == [0x1b] && self.focused().is_some_and(|s| s.pane.agent.as_deref() == Some("grok") && s.busy() && !s.raw() && !s.agent_asks()) { &[3] } else { b };
         if let Some(s) = self.focused_mut().filter(|_| b == [0x1b] || b == [3]) {
             s.stopped = now;
         }

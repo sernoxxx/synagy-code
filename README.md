@@ -80,7 +80,7 @@ Click the microphone, speak, click again. Your words land in the text field, whe
 
 ## Pick the model, pull the effort
 
-Both stand in the text field, always with what this agent offers. The higher the effort, the stronger it glows. Claude Code, Codex, Antigravity, OpenCode and Hermes.
+Both stand in the text field, always with what this agent offers. The higher the effort, the stronger it glows. Claude Code, Codex, Antigravity, OpenCode, Grok and Hermes.
 
 ![The effort of an agent is pulled from low to max](docs/effort.webp)
 

@@ -110,6 +110,16 @@ pub fn record(_: &[i32]) -> Option<PathBuf> {
     None
 }
 
+/// Grok has it in the line at the top: "~/app      27k / 256k │ [Dashboard]".
+pub fn grok(t: &str) -> Option<Full> {
+    let line = t.lines().find(|l| !l.trim().is_empty())?;
+    line.split('│').find_map(|p| {
+        let (a, of) = p.trim_end().rsplit_once(" / ")?;
+        let used = a.rsplit(' ').next().filter(|u| *u != "0")?;
+        Some(Full { used: tokens(used)?, of: tokens(of)? })
+    })
+}
+
 /// Some agents say at the foot of their screen how much is left: "73% context left".
 pub fn on_screen(t: &str) -> Option<Full> {
     let rows: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -126,6 +136,15 @@ pub fn on_screen(t: &str) -> Option<Full> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn grok_counts_at_the_top() {
+        let full = |t: &str| grok(&format!("\n  ~/app          {t} │ [Dashboard]\n\n  ❯ 1 / 2\n"));
+        assert_eq!(full("27k / 256k"), Some(Full { used: 27_000, of: 256_000 }));
+        assert_eq!(full("1.2M / 2.0M"), Some(Full { used: 1_200_000, of: 2_000_000 }));
+        // Before the first answer there is nothing to tell, and a folder is no number.
+        assert_eq!((full("0 / 256k"), grok("  ~/a / b\n  27k / 256k"), grok("")), (None, None, None));
+    }
 
     #[test]
     fn claude_sums_up_where_its_settings_say() {

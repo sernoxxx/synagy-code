@@ -268,10 +268,14 @@ impl Session {
     /// Takes over what the server reports. Returns true when the state changed.
     pub fn update(&mut self, p: Pane) -> bool {
         let folder = Some(os::last(&p.cwd)).filter(|f| !f.is_empty()).unwrap_or("/").to_string();
+        let mut p = p;
+        if p.agent.as_deref() == Some("grok") {
+            p.title = of_grok(&p.title, matches!(p.status, Status::Working | Status::Blocked)).unwrap_or(&self.name).to_string();
+        }
         let own = |t: &str| {
             let l = t.trim().to_lowercase();
             // Titles that say nothing: the program's own name, a path, a shell prompt.
-            let dull = ["claude", "claude code", "codex", "gemini", "antigravity", "opencode", "bash", "zsh", "fish"];
+            let dull = ["claude", "claude code", "codex", "gemini", "antigravity", "opencode", "grok", "bash", "zsh", "fish"];
             l.len() > 2 && !dull.contains(&l.as_str()) && !l.contains('~') && !l.contains(os::SEPARATORS) && l != folder.to_lowercase()
         };
         self.name = if p.id == crate::web::ID { p.title.clone() } else if p.agent.is_some() && own(&p.title) { p.title.trim().to_string() } else { folder.clone() };
@@ -492,9 +496,34 @@ impl Session {
     }
 }
 
+/// Grok writes what it does in front of the name of the conversation, and its own behind it: "Thinking - Fix the login -
+/// grok", and "Action required - ⠋ - " before that while it asks. None while the conversation has no name yet.
+fn of_grok(t: &str, acts: bool) -> Option<&str> {
+    let mut t = match t.trim().strip_suffix(" - grok") {
+        Some(t) if acts => t,
+        t => return Some(t.unwrap_or("grok")),
+    };
+    loop {
+        let (first, rest) = t.split_once(" - ")?;
+        t = rest;
+        if first != "Action required" && first.chars().count() > 1 {
+            return Some(t);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_of_grok_is_called_like_its_conversation() {
+        assert_eq!((of_grok("grok", false), of_grok("grok", true)), (Some("grok"), Some("grok")));
+        assert_eq!(of_grok("Fix the login - part 2 - grok", false), Some("Fix the login - part 2"));
+        assert_eq!(of_grok("Thinking - Fix the login - part 2 - grok", true), Some("Fix the login - part 2"));
+        assert_eq!(of_grok("Action required - ⠋ - Delete it… - Fix the login - grok", true), Some("Fix the login"));
+        assert_eq!(of_grok("Thinking… - grok", true), None);
+    }
 
     fn agent(text: &str) -> Screen {
         let rule = "────────────────────";
