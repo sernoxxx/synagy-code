@@ -204,6 +204,8 @@ words! {
     per_picture: "Paid per picture", "Kostet pro Bild";
     not_there: "Not set up", "Nicht eingerichtet";
     limits: "Used so far, and when it starts again", "Verbraucht und wann es neu startet";
+    limits_show: "Show in bar", "In der Leiste";
+    highest: "Highest", "Höchstes";
     pace_until: "Too fast, lasts only until {}", "Zu schnell, reicht nur bis {}";
     pace_fits: "At this pace it lasts just right", "Bei diesem Tempo reicht es genau";
     pace_spare: "Room to spare, about {} % will be left", "Noch Luft, etwa {} % bleiben übrig";

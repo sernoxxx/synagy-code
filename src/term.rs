@@ -448,9 +448,9 @@ impl Screen {
                 if w.is_empty() { "manual".into() } else { w }
             }
             // "╰──── Grok 4.7 (high) · Fast · plan ─╯", and no word for it where it asks before it acts.
-            "grok" => {
+            "grok" | "cursor" => {
                 let l = (b.from..b.low).rev().map(|r| self.line(r)).find(|l| crate::models::edge(l).is_some())?;
-                crate::models::edge(&l)?.skip(1).filter(|w| *w != "Fast").last().unwrap_or("agent").to_string()
+                crate::models::edge(&l)?.skip(1).filter(|w| !w.eq_ignore_ascii_case("Fast")).last().unwrap_or("agent").to_string()
             }
             // "Build · Claude Sonnet 5.5 Anthropic · low"
             "opencode" | "kilo" => {
@@ -522,7 +522,8 @@ fn edge(r: &[Cell], half: char) -> bool {
     let n = r.iter().filter(|c| c.c == half).count();
     // Grok writes its model and its mode into the lower edge, and in a narrow session they take most of it.
     let mut own = r.iter().filter(|c| c.c != ' ');
-    let round = own.next().is_some_and(|c| c.c == '╰') && own.next_back().is_some_and(|c| c.c == '╯') && r.iter().filter(|c| c.c == '─').count() >= 8;
+    let ends = own.next().map(|c| c.c).zip(own.next_back().map(|c| c.c));
+    let round = matches!(ends, Some(('╭', '╮') | ('╰', '╯'))) && r.iter().filter(|c| c.c == '─').count() >= 2;
     rule(r) || round || n > 20 && n * 10 > r.iter().filter(|c| c.c != ' ').count() * 9
 }
 
@@ -875,10 +876,14 @@ mod tests {
         assert_eq!(at("", "Grok 4.7 (high) · Fast"), (2, 5, "".into(), "Agent".into()));
         assert_eq!(at("/mod", "Grok 4.7 (high) · Fast · always-approve"), (2, 5, "/mod".into(), "Always approve".into()));
         assert_eq!(at("", "Auto · plan").3, "Plan");
+        // In a narrow session only a few dashes remain on the lower edge.
+        let narrow = screen(56, &format!("  Done.\n  ╭{}╮\n  │ ❯ {:<46}│\n  ╰── Claude Opus 5.6 (high) · Fast · auto-review ─╯", "─".repeat(50), ""));
+        let nb = narrow.input_box().unwrap();
+        assert_eq!((nb.from, nb.low, narrow.mode("grok", &nb).as_deref(), narrow.mode("cursor", &nb).as_deref()), (1, 4, Some("Auto review"), Some("Auto review")));
         // On a wide screen its list of sessions stands at the left.
         let row = |l: &str, r: &str| format!(" {l:<20}│  {r}\n");
         let bar = "─".repeat(30);
-        let s = screen(70, &[row("+ New Agent  [Hide]", "~/app     27k / 256k"), row("Sessions", ""), row("> Fix it - 1", &format!("╭{bar}──╮")), row("  Other ❯ one", &format!("│ ❯ {:<29}│", "hi")), row("", &format!("╰{bar} Auto · plan ─╯")), row("Search", "Shift+Tab:mode")].concat());
+        let s = screen(70, &[row("+ New Agent  [Hide]", "~/app     27k / 256k"), row("Sessions", ""), row("> Fix it - 1", &format!("╭{bar}{}╮", "─".repeat(14))), row("  Other ❯ one", &format!("│ ❯ {:<41}│", "hi")), row("", &format!("╰{bar} Auto · plan ─╯")), row("Search", "Shift+Tab:mode")].concat());
         let b = s.input_box().unwrap();
         assert_eq!((b.from, b.low, b.text.as_str(), s.mode("grok", &b).as_deref()), (2, 5, "hi", Some("Plan")));
         assert_eq!((s.beside().unwrap().line(1).as_str(), s.beside().unwrap().beside().is_none()), ("", true));

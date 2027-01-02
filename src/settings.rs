@@ -145,6 +145,8 @@ pub enum Pick {
     Sound(usize),
     /// A button of the bar at the bottom right.
     Tool(Tool),
+    /// Which limit window is shown in the bar at the bottom right.
+    LimitBar(&'static str),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -328,6 +330,7 @@ impl App {
                 self.limits.push(l.clone());
             }
         }
+        limits::sort(&mut self.limits);
         let now: Vec<(String, u32)> = self.limits.iter().flat_map(|l| l.bars.iter().map(|b| (format!("{} {}", l.name, b.label), b.used))).collect();
         // Not for one that was full already when the window opened.
         if now.iter().any(|(k, used)| *used >= 100 && self.filled.get(k).is_some_and(|b| *b < 100)) {
@@ -736,6 +739,7 @@ impl App {
                 return;
             }
             Pick::Tool(t) => self.switch_tool(t),
+            Pick::LimitBar(v) => self.cfg.limits_show = v.into(),
             Pick::Sound(i) => {
                 let (name, .., sound) = sounds::ALL[i];
                 let on = !sounds::on(&self.cfg.sounds, name);
@@ -1030,6 +1034,22 @@ impl App {
     fn options(&self, text: T, l: Vec<(String, Pick, bool)>) -> Row {
         Row::Choice { text: self.lang.t(text).into(), options: l.into_iter().map(|(t, p, on)| (t, Act::Choose(p), on)).collect() }
     }
+    pub fn limits_show_row(&self) -> Row {
+        let l = self.lang;
+        let now = match self.cfg.limits_show.as_str() {
+            "5h" => "5h",
+            "week" => "week",
+            _ => "",
+        };
+        self.options(
+            T::limits_show,
+            vec![
+                (l.t(T::highest).into(), Pick::LimitBar(""), now.is_empty()),
+                ("5h".into(), Pick::LimitBar("5h"), now == "5h"),
+                (l.t(T::week).into(), Pick::LimitBar("week"), now == "week"),
+            ],
+        )
+    }
     fn toggle_row(&self, text: T, on: bool, t: Toggle) -> Row {
         Row::Switch { logo: None, text: self.lang.t(text).into(), on, act: Act::Toggle(t) }
     }
@@ -1209,7 +1229,7 @@ impl App {
                 v
             }
             (None, Tab::Limits) => {
-                let mut v = vec![];
+                let mut v = vec![self.limits_show_row(), Row::Title(String::new())];
                 for s in &SERVICES {
                     let on = self.subscribed(s.id, s.name);
                     v.push(Row::Switch { logo: Some(icons::logo(s.id).unwrap_or("")), text: s.name.into(), on, act: Act::Subscribe(s.id) });

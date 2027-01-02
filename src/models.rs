@@ -74,13 +74,17 @@ impl Used {
 pub type Lists = Arc<Mutex<HashMap<String, (Instant, Vec<Model>)>>>;
 
 /// Agents whose model can be changed while they run.
-pub const AGENTS: [&str; 6] = ["claude", "codex", "agy", "opencode", "grok", "hermes"];
+pub const AGENTS: [&str; 7] = ["claude", "codex", "agy", "opencode", "kilo", "grok", "hermes"];
 const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const HERMES: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// The name an agent is known by here.
 pub fn known(agent: &str) -> Option<&'static str> {
-    let a = if agent == "antigravity" { "agy" } else { agent };
+    let a = match agent {
+        "antigravity" => "agy",
+        "cursor" => "grok",
+        a => a,
+    };
     AGENTS.into_iter().find(|k| *k == a)
 }
 
@@ -115,10 +119,10 @@ pub fn load(lists: &Lists, agent: &'static str, send: &Send) {
             "claude" => claude(),
             "codex" => limits::ask_codex("model/list").map(|v| codex(&v)).unwrap_or_default(),
             "agy" => agy(&output("agy", &["--log-file", "/dev/null", "models"])),
-            "opencode" => {
-                let l = opencode(&output("opencode", &["models", "--verbose"]));
+            "opencode" | "kilo" => {
+                let l = opencode(&output(agent, &["models", "--verbose"]));
                 // Version 2 has only the names there. The rest comes from its own server.
-                if l.is_empty() { opencode_2(&serde_json::from_str(&output("opencode", &["api", "model.list"])).unwrap_or_default()) } else { l }
+                if l.is_empty() { opencode_2(&serde_json::from_str(&output(agent, &["api", "model.list"])).unwrap_or_default()) } else { l }
             }
             "grok" => limits::ask_grok().map(|v| grok(&v)).unwrap_or_default(),
             _ => hermes(),
@@ -277,8 +281,8 @@ pub fn watch(h: Host, agents: Agents, lists: Lists, send: Send) {
                     let t = if list.is_empty() { String::new() } else { screen(&h, &id) };
                     let own = if agent == "codex" { records.entry(id.clone()).or_default().look(|| context::record(&h.front(&id).unwrap_or_default())) } else { None };
                     let used = match agent {
-                        "opencode" => in_box(&t, &list),
-                        "grok" => on_edge(&t, &list),
+                        "opencode" | "kilo" => in_box(&t, &list),
+                        "grok" => on_edge(&t, &list).or_else(|| on_screen(&t, &list)),
                         _ => on_screen(&t, &list),
                     };
                     (used, own.or_else(|| if agent == "grok" { context::grok(&t) } else { context::on_screen(&t) }))
@@ -343,9 +347,9 @@ fn on_screen(t: &str, list: &[Model]) -> Option<Used> {
             }
         }
         let (m, end) = hit?;
-        let effort = row[end..].split([' ', '·']).map(str::to_lowercase).find(|w| m.efforts.contains(w)).unwrap_or_default();
+        let effort = row[end..].split([' ', '·', '(', ')']).map(str::to_lowercase).find(|w| m.efforts.contains(w)).unwrap_or_default();
         // Codex writes "low fast" or "persistent" right behind the model. What follows the dot is the folder.
-        let on = |x: Extra, word: &str| m.extras.contains(&x) && row[end..].split('·').next().is_some_and(|t| t.split_whitespace().any(|w| w == word));
+        let on = |x: Extra, word: &str| m.extras.contains(&x) && row[end..].split('·').next().is_some_and(|t| t.split_whitespace().any(|w| w.eq_ignore_ascii_case(word)));
         Some(Used { model: m.name.clone(), effort, fast: on(Extra::Fast, "fast"), persistent: on(Extra::Persistent, "persistent"), ..Default::default() })
     })
 }
@@ -366,8 +370,12 @@ fn on_edge(t: &str, list: &[Model]) -> Option<Used> {
     let mut l = t.lines().rev().find_map(edge)?;
     let first = l.next()?;
     let (name, effort) = first.strip_suffix(')').and_then(|t| t.rsplit_once(" (")).unwrap_or((first, ""));
-    let m = list.iter().find(|m| m.name == name)?;
-    Some(Used { model: name.into(), effort: effort.into(), fast: m.extras.contains(&Extra::Fast) && l.any(|w| w == "Fast"), ..Default::default() })
+    let m = list.iter().find(|m| m.name.eq_ignore_ascii_case(name))?;
+    let effort = match effort.trim().to_lowercase().as_str() {
+        "extra high" => "xhigh".into(),
+        e => e.into(),
+    };
+    Some(Used { model: m.name.clone(), effort, fast: m.extras.contains(&Extra::Fast) && l.any(|w| w.eq_ignore_ascii_case("Fast")), ..Default::default() })
 }
 
 /// What a command of Claude Code answers begins with this in the record.
@@ -567,7 +575,7 @@ pub fn change(h: &Host, id: &str, agent: &str, m: &Model, effort: &str, fast: bo
         "grok" => say(format!("/effort {effort}")),
         "hermes" if whole => say(format!("/model {} --session", m.id)),
         "hermes" => say(format!("/reasoning {effort}")),
-        _ => by_hand(h, id, m, effort, whole),
+        _ => by_hand(h, id, agent, m, effort, whole),
     }
 }
 
@@ -605,9 +613,9 @@ pub fn turn(h: &Host, id: &str, agent: &str, m: &Model, x: Extra, on: bool) -> R
     Ok(())
 }
 
-/// OpenCode has no command for it. Its own list is opened, and the row picked that really is this model:
+/// OpenCode and Kilo have no command for it. Their own list is opened, and the row picked that really is this model:
 /// the first one it finds may be a newer version.
-fn by_hand(h: &Host, id: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
+fn by_hand(h: &Host, id: &str, agent: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
     let put = |t: &str| h.ask("text", json!({"id": id, "text": t}));
     let press = |k: &[&str]| h.ask("keys", json!({"id": id, "keys": k}));
     let wait = |ok: &dyn Fn(&str) -> bool| {
@@ -617,7 +625,8 @@ fn by_hand(h: &Host, id: &str, m: &Model, effort: &str, whole: bool) -> Result<(
         })
     };
     let one = std::slice::from_ref(m);
-    let miss = || format!("OpenCode: {}?", m.name);
+    let label = if agent == "kilo" { "Kilo" } else { "OpenCode" };
+    let miss = || format!("{label}: {}?", m.name);
     if whole {
         put("/models")?;
         std::thread::sleep(Duration::from_millis(500));
@@ -752,9 +761,12 @@ mod tests {
         let at = |t: &str| on_edge(&format!("  Switched to Auto\n  ╭──────────╮\n  │ ❯ Auto   │\n  ╰─────{t}─╯\n\n  Shift+Tab:mode"), &l);
         let used = |model: &str, effort: &str, fast| Some(Used { model: model.into(), effort: effort.into(), fast, ..Default::default() });
         assert_eq!(at(" Grok 4.7 (xhigh) "), used("Grok 4.7", "xhigh", false));
+        assert_eq!(at(" Grok 4.7 (Extra High) "), used("Grok 4.7", "xhigh", false));
         assert_eq!(at(" Grok 4.7 (low) · Fast · always-approve "), used("Grok 4.7", "low", true));
         assert_eq!(at(" Auto · plan "), used("Auto", "", false));
         assert_eq!((at(" Grok 4.6 (low) "), at("")), (None, None));
+        assert_eq!(on_screen("Grok 4.7 (xhigh) · auto-review", &l), used("Grok 4.7", "xhigh", false));
+        assert_eq!((known("cursor"), known("kilo"), known("grok")), (Some("grok"), Some("kilo"), Some("grok")));
         assert_eq!(grok_to(&l[1], "low", false), "/model grok-4.7[fast=false] low");
         assert_eq!((grok_to(&l[1], "", true), grok_to(&l[0], "", false)), ("/model grok-4.7[fast=true]".into(), "/model default".into()));
     }

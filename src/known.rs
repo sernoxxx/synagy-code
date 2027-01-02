@@ -42,8 +42,11 @@ const OWNERS: [(&str, &str); 31] = [
 ];
 
 /// What stands in the name of a key, and where it goes. The longest one that fits counts.
-const KNOWN: [(&str, &str); 146] = [
+const KNOWN: [(&str, &str); 149] = [
     // Models
+    ("OPENCODE", "opencode.ai"),
+    ("CLINE", "api.cline.bot"),
+    ("FACTORY", "api.factory.ai"),
     ("OPENAI", "api.openai.com"),
     ("ANTHROPIC", "api.anthropic.com"),
     ("CLAUDE", "api.anthropic.com"),

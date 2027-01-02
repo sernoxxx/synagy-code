@@ -1190,7 +1190,7 @@ impl App {
     /// What the button for the model shows: session, model and effort. A narrow field only has room for the model.
     fn model_text(&mut self) -> Option<(String, String, String)> {
         let s = self.focused().filter(|_| !self.making).filter(|s| !s.bare())?;
-        crate::models::known(s.pane.agent.as_deref()?)?;
+        s.pane.agent.as_deref()?;
         let (id, used) = (s.id().to_string(), s.uses());
         let slim = self.field.goal().w < 600.0;
         let effort = if slim { String::new() } else { used.short() };
@@ -1373,7 +1373,8 @@ impl App {
         if l.is_empty() {
             return None;
         }
-        let mut widths = |tight: bool| -> Vec<f32> { l.iter().map(|q| if q.money.is_some() { 23.0 + self.t.width(&self.b, q.money.as_deref().unwrap_or(""), 14.0, 600) } else if tight { 26.0 } else { 34.0 + self.t.width(&self.b, &format!("{} %", q.tightest()), 14.0, 600) }).collect() };
+        let which = self.cfg.limits_show.clone();
+        let mut widths = |tight: bool| -> Vec<f32> { l.iter().map(|q| if q.money.is_some() { 23.0 + self.t.width(&self.b, q.money.as_deref().unwrap_or(""), 14.0, 600) } else if tight { 26.0 } else { 34.0 + self.t.width(&self.b, &format!("{} %", q.shown(&which)), 14.0, 600) }).collect() };
         let whole = |ws: &[f32]| ws.iter().sum::<f32>() + 18.0 * (ws.len() - 1) as f32 + 22.0;
         // Rings alone if there is no room for the numbers, and nothing that is cut in half.
         let mut ws = widths(tight);
@@ -1382,8 +1383,9 @@ impl App {
             ws = widths(true);
         }
         while ws.len() > 1 && whole(&ws) > room {
-            ws.pop();
-            l.pop();
+            let drop = l.iter().rposition(|q| !q.name.eq_ignore_ascii_case("openrouter")).unwrap_or(l.len() - 1);
+            ws.remove(drop);
+            l.remove(drop);
         }
         let w = whole(&ws).min(room).max(0.0);
         Some(Fit { list: l, ws, tight, w })
@@ -1395,8 +1397,10 @@ impl App {
         let body = Rect::new(r.x, r.cy() - 22.0, fit.w, 44.0);
         self.b.boxed(body, 22.0, veil(0.06 * k));
         self.b.clip = Rect::new(r.x, r.y, fit.w, r.h).cut(&self.tools.now());
+        let which = self.cfg.limits_show.clone();
         for (q, w) in fit.list.iter().zip(&fit.ws) {
-            let full = q.tightest() >= 80;
+            let used = q.shown(&which);
+            let full = used >= 80;
             let ink = mix(t2(), t1(), k);
             if let Some(m) = &q.money {
                 if let Some(p) = q.logo() {
@@ -1404,13 +1408,13 @@ impl App {
                 }
                 self.txt(x + 23.0, r.cy(), m, 14.0, 600, ink);
             } else {
-                self.b.ring(Rect::new(x, r.cy() - 13.0, 26.0, 26.0), 2.5, q.tightest().min(100) as f32 / 100.0, if full { rgb(0xff5148, 1.0) } else { theme::glow(0x3d8bff, 1.0) }, veil(0.13));
+                self.b.ring(Rect::new(x, r.cy() - 13.0, 26.0, 26.0), 2.5, used.min(100) as f32 / 100.0, if full { rgb(0xff5148, 1.0) } else { theme::glow(0x3d8bff, 1.0) }, veil(0.13));
                 match q.logo() {
                     Some(p) => self.icon(x + 13.0, r.cy(), p, 12.0, 0.0, ink),
                     None => self.mid(x + 13.0, r.cy(), &q.name.chars().take(1).collect::<String>(), 12.0, 700, ink),
                 }
                 if !fit.tight {
-                    self.txt(x + 34.0, r.cy(), &format!("{} %", q.tightest()), 14.0, 600, if full { warning() } else { ink });
+                    self.txt(x + 34.0, r.cy(), &format!("{} %", used), 14.0, 600, if full { warning() } else { ink });
                 }
             }
             x += w + 18.0;
@@ -1511,7 +1515,13 @@ impl App {
             }
             Card::Limits => {
                 let mut v = vec![Row::Title(l.t(T::limits).into())];
-                v.extend(self.limits.iter().filter(|q| self.shown(&q.name)).cloned().map(Row::Service));
+                let shown: Vec<_> = self.limits.iter().filter(|q| self.shown(&q.name)).cloned().collect();
+                let has_bars = shown.iter().any(|q| !q.bars.is_empty());
+                v.extend(shown.into_iter().map(Row::Service));
+                if has_bars {
+                    v.push(Row::Title(String::new()));
+                    v.push(self.limits_show_row());
+                }
                 v
             }
             Card::New { cwd, .. } => {

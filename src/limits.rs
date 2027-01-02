@@ -1,7 +1,7 @@
 //! Usage limits: how much of a plan is used, and when it starts again.
 //!
-//! Claude Code, Codex and Antigravity are asked themselves, so their sign-in stays with them. OpenRouter, z.ai and
-//! Kimi are asked with a key. For everything else a command of the user's choice prints one line per service:
+//! Claude Code, Codex, Antigravity, Grok and others are asked themselves, so their sign-in stays with them. OpenRouter,
+//! z.ai, Kimi and others are asked with a key. For everything else a command of the user's choice prints one line per service:
 //!
 //!   Claude 5h 17% (3h02) · Week 16% (Sat 01:00)
 //!   OpenRouter $18.82
@@ -85,7 +85,7 @@ pub struct Limit {
 
 impl Limit {
     pub fn logo(&self) -> Option<&'static str> {
-        crate::icons::logo(&self.name.to_lowercase())
+        crate::icons::logo(&self.name.to_lowercase().replace(' ', "-"))
     }
     /// The bar to say something about: the one that is used up first, or else the one with the longest window.
     pub fn outlook(&self, now: i64) -> Option<(&Bar, Outlook)> {
@@ -96,6 +96,36 @@ impl Limit {
     pub fn tightest(&self) -> u32 {
         self.bars.iter().map(|b| b.used).max().unwrap_or(0)
     }
+    /// The percentage to show in the bar: highest ("") or a chosen window ("5h" or "week"), falling back when absent.
+    pub fn shown(&self, which: &str) -> u32 {
+        let pick = match which {
+            "5h" => self
+                .bars
+                .iter()
+                .find(|b| b.label.eq_ignore_ascii_case("5h") || b.window == Some(5 * 3600))
+                .or_else(|| self.bars.iter().filter(|b| b.window.is_some_and(|w| w < 86400)).min_by_key(|b| b.window)),
+            "week" => self
+                .bars
+                .iter()
+                .find(|b| b.label.eq_ignore_ascii_case("week"))
+                .or_else(|| self.bars.iter().find(|b| b.window == Some(7 * 86400))),
+            _ => None,
+        };
+        pick.map_or_else(|| self.tightest(), |b| b.used)
+    }
+}
+
+/// Subscriptions stay on the left in their order, credit balances follow, and OpenRouter always stands at the far right.
+pub fn sort(list: &mut [Limit]) {
+    list.sort_by_key(|l| {
+        if l.name.eq_ignore_ascii_case("openrouter") {
+            2u8
+        } else if l.bars.is_empty() && l.money.is_some() {
+            1
+        } else {
+            0
+        }
+    });
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -114,11 +144,25 @@ pub struct Service {
     every: u64,
 }
 
-pub const SERVICES: [Service; 6] = [
+pub const SERVICES: [Service; 18] = [
     // Claude Code takes seconds to start, so it is asked less often.
     Service { id: "claude", name: "Claude", needs: Needs::Program("claude"), every: 10 },
     Service { id: "codex", name: "Codex", needs: Needs::Program("codex"), every: 3 },
     Service { id: "gemini", name: "Gemini", needs: Needs::Program("agy"), every: 3 },
+    // This is Cursor too: its program has become that of Grok.
+    Service { id: "grok", name: "Grok", needs: Needs::Program("grok"), every: 5 },
+    // GitHub's own program, because that of Copilot does not tell it.
+    Service { id: "copilot", name: "Copilot", needs: Needs::Program("gh"), every: 5 },
+    Service { id: "opencode", name: "OpenCode", needs: Needs::Key("OPENCODE_API_KEY", "https://opencode.ai/auth"), every: 5 },
+    Service { id: "hermes", name: "Hermes", needs: Needs::Program("hermes"), every: 5 },
+    Service { id: "kilo", name: "Kilo", needs: Needs::Program("kilo"), every: 5 },
+    Service { id: "amp", name: "Amp", needs: Needs::Program("amp"), every: 5 },
+    Service { id: "auggie", name: "Auggie", needs: Needs::Program("auggie"), every: 5 },
+    Service { id: "cline", name: "Cline", needs: Needs::Key("CLINE_API_KEY", "https://app.cline.bot"), every: 5 },
+    Service { id: "command-code", name: "Command Code", needs: Needs::Key("COMMAND_CODE_API_KEY", "https://commandcode.ai"), every: 5 },
+    Service { id: "droid", name: "Droid", needs: Needs::Key("FACTORY_API_KEY", "https://app.factory.ai/settings/api-keys"), every: 5 },
+    Service { id: "kiro", name: "Kiro", needs: Needs::Program("kiro-cli"), every: 10 },
+    Service { id: "muse", name: "Muse", needs: Needs::Program("muse"), every: 5 },
     Service { id: "openrouter", name: "OpenRouter", needs: Needs::Key("OPENROUTER_API_KEY", "https://openrouter.ai/keys"), every: 5 },
     Service { id: "zai", name: "z.ai", needs: Needs::Key("Z_AI_API_KEY", "https://z.ai/manage-apikey/apikey-list"), every: 5 },
     Service { id: "kimi", name: "Kimi", needs: Needs::Key("KIMI_CODE_API_KEY", "https://www.kimi.com/code/console"), every: 5 },
@@ -132,7 +176,7 @@ impl Service {
     /// Whether the program or the key is there.
     pub fn ready(&self) -> bool {
         match self.needs {
-            Needs::Program(p) => config::find(p).is_some(),
+            Needs::Program(p) => config::find(p).is_some() || (self.id == "grok" && config::find("cursor-agent").is_some()),
             Needs::Key(env, _) => config::key(self.id, env).is_some(),
         }
     }
@@ -257,6 +301,18 @@ fn look(s: &Source, command: &str) -> Result<Vec<Limit>, Problem> {
                 "claude" => claude(&run(ask_claude(), "", 60)?),
                 "codex" => codex(&ask_codex("account/rateLimits/read")?),
                 "gemini" => gemini(&read(&run(ask_agy(), "", 40)?)?),
+                "grok" => grok(&read(&run(ask(if config::find("grok").is_some() { "grok" } else { "cursor-agent" }, &["usage", "--json"]), "", 40)?)?),
+                "copilot" => copilot(&read(&run(ask("gh", &["api", "copilot_internal/user"]), "", 30)?)?),
+                "opencode" => windows(&get(s, "https://opencode.ai/zen/go/v1/usage", "Bearer ")?["usage"], &[("rolling", "5h"), ("weekly", "Week"), ("monthly", "Month")], "percent"),
+                "hermes" => hermes(&read(&run(ask("hermes", &["usage", "--json"]), "", 40)?)?),
+                "kilo" => kilo(&read(&run(ask("kilo", &["profile", "--json"]), "", 40)?)?),
+                "amp" => amp(&run(ask("amp", &["usage"]), "", 40)?),
+                "auggie" => auggie(&run(ask("auggie", &["account", "status"]), "", 40)?),
+                "cline" => cline(&get(s, "https://api.cline.bot/api/v1/users/me/plan/usage-limits", "Bearer ")?),
+                "command-code" => command_code(&get(s, "https://api.commandcode.ai/alpha/billing/credits", "Bearer ")?),
+                "droid" => windows(&get(s, "https://api.factory.ai/api/billing/limits", "Bearer ")?["limits"]["standard"], &[("fiveHour", "5h"), ("weekly", "Week"), ("monthly", "Month")], "usedPercent"),
+                "kiro" => kiro(&run(ask("kiro-cli", &["chat", "--no-interactive", "/usage"]), "", 40)?),
+                "muse" => muse(&read(&run(ask("muse", &["usage", "--json"]), "", 40)?)?),
                 // Only a key for managing the account may see its credit. Any other one knows about itself.
                 "openrouter" => match get(s, "https://openrouter.ai/api/v1/credits", "Bearer ") {
                     Err(Problem::Refused) => openrouter_key(&get(s, "https://openrouter.ai/api/v1/key", "Bearer ")?),
@@ -286,6 +342,12 @@ pub fn program(name: &str) -> Command {
 fn shell(command: &str) -> Command {
     let mut c = os::shell(command);
     c.current_dir(config::home());
+    c
+}
+/// A program that tells its limits by itself. It shall neither colour them nor sign in or renew itself for that.
+fn ask(name: &str, args: &[&str]) -> Command {
+    let mut c = program(name);
+    c.args(args).envs([("NO_COLOR", "1"), ("MUSE_LOGIN", "0"), ("MUSE_NO_AUTO_UPDATE", "1")]);
     c
 }
 /// Claude Code prints its own usage page, without a question to the model and without leaving a session behind.
@@ -369,9 +431,10 @@ pub fn ask_codex(what: &str) -> Result<Value, Problem> {
     let me = json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "synagy-code", "title": "Synagy Code", "version": crate::update::MINE}}});
     lines("codex", &["app-server"], &me, Some(&format!("{}\n{}", json!({"method": "initialized"}), json!({"id": 2, "method": what, "params": {}}))))
 }
-/// Grok tells its models as soon as an editor says hello. No session begins with that.
+/// Grok (and Cursor, which uses the same program) tells its models as soon as an editor says hello.
 pub fn ask_grok() -> Result<Value, Problem> {
-    lines("grok", &["agent", "stdio"], &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}), None)
+    let bin = if config::find("grok").is_some() { "grok" } else { "cursor-agent" };
+    lines(bin, &["agent", "stdio"], &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}), None)
 }
 
 /// Says `first` to a program, with the id 1, and `then`, with the id 2, once that is answered. The last answer counts.
@@ -497,6 +560,145 @@ fn gemini(v: &Value) -> Limit {
     }
     l.bars.sort_by_key(|b| b.label == "Week");
     l
+}
+
+/// Windows that stand side by side under their names, each with the percentage in `used` and when it starts again.
+fn windows(v: &Value, names: &[(&str, &str)], used: &str) -> Limit {
+    let bars = names.iter().filter_map(|(key, label)| {
+        let w = &v[*key];
+        Some(bar(label, w[used].as_f64()?, w["secondsRemaining"].as_i64().map_or_else(|| iso(&w["resetsAt"]), |s| When::At(now() + s))))
+    });
+    Limit { bars: bars.collect(), ..Default::default() }
+}
+
+fn grok(v: &Value) -> Limit {
+    let label = match v["period"].as_str() {
+        Some("monthly") => "Month",
+        Some("daily") => "Day",
+        _ => "Week",
+    };
+    Limit { bars: v["usedPercent"].as_f64().map(|p| bar(label, p, iso(&v["resetsAt"]))).into_iter().collect(), ..Default::default() }
+}
+
+/// What a plan does not limit, or does not have at all, gets no bar.
+fn copilot(v: &Value) -> Limit {
+    let again = v["quota_reset_date"].as_str().map_or(When::Unknown, |d| iso(&json!(format!("{}T00:00:00Z", d.get(..10).unwrap_or(d)))));
+    let bars = [("premium_interactions", "Month"), ("chat", "Chat")].iter().filter_map(|(key, label)| {
+        let q = &v["quota_snapshots"][*key];
+        let limited = q["unlimited"] != true && q["entitlement"].as_f64().is_some_and(|n| n > 0.0);
+        Some(Bar { window: Some(30 * 86400), ..bar(label, 100.0 - q["percent_remaining"].as_f64().filter(|_| limited)?, again.clone()) })
+    });
+    Limit { bars: bars.collect(), ..Default::default() }
+}
+
+/// Hermes tells those of the service it works with, such as "Session" and "Weekly" of Codex.
+fn hermes(v: &Value) -> Limit {
+    let bars = v["windows"].as_array().into_iter().flatten().filter_map(|w| {
+        let label = match w["label"].as_str()? {
+            "Session" | "Current session" => "5h",
+            "Weekly" | "Current week" => "Week",
+            l => l,
+        };
+        Some(bar(label, w["used_percent"].as_f64()?, iso(&w["resets_at"])))
+    });
+    let details = v["details"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let money = details.filter(|d| d.to_lowercase().contains("balance")).find_map(|d| found(r"\$[\d,.]*\d", d).map(|m| m[0].clone()));
+    Limit { bars: bars.collect(), money, ..Default::default() }
+}
+
+fn kilo(v: &Value) -> Limit {
+    Limit { money: v["balance"].as_f64().map(|m| format!("${m:.2}")), ..Default::default() }
+}
+
+fn cline(v: &Value) -> Limit {
+    let bars = v["data"]["limits"].as_array().into_iter().flatten().filter_map(|w| {
+        let label = match w["type"].as_str()? {
+            "five_hour" => "5h",
+            "weekly" => "Week",
+            "monthly" => "Month",
+            _ => return None,
+        };
+        Some(bar(label, w["percentUsed"].as_f64()?, iso(&w["resetsAt"])))
+    });
+    Limit { bars: bars.collect(), ..Default::default() }
+}
+
+fn command_code(v: &Value) -> Limit {
+    let c = &v["credits"];
+    let all = if v["windowLimits"].is_object() { &v["windowLimits"] } else { &c["windowLimits"] };
+    let bars = [("fiveHour", "5h"), ("weekly", "Week")].iter().filter_map(|(key, label)| {
+        let w = &all[*key];
+        let cap = w["cap"].as_f64().filter(|n| *n > 0.0)?;
+        let again = w["resetAt"].as_i64().map_or_else(|| iso(&w["resetAt"]), |t| When::At(t / 1000));
+        Some(bar(label, 100.0 * w["used"].as_f64().unwrap_or(0.0) / cap, again))
+    });
+    let left = c["monthlyCredits"].as_f64().map(|m| format!("${:.2}", m + c["purchasedCredits"].as_f64().unwrap_or(0.0)));
+    Limit { bars: bars.collect(), money: left, ..Default::default() }
+}
+
+fn muse(v: &Value) -> Limit {
+    let bars = ["window", "weekly"].iter().filter_map(|k| {
+        let w = &v["allowance"][*k];
+        let label = if *k == "weekly" { "Week".into() } else { span(w["windowDurationMins"].as_i64().unwrap_or(300)) };
+        Some(bar(&label, w["usedPercent"].as_f64()?, w["resetsAtMs"].as_f64().map_or(When::Unknown, |t| When::At(t as i64 / 1000))))
+    });
+    Limit { bars: bars.collect(), ..Default::default() }
+}
+
+/// What a pattern and its groups find in a text. A group that is not there is empty.
+fn found(pattern: &str, t: &str) -> Option<Vec<String>> {
+    let c = regex::Regex::new(pattern).ok()?.captures(t)?;
+    Some(c.iter().map(|g| g.map_or(String::new(), |g| g.as_str().into())).collect())
+}
+/// "1,234.5"
+fn amount(t: &str) -> Option<f64> {
+    t.replace(',', "").parse().ok()
+}
+/// A text without its colours.
+fn bare(t: &str) -> String {
+    regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").map_or(t.into(), |r| r.replace_all(t, "").into_owned())
+}
+
+/// "Amp Free: 42% remaining today", "Amp Free: $9.90/$10 remaining", "Amp Megawatt Tier: agent usage $18.57 of $20 remaining
+/// (93%), … resets upon renewal in 12 days" and "Individual credits: $20 remaining".
+fn amp(t: &str) -> Limit {
+    const N: &str = r"\$?([\d,]+(?:\.\d+)?)";
+    let t = bare(t).replace("**", "");
+    let mut l = Limit::default();
+    for line in t.lines().map(str::trim) {
+        let used = || {
+            let of = found(&format!(r"{N}\s*(?:/|of)\s*{N}\s+remaining"), line).and_then(|m| Some(100.0 * (1.0 - amount(&m[1])? / amount(&m[2]).filter(|n| *n > 0.0)?)));
+            of.or_else(|| found(r"([\d.]+)\s*%\s+(?:other usage|remaining)", line).and_then(|m| Some(100.0 - amount(&m[1])?)))
+        };
+        if line.starts_with("Amp Free:") {
+            l.bars.extend(used().map(|u| bar("Day", u, When::Unknown)));
+        } else if line.starts_with("Individual credits:") {
+            l.money = found(&format!("{N} remaining"), line).and_then(|m| Some(format!("${:.2}", amount(&m[1])?)));
+        } else if line.contains(" Tier:") || line.contains("Subscription") {
+            let days = found(r"renewal in (\d+) days?", line).and_then(|m| m[1].parse::<i64>().ok());
+            l.bars.extend(used().map(|u| bar("Month", u, days.map_or(When::Unknown, |d| When::At(now() + d * 86400)))));
+        }
+    }
+    l
+}
+
+/// "319,054 credits remaining", "450,000 credits / month" and "9 days remaining in this billing cycle (ends 6/9/2026)".
+/// Older ones say "11,657 remaining · 953,170 / 964,827 credits used".
+fn auggie(t: &str) -> Limit {
+    let t = bare(t);
+    let n = |p: &str| found(p, &t).and_then(|m| amount(&m[1]));
+    let left = n(r"([\d,]+)\s+(?:credits\s+)?remaining\s+·").or_else(|| n(r"([\d,]+)\s+credits\s+remaining"));
+    let all = n(r"/\s*([\d,]+)\s+credits used").or_else(|| n(r"([\d,]+)\s+credits\s*/\s*month")).filter(|n| *n > 0.0);
+    let again = found(r"ends\s+(\d+)/(\d+)/(\d{4})", &t).and_then(|m| Some(When::At(days(m[3].parse().ok()?, m[1].parse().ok()?, m[2].parse().ok()?) * 86400)));
+    Limit { bars: left.zip(all).map(|(l, a)| bar("Month", (100.0 * (1.0 - l / a)).max(0.0), again.unwrap_or(When::Unknown))).into_iter().collect(), ..Default::default() }
+}
+
+/// "Estimated Usage | resets on 2026-06-01 | KIRO FREE" and "Credits (12.50 of 50 covered in plan)".
+fn kiro(t: &str) -> Limit {
+    let t = bare(t);
+    let used = found(r"\(([\d.,]+) of ([\d.,]+) covered", &t).and_then(|m| Some(100.0 * amount(&m[1])? / amount(&m[2]).filter(|n| *n > 0.0)?));
+    let again = found(r"resets on (\d{4}-\d{2}-\d{2})", &t).map_or(When::Unknown, |m| iso(&json!(format!("{}T00:00:00Z", m[1]))));
+    Limit { bars: used.map(|u| bar("Month", u, again)).into_iter().collect(), ..Default::default() }
 }
 
 fn openrouter(v: &Value) -> Limit {
@@ -844,6 +1046,47 @@ mod tests {
     }
 
     #[test]
+    fn agents_tell_their_limits() {
+        let at = |y, m, d| When::At(days(y, m, d) * 86400);
+        let g = grok(&json!({"status": "ok", "plan": "Premium", "period": "weekly", "usedPercent": 12.6, "resetsAt": "2027-01-09T00:00:00Z"}));
+        assert_eq!(g.bars, [bar("Week", 13.0, at(2027, 1, 9))]);
+        assert_eq!(grok(&json!({"status": "error"})), Limit::default());
+
+        // A free plan has no premium requests, and what has no limit gets no bar.
+        let quota = |all: u32, left: f64, free: bool| json!({"entitlement": all, "percent_remaining": left, "unlimited": free});
+        let c = |p: Value, chat: Value| copilot(&json!({"quota_reset_date": "2027-02-01", "quota_snapshots": {"premium_interactions": p, "chat": chat}})).bars;
+        assert_eq!(c(quota(0, 0.0, false), quota(200, 75.0, false)), [Bar { window: Some(30 * 86400), ..bar("Chat", 25.0, at(2027, 2, 1)) }]);
+        assert_eq!(c(quota(300, 90.0, false), quota(0, 100.0, true)), [bar("Month", 10.0, at(2027, 2, 1))]);
+
+        let h = hermes(&json!({"windows": [{"label": "Session", "used_percent": 7.0, "resets_at": "2027-01-02T00:00:00+00:00"}, {"label": "Opus week", "used_percent": null}], "details": ["Credits balance: $1,018.20"]}));
+        assert_eq!((h.bars, h.money.as_deref()), (vec![bar("5h", 7.0, at(2027, 1, 2))], Some("$1,018.20")));
+        assert_eq!(kilo(&json!({"team": "Personal", "balance": 4.5})).money.as_deref(), Some("$4.50"));
+
+        let three = [("rolling", "5h"), ("weekly", "Week"), ("monthly", "Month")];
+        let o = windows(&json!({"rolling": {"percent": 22, "resetsAt": "2027-01-02T00:00:00.000Z"}, "weekly": {"percent": 44}}), &three, "percent");
+        assert_eq!(o.bars, [bar("5h", 22.0, at(2027, 1, 2)), bar("Week", 44.0, When::Unknown)]);
+        let d = windows(&json!({"weekly": {"usedPercent": 34, "secondsRemaining": 86400}}), &three, "usedPercent");
+        assert!(d.bars[0].used == 34 && d.bars[0].again.left(now()).is_some_and(|l| (86390..=86400).contains(&l)));
+        let c = cline(&json!({"success": true, "data": {"limits": [{"type": "five_hour", "percentUsed": 3.0, "resetsAt": null}, {"type": "other", "percentUsed": 9.0}]}}));
+        assert_eq!(c.bars, [bar("5h", 3.0, When::Unknown)]);
+        let c = command_code(&json!({"credits": {"monthlyCredits": 8.5, "purchasedCredits": 1}, "windowLimits": {"fiveHour": {"cap": 3, "used": 0.75, "resetAt": 1780000000000i64}}}));
+        assert_eq!((c.bars, c.money.as_deref()), (vec![bar("5h", 25.0, When::At(1780000000))], Some("$9.50")));
+        let m = muse(&json!({"schemaVersion": 1, "allowance": {"window": {"usedPercent": 5, "resetsAtMs": 1780000000000i64, "windowDurationMins": 300}, "weekly": {"usedPercent": 8}}}));
+        assert_eq!(m.bars, [bar("5h", 5.0, When::At(1780000000)), bar("Week", 8.0, When::Unknown)]);
+
+        assert_eq!(amp("Signed in as a@b.c (me)\n\x1b[1mAmp Free:\x1b[0m $2.50/$10 remaining (replenishes +$0.42/hour)\nIndividual credits: $20 remaining"), Limit { bars: vec![bar("Day", 75.0, When::Unknown)], money: Some("$20.00".into()), ..Default::default() });
+        assert_eq!(amp("Amp Free: 42% remaining today (resets daily)").bars, [bar("Day", 58.0, When::Unknown)]);
+        let a = amp("Amp Megawatt Tier: agent usage $15 of $20 remaining (75%), orb usage 732.8h of 750h a1.small orb hours remaining (98%) - resets upon renewal in 12 days");
+        assert!(a.bars.len() == 1 && a.bars[0].used == 25 && a.bars[0].again.left(now()).is_some_and(|l| l > 11 * 86400));
+        let a = auggie("319,500 credits remaining                     Max Plan\n450,000 credits / month\n9 days remaining in this billing cycle (ends 6/9/2027)");
+        assert_eq!(a.bars, [bar("Month", 29.0, at(2027, 6, 9))]);
+        assert_eq!(auggie("Max Plan 450,000 credits / month\n1,000 remaining · 9,000 / 10,000 credits used").bars, [bar("Month", 90.0, When::Unknown)]);
+        assert_eq!(kiro("Estimated Usage | resets on 2027-06-01 | KIRO FREE\nCredits (12.50 of 50 covered in plan)\n\x1b[32m█████\x1b[0m 25%").bars, [bar("Month", 25.0, at(2027, 6, 1))]);
+        assert_eq!((amp("Please sign in"), auggie("auggie login"), kiro("")), Default::default());
+        assert!(Limit { name: "Command Code".into(), ..Default::default() }.logo().is_some());
+    }
+
+    #[test]
     fn looks_ahead() {
         let now = 1_000_000;
         // Half of five hours is over.
@@ -897,5 +1140,25 @@ mod tests {
         // Time-only reset later today vs wrapped to tomorrow.
         assert_eq!(date("4:20am (Europe/Berlin)", now), When::At(days(2026, 12, 29) * 86400 + 4 * 3600 + 20 * 60));
         assert_eq!(date("0:30", now), When::At(days(2026, 12, 30) * 86400 + 30 * 60));
+    }
+
+    #[test]
+    fn picks_the_chosen_window_and_puts_openrouter_last() {
+        let claude_lim = Limit { name: "Claude".into(), bars: vec![bar("5h", 45.0, When::Unknown), bar("Week", 12.0, When::Unknown), Bar { label: "Opus".into(), used: 80, again: When::Unknown, window: Some(7 * 86400) }], ..Default::default() };
+        assert_eq!((claude_lim.shown(""), claude_lim.shown("5h"), claude_lim.shown("week")), (80, 45, 12));
+        // A service with only a weekly bar still shows it when 5h is chosen.
+        let grok_lim = Limit { name: "Grok".into(), bars: vec![bar("Week", 22.0, When::Unknown)], ..Default::default() };
+        assert_eq!((grok_lim.shown(""), grok_lim.shown("5h"), grok_lim.shown("week")), (22, 22, 22));
+        // OpenRouter always lands at the far right, with all subscriptions to its left.
+        let mut all = vec![
+            claude_lim,
+            Limit { name: "OpenRouter".into(), money: Some("$18.13".into()), ..Default::default() },
+            grok_lim,
+            Limit { name: "Kilo".into(), money: Some("$4.50".into()), ..Default::default() },
+            Limit { name: "z.ai".into(), bars: vec![bar("5h", 10.0, When::Unknown)], ..Default::default() },
+        ];
+        sort(&mut all);
+        let names: Vec<&str> = all.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Claude", "Grok", "z.ai", "Kilo", "OpenRouter"]);
     }
 }
