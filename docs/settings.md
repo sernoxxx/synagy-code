@@ -104,7 +104,7 @@ on = false
 [[agents]]             # an agent of your own
 name = "Aider"
 command = "aider --model sonnet"
-limits = ""            # "claude", "codex", "gemini", "openrouter", "zai", "kimi" or "command"
+limits = ""            # one of those in limits.md, such as "claude", "grok" or "zai", or "command"
 limits_command = ""    # for "command"
 ```
 

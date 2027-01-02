@@ -5,6 +5,9 @@
 ## 0.5.10
 
 - Grok works like the other agents. You pick its model, effort and Fast in the text field, its questions come with buttons, and the background of your window shows behind it instead of a grey box.
+- Every agent now has the model button in the text field, including Grok, Cursor and Kilo Code. Narrow Grok windows keep their input box hidden and show model and mode reliably.
+- OpenRouter always stays at the far right of the limits bar, with your subscriptions to its left. You can choose whether the bar shows the highest limit, the 5h window, or the weekly window.
+- You can now see the limits of Grok, Copilot, OpenCode, Hermes, Kilo, Amp, Auggie, Cline, Command Code, Droid, Kiro and Muse too. Switch them on in the settings under Limits.
 
 ## 0.5.9
 

@@ -269,7 +269,7 @@ impl Session {
     pub fn update(&mut self, p: Pane) -> bool {
         let folder = Some(os::last(&p.cwd)).filter(|f| !f.is_empty()).unwrap_or("/").to_string();
         let mut p = p;
-        if p.agent.as_deref() == Some("grok") {
+        if matches!(p.agent.as_deref(), Some("grok" | "cursor")) {
             p.title = of_grok(&p.title, matches!(p.status, Status::Working | Status::Blocked)).unwrap_or(&self.name).to_string();
         }
         let own = |t: &str| {

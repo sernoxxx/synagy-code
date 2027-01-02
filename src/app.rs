@@ -2314,7 +2314,7 @@ impl App {
         let typed = echo.map(|b| (b.text.clone() + &" ".repeat(b.at.saturating_sub(b.text.chars().count())), b.at));
         let begins = begun && echo.is_none() && own.is_some();
         // OpenCode's own list of models opens when one is picked here. Nobody has to see that.
-        let list = s.sent > 0 && !raw && !away && !s.agent_asks() && s.pane.agent.as_deref() == Some("opencode") && own.as_ref().is_none_or(|b| !b.text.is_empty()) && s.shown().rows > 0;
+        let list = s.sent > 0 && !raw && !away && !s.agent_asks() && matches!(s.pane.agent.as_deref(), Some("opencode" | "kilo")) && own.as_ref().is_none_or(|b| !b.text.is_empty()) && s.shown().rows > 0;
         if let Some(b) = own.as_ref().filter(|b| !raw && b.text.is_empty()) {
             s.mode = n.mode(s.pane.agent.as_deref().unwrap_or(""), b);
             s.foot = (b.low..b.to).map(|r| n.line(r)).collect();
@@ -2596,8 +2596,16 @@ impl App {
                 self.find.clear();
                 if let Some(a) = self.session(&id).and_then(|s| models::known(s.pane.agent.as_deref()?)) {
                     models::load(&self.models, a, &self.send);
+                    self.toggle(Card::Models(id))
+                } else if let Some(s) = self.session(&id).filter(|s| s.pane.agent.is_some()) {
+                    if s.asks() {
+                        self.card = None;
+                        self.note = Some((self.lang.t(T::answer_first).into(), self.now + 5.0));
+                    } else {
+                        self.card = None;
+                        self.host.tell(&self.send, "prompt", json!({"id": id, "text": "/model"}));
+                    }
                 }
-                self.toggle(Card::Models(id))
             }
             Act::Model(id, m, by) => self.use_model(&id, Some((m, by)), None),
             Act::Extra(id, x) => self.use_extra(&id, x),
@@ -3604,7 +3612,7 @@ impl App {
         self.revive();
         let now = self.now;
         // Esc stops an agent. Grok only says then that it wants Ctrl+C for that.
-        let b = if b == [0x1b] && self.focused().is_some_and(|s| s.pane.agent.as_deref() == Some("grok") && s.busy() && !s.raw() && !s.agent_asks()) { &[3] } else { b };
+        let b = if b == [0x1b] && self.focused().is_some_and(|s| matches!(s.pane.agent.as_deref(), Some("grok" | "cursor")) && s.busy() && !s.raw() && !s.agent_asks()) { &[3] } else { b };
         if let Some(s) = self.focused_mut().filter(|_| b == [0x1b] || b == [3]) {
             s.stopped = now;
         }

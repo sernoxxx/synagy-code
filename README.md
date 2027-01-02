@@ -100,7 +100,7 @@ Every light and surface, the text, all sixteen terminal colours and a colour for
 
 ## And also
 
-- **Limits** of your plans at a glance: Claude, Codex, Gemini, OpenRouter, z.ai, Kimi, or whatever [a command of yours](docs/limits.md) prints.
+- **Limits** of your plans at a glance: Claude, Codex, Gemini, Grok, Copilot, OpenRouter and [a dozen more](docs/limits.md), or whatever [a command of yours](docs/limits.md) prints.
 - **Context.** Each Claude Code and Codex session shows how full its context is, and turns red before it gets tight.
 - **Running commands** stand in the session with their time, also those in the background.
 - **Pictures** show up beside the line that mentions them. Click one for large, drag it into the text field, or [make new ones](docs/pictures.md).

@@ -296,8 +296,10 @@ pub struct Config {
     pub context: bool,
     /// A shell command that prints one limit per line, see docs/limits.md.
     pub limits_command: String,
+    /// Which bar is shown in the toolbar for each plan: "" (highest), "5h", or "week".
+    pub limits_show: String,
     pub hidden_limits: Vec<String>,
-    /// Plans to show the limits of: "claude", "codex", "gemini", "openrouter", "zai", "kimi".
+    /// Plans to show the limits of, by their id in `limits::SERVICES`.
     pub subscriptions: Vec<String>,
     /// Who makes pictures: "chatgpt", "gemini" or "openrouter".
     pub pictures: String,
@@ -341,6 +343,7 @@ impl Default for Config {
             vault_auto: true,
             context: true,
             limits_command: String::new(),
+            limits_show: String::new(),
             hidden_limits: vec![],
             subscriptions: vec![],
             pictures: "chatgpt".into(),
@@ -449,7 +452,8 @@ mod tests {
     #[test]
     fn an_older_file_still_works_and_everything_comes_back() {
         let mut c: Config = toml::from_str("language = \"\"\nglow = 0.55\ntext = 13.0\nhidden_limits = [\"Codex\"]").unwrap();
-        assert!(c.copy_on_select && c.context && c.notify == Notify::default() && c.quick.is_empty() && c.motion.windows && c.colors.agents && c.agents.is_empty() && c.glass == Glass::default());
+        assert!(c.copy_on_select && c.context && c.limits_show.is_empty() && c.notify == Notify::default() && c.quick.is_empty() && c.motion.windows && c.colors.agents && c.agents.is_empty() && c.glass == Glass::default());
+        c.limits_show = "week".into();
         c.glass.bend = 0.9;
         c.colors.agent.insert("claude".into(), "#112233".into());
         c.agents.push(Own { name: "GLM \"5\"".into(), command: "A=1 claude --x 'y'".into(), ..Default::default() });
@@ -460,7 +464,7 @@ mod tests {
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert!(back.wall == c.wall && back.walls == c.walls);
         assert!(back.quick == c.quick && toml::from_str::<Config>("[[quick]]\ntext = \"a\"").unwrap().quick[0].send);
-        assert!(back.agents == c.agents && back.colors.agent == c.colors.agent && back.hidden_limits == c.hidden_limits && back.glow == c.glow && back.glass == c.glass);
+        assert!(back.agents == c.agents && back.colors.agent == c.colors.agent && back.hidden_limits == c.hidden_limits && back.limits_show == c.limits_show && back.glow == c.glow && back.glass == c.glass);
     }
 
     #[test]
