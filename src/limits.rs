@@ -366,7 +366,17 @@ fn get(s: &Service, url: &str, word: &str) -> Result<Value, Problem> {
 
 /// Codex answers over its app server: one request per line.
 pub fn ask_codex(what: &str) -> Result<Value, Problem> {
-    let mut c = program("codex").arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Problem::Missing)?;
+    let me = json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "synagy-code", "title": "Synagy Code", "version": crate::update::MINE}}});
+    lines("codex", &["app-server"], &me, Some(&format!("{}\n{}", json!({"method": "initialized"}), json!({"id": 2, "method": what, "params": {}}))))
+}
+/// Grok tells its models as soon as an editor says hello. No session begins with that.
+pub fn ask_grok() -> Result<Value, Problem> {
+    lines("grok", &["agent", "stdio"], &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}), None)
+}
+
+/// Says `first` to a program, with the id 1, and `then`, with the id 2, once that is answered. The last answer counts.
+fn lines(name: &str, args: &[&str], first: &Value, then: Option<&str>) -> Result<Value, Problem> {
+    let mut c = program(name).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Problem::Missing)?;
     let (Some(mut i), Some(o)) = (c.stdin.take(), c.stdout.take()) else { return Err(Problem::Missing) };
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -376,15 +386,14 @@ pub fn ask_codex(what: &str) -> Result<Value, Problem> {
             }
         }
     });
-    let me = json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "synagy-code", "title": "Synagy Code", "version": crate::update::MINE}}});
-    let _ = writeln!(i, "{me}");
+    let _ = writeln!(i, "{first}");
     let until = Instant::now() + Duration::from_secs(25);
     let mut r = Err(Problem::Says(String::new()));
     while let Ok(l) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
         let v: Value = serde_json::from_str(&l).unwrap_or_default();
-        if v["id"] == 1 {
-            let _ = writeln!(i, "{}\n{}", json!({"method": "initialized"}), json!({"id": 2, "method": what, "params": {}}));
-        } else if v["id"] == 2 {
+        if let Some(t) = then.filter(|_| v["id"] == 1) {
+            let _ = writeln!(i, "{t}");
+        } else if v["id"] == 1 || v["id"] == 2 {
             r = if v["error"].is_null() { Ok(v["result"].clone()) } else { Err(Problem::Refused) };
             break;
         }

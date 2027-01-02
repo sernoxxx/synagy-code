@@ -29,7 +29,7 @@ pub struct Model {
 pub enum Extra {
     /// Claude Code works with several agents on every task.
     Ultracode,
-    /// Codex answers faster, and takes more of the limit for it.
+    /// Codex and Grok answer faster, and take more of the limit for it.
     Fast,
     /// Codex keeps going by itself. It shows this in the place of a level.
     Persistent,
@@ -74,7 +74,7 @@ impl Used {
 pub type Lists = Arc<Mutex<HashMap<String, (Instant, Vec<Model>)>>>;
 
 /// Agents whose model can be changed while they run.
-pub const AGENTS: [&str; 5] = ["claude", "codex", "agy", "opencode", "hermes"];
+pub const AGENTS: [&str; 6] = ["claude", "codex", "agy", "opencode", "grok", "hermes"];
 const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const HERMES: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
@@ -120,6 +120,7 @@ pub fn load(lists: &Lists, agent: &'static str, send: &Send) {
                 // Version 2 has only the names there. The rest comes from its own server.
                 if l.is_empty() { opencode_2(&serde_json::from_str(&output("opencode", &["api", "model.list"])).unwrap_or_default()) } else { l }
             }
+            "grok" => limits::ask_grok().map(|v| grok(&v)).unwrap_or_default(),
             _ => hermes(),
         };
         if !got.is_empty() {
@@ -214,6 +215,19 @@ fn opencode_2(v: &Value) -> Vec<Model> {
         .collect()
 }
 
+/// What Grok says about itself has its models in it, with the levels of each and what else can be set.
+fn grok(v: &Value) -> Vec<Model> {
+    let l = v["_meta"]["modelState"]["availableModels"].as_array().map_or(&[][..], Vec::as_slice);
+    l.iter()
+        .filter_map(|m| {
+            let more = &m["_meta"];
+            let e: Vec<&str> = more["reasoningEfforts"].as_array().map_or(vec![], |l| l.iter().filter_map(|e| e["value"].as_str()).collect());
+            let fast = more["modelOptions"].as_array().is_some_and(|l| l.iter().any(|o| o["id"] == "fast"));
+            Some(Model { extras: if fast { vec![Extra::Fast] } else { vec![] }, ..model(m["modelId"].as_str()?, m["name"].as_str()?, "", &e) })
+        })
+        .collect()
+}
+
 /// Hermes keeps a list for each provider, and says in its settings which one it uses.
 fn hermes() -> Vec<Model> {
     let dir = std::env::var_os("HERMES_HOME").map(PathBuf::from).unwrap_or_else(|| config::home().join(".hermes"));
@@ -262,7 +276,12 @@ pub fn watch(h: Host, agents: Agents, lists: Lists, send: Send) {
                     let list = of(&lists, agent);
                     let t = if list.is_empty() { String::new() } else { screen(&h, &id) };
                     let own = if agent == "codex" { records.entry(id.clone()).or_default().look(|| context::record(&h.front(&id).unwrap_or_default())) } else { None };
-                    (if agent == "opencode" { in_box(&t, &list) } else { on_screen(&t, &list) }, own.or_else(|| context::on_screen(&t)))
+                    let used = match agent {
+                        "opencode" => in_box(&t, &list),
+                        "grok" => on_edge(&t, &list),
+                        _ => on_screen(&t, &list),
+                    };
+                    (used, own.or_else(|| if agent == "grok" { context::grok(&t) } else { context::on_screen(&t) }))
                 };
                 let talk = if agent == "claude" { notes.get(&id).and_then(|n| n.talk.clone()) } else { records.get(&id).and_then(|r| r.file.clone()) };
                 if let Some(t) = talk {
@@ -335,6 +354,20 @@ fn on_screen(t: &str, list: &[Model]) -> Option<Used> {
 /// models of older answers, or its whole list.
 fn in_box(t: &str, list: &[Model]) -> Option<Used> {
     on_screen(t.lines().rev().find(|l| l.trim_start().starts_with('┃') && l.contains(" · "))?, list)
+}
+
+/// What Grok writes into the lower edge of its input box: "╰──── Grok 4.7 (high) · Fast · plan ─╯".
+pub fn edge(line: &str) -> Option<std::str::Split<'_, &'static str>> {
+    // At its left may be a list of sessions.
+    let t = line.trim().strip_suffix('╯')?.rsplit_once('╰')?.1.trim_matches(['─', ' ']);
+    (!t.is_empty()).then(|| t.split(" · "))
+}
+fn on_edge(t: &str, list: &[Model]) -> Option<Used> {
+    let mut l = t.lines().rev().find_map(edge)?;
+    let first = l.next()?;
+    let (name, effort) = first.strip_suffix(')').and_then(|t| t.rsplit_once(" (")).unwrap_or((first, ""));
+    let m = list.iter().find(|m| m.name == name)?;
+    Some(Used { model: name.into(), effort: effort.into(), fast: m.extras.contains(&Extra::Fast) && l.any(|w| w == "Fast"), ..Default::default() })
 }
 
 /// What a command of Claude Code answers begins with this in the record.
@@ -504,7 +537,7 @@ fn saved(set: &Value, name: &str) -> String {
 static TURN: Mutex<()> = Mutex::new(());
 
 /// Gives a session another model, another effort or both. `whole` says that the model changes too.
-pub fn change(h: &Host, id: &str, agent: &str, m: &Model, effort: &str, whole: bool) -> Result<(), String> {
+pub fn change(h: &Host, id: &str, agent: &str, m: &Model, effort: &str, fast: bool, whole: bool) -> Result<(), String> {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let say = |t: String| h.ask("prompt", json!({"id": id, "text": t})).map(|_| ());
     match agent {
@@ -530,15 +563,27 @@ pub fn change(h: &Host, id: &str, agent: &str, m: &Model, effort: &str, whole: b
         "codex" => say(format!("/model {} --reasoning={effort}", m.id)),
         "agy" if effort.is_empty() => say(format!("/model {}", m.id)),
         "agy" => say(format!("/model {}-{effort}", m.id)),
+        "grok" if whole => say(grok_to(m, effort, fast)),
+        "grok" => say(format!("/effort {effort}")),
         "hermes" if whole => say(format!("/model {} --session", m.id)),
         "hermes" => say(format!("/reasoning {effort}")),
         _ => by_hand(h, id, m, effort, whole),
     }
 }
 
+/// Grok asks for the speed in a list of its own, unless the command says it.
+fn grok_to(m: &Model, effort: &str, fast: bool) -> String {
+    let speed = if m.extras.contains(&Extra::Fast) { format!("[fast={fast}]") } else { String::new() };
+    format!("/model {}{speed} {effort}", m.id).trim_end().into()
+}
+
 /// Turns something on or off that an agent has beside its levels.
-pub fn turn(h: &Host, id: &str, m: &Model, x: Extra, on: bool) -> Result<(), String> {
+pub fn turn(h: &Host, id: &str, agent: &str, m: &Model, x: Extra, on: bool) -> Result<(), String> {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    if agent == "grok" {
+        // The effort stays as it is.
+        return h.ask("prompt", json!({"id": id, "text": grok_to(m, "", on)})).map(|_| ());
+    }
     let word = match x {
         Extra::Ultracode if on => "/effort ultracode on",
         Extra::Ultracode => "/effort ultracode off",
@@ -693,6 +738,25 @@ mod tests {
         assert_eq!(see("GPT-6-Luna low fast · ~"), is("low", false, false, "Low"));
         let u = Used { effort: "high".into(), ..Default::default() }.with(Extra::Ultracode, true);
         assert!(u.has(Extra::Ultracode) && u.short() == "High · Ultracode" && u.with(Extra::Ultracode, false).short() == "High");
+    }
+
+    #[test]
+    fn grok_tells_all_of_it_and_takes_it_in_one_command() {
+        let v = json!({"_meta": {"modelState": {"currentModelId": "grok-4.7", "availableModels": [
+            {"modelId": "default", "name": "Auto", "_meta": {"totalContextTokens": 256000}},
+            {"modelId": "grok-4.7", "name": "Grok 4.7", "_meta": {"reasoningEfforts": [{"id": "low", "value": "low"}, {"id": "xhigh", "value": "xhigh"}], "modelOptions": [{"id": "fast", "kind": "boolean"}]}}]}}});
+        let l = grok(&v);
+        assert_eq!((l.len(), l[0].name.as_str(), l[0].efforts.len(), l[0].extras.len()), (2, "Auto", 0, 0));
+        assert_eq!((l[1].id.as_str(), l[1].efforts.as_slice(), l[1].extras.as_slice()), ("grok-4.7", ["low".to_string(), "xhigh".into()].as_slice(), [Extra::Fast].as_slice()));
+        assert!(grok(&Value::Null).is_empty());
+        let at = |t: &str| on_edge(&format!("  Switched to Auto\n  ╭──────────╮\n  │ ❯ Auto   │\n  ╰─────{t}─╯\n\n  Shift+Tab:mode"), &l);
+        let used = |model: &str, effort: &str, fast| Some(Used { model: model.into(), effort: effort.into(), fast, ..Default::default() });
+        assert_eq!(at(" Grok 4.7 (xhigh) "), used("Grok 4.7", "xhigh", false));
+        assert_eq!(at(" Grok 4.7 (low) · Fast · always-approve "), used("Grok 4.7", "low", true));
+        assert_eq!(at(" Auto · plan "), used("Auto", "", false));
+        assert_eq!((at(" Grok 4.6 (low) "), at("")), (None, None));
+        assert_eq!(grok_to(&l[1], "low", false), "/model grok-4.7[fast=false] low");
+        assert_eq!((grok_to(&l[1], "", true), grok_to(&l[0], "", false)), ("/model grok-4.7[fast=true]".into(), "/model default".into()));
     }
 
     #[test]

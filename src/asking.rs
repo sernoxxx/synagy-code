@@ -509,7 +509,8 @@ impl App {
             return self.request_over();
         }
         self.sessions[i].stopped = now;
-        self.press_keys(id, vec![Key::Named("esc")]);
+        let k = self.sessions[i].question.as_ref().map_or(Key::Named("esc"), Question::leave);
+        self.press_keys(id, vec![k]);
     }
 
     /// Answers a question with what was typed. Returns whether that was all, so nothing is sent as a message.

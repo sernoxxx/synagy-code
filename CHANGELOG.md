@@ -2,6 +2,10 @@
 
 # Changelog
 
+## 0.5.10
+
+- Grok works like the other agents. You pick its model, effort and Fast in the text field, its questions come with buttons, and the background of your window shows behind it instead of a grey box.
+
 ## 0.5.9
 
 - An agent uses SSH keys and passwords from Synagy Vault without asking. For an API key it asks once, and your yes counts for the whole session. You can turn on the question for SSH keys and passwords in the settings under Vault.

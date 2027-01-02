@@ -26,6 +26,8 @@ enum Way {
     /// With the arrow keys, from the one that is marked.
     Down,
     Across,
+    /// The same as a digit, and `z` begins an answer in one's own words.
+    Radio,
     /// With the first letter, as in `[y/N]`.
     Letter,
 }
@@ -319,9 +321,70 @@ fn tabs(s: &Screen, r: usize, l: &Line) -> Option<(Vec<(String, bool)>, Option<u
     (out.len() > 1 && out.iter().all(|t| !t.0.is_empty() && t.0.chars().count() < 40)).then_some((out, here))
 }
 
+/// One answer of Grok: its key, whether it is picked, whether several can be, and its words.
+fn radio(t: &str) -> Option<(Option<char>, bool, bool, &str)> {
+    let (key, rest) = match t.split_once(' ') {
+        Some((k, r)) if k.len() == 1 && r.trim_start().starts_with(['(', '[']) => (k.chars().next(), r.trim_start()),
+        _ => (None, t),
+    };
+    let (on, many, text) = [("(○) ", false, false), ("(●) ", true, false), ("[ ] ", false, true), ("[x] ", true, true)].iter().find_map(|(w, on, many)| Some((*on, *many, rest.strip_prefix(w)?)))?;
+    (!many || key.is_some()).then_some((key, on, many, text.trim()))
+}
+
+/// Grok asks behind a bar: the question, what it is about, the answers with a key in front of each, and the hints.
+fn barred(s: &Screen, l: &[Line]) -> Option<Question> {
+    let bar = |r: usize| s.row(r).iter().find(|c| c.c != ' ').is_some_and(|c| c.c == '┃');
+    let low = (l.len().saturating_sub(4)..l.len()).rev().find(|&r| bar(r))?;
+    let top = (0..=low).rev().take_while(|&r| bar(r)).last()?;
+    let first = (top..=low).find(|&r| radio(&l[r].text).is_some_and(|a| a.0.is_some()))?;
+    let mut q = Question { row: first, top: Some(top), way: Way::Radio, clear: true, ..Default::default() };
+    let mut open = false;
+    for x in &l[first..=low] {
+        if x.empty() {
+            break;
+        }
+        let Some((key, on, many, text)) = radio(&x.text) else {
+            // The words of the answer above go on here.
+            if let Some(c) = q.list.last_mut().filter(|_| open) {
+                c.note = format!("{} {}", c.note, x.text).trim().into();
+            }
+            continue;
+        };
+        // One without a key, such as the one that allows everything from now on, is left to the terminal.
+        let own = key == Some('z');
+        let n = if own { q.list.last().map_or(1, |c| c.n + 1) } else { key.and_then(|k| k.to_digit(10)).unwrap_or(0) as u8 };
+        open = n > 0;
+        if !open {
+            continue;
+        }
+        let (text, note) = text.split_once("  ").unwrap_or((text, ""));
+        let text = text.trim_end_matches(" (type to add feedback)");
+        q.list.push(Choice { n, text: text.into(), note: note.trim().into(), ticked: many.then_some(on), own });
+        if on && !many {
+            q.marked = Some(n);
+        }
+    }
+    for x in l[top..first].iter().filter(|x| !x.empty() && x.text != "e edit pattern") {
+        q.about.push(x.text.trim_start_matches(['›', ' ']).into());
+    }
+    // The first button is the bright one, and that shall not be a rule for all times.
+    q.list.sort_by_key(|c| ["Always ", "Never "].iter().any(|w| c.text.starts_with(w)));
+    // A long question goes over several lines, and ends before the first empty one.
+    let begin = (top..first).find(|&r| !l[r].empty())?;
+    let lines = (begin..first).take_while(|&r| !l[r].empty() && l[r].at == l[begin].at).count();
+    q.ask = q.about.drain(..lines).collect::<Vec<_>>().join(" ");
+    (q.list.len() > 1).then_some(q)
+}
+
 /// The question an agent is asking.
 pub fn question(s: &Screen) -> Option<Question> {
+    if let Some(s) = s.beside() {
+        return question(&s);
+    }
     let l: Vec<Line> = (0..s.last_row()).map(|r| Line::of(s, r)).collect();
+    if let Some(q) = barred(s, &l) {
+        return Some(q);
+    }
     let nums = numbered(&l);
     let arrows = marked(s, &l).filter(|m| {
         let sends = |r: usize| entry(&l[r]).is_some_and(|e| SENDS.contains(&e.text.to_lowercase().as_str()));
@@ -550,9 +613,19 @@ impl Question {
         let (back, on) = if self.way == Way::Across { ("left", "right") } else { ("up", "down") };
         vec![Key::Named(if n > m { on } else { back }); n.abs_diff(m) as usize]
     }
+    /// The keys that leave it without an answer. Esc does that everywhere but in Grok.
+    pub fn leave(&self) -> Key {
+        match (self.way, self.own()) {
+            (Way::Radio, Some(_)) => Key::Text("X".into()),
+            (Way::Radio, None) => Key::Text("\x03".into()),
+            _ => Key::Named("esc"),
+        }
+    }
     /// The keys that give this answer, or tick it.
     pub fn pick(&self, n: u8) -> Vec<Key> {
         match self.way {
+            Way::Radio if self.own().is_some_and(|c| c.n == n) => vec![Key::Text("z".into())],
+            Way::Radio => vec![Key::Text(n.to_string())],
             Way::Digit => vec![Key::Text(n.to_string())],
             Way::DigitSpace => vec![Key::Text(n.to_string()), Key::Text(" ".into())],
             Way::Letter => vec![Key::Text(if n == 1 { "y" } else { "n" }.into())],
@@ -595,7 +668,7 @@ impl Question {
     pub fn say(&self, text: &str) -> Option<Vec<Key>> {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if let Some(c) = self.own() {
-            let mut k = if self.way == Way::Down { self.to(c.n) } else { vec![Key::Text(c.n.to_string())] };
+            let mut k = if self.way == Way::Down { self.to(c.n) } else if self.way == Way::Radio { self.pick(c.n) } else { vec![Key::Text(c.n.to_string())] };
             k.extend([Key::Text(text), Key::Named("enter")]);
             return Some(k);
         }
@@ -754,6 +827,27 @@ mod tests {
         assert_eq!(q.ask, "Would you like to run the following command?");
         assert_eq!(q.about, ["Reason: May I remove the old build?", "$ rm -rf dist"]);
         assert_eq!(words(&q), ["Yes, proceed", "Yes, and don't ask again for commands that start with `rm -rf dist`", "No, and tell Codex what to do differently"]);
+    }
+
+    #[test]
+    fn grok_asks_behind_a_bar() {
+        let q = read(90, "  ◆ Thought for 1s\n  ◆ Delete old.txt… 4.2s   [stop]\n\n  ┃\n  ┃  ›  Delete old.txt as requested\n  ┃  │ rm old.txt\n  ┃  e edit pattern\n  ┃\n  ┃  1 (○) Always allow: rm old.txt\n  ┃  3 (●) Yes, proceed\n  ┃  4 (○) No, reject (type to add feedback)\n  ┃    (○) Yes, and don't ask again for anything\n  ┃\n\n  1/4:select  │  Tab:next option  │  Ctrl+c:cancel");
+        assert_eq!((q.ask.as_str(), q.about.as_slice(), q.top), ("Delete old.txt as requested", ["rm old.txt".to_string()].as_slice(), Some(3)));
+        assert_eq!((words(&q), q.marked), (vec!["Yes, proceed", "No, reject", "Always allow: rm old.txt"], Some(3)));
+        assert_eq!((q.pick(4), q.no().map(|c| c.n), q.plain()), (vec![text("4")], Some(4), true));
+        assert_eq!((q.say("why"), q.leave()), (None, text("\x03")));
+    }
+
+    #[test]
+    fn grok_asks_with_boxes_and_takes_own_words() {
+        let at = |a: &str, b: &str| read(70, &format!("  ┃  Thinking about it\n\n  ┃\n  ┃  Which fruits shall go into the\n  ┃  basket?\n  ┃\n  ┃  1 {a} Apple  A red one\n  ┃  2 {b} Pear\n  ┃  z {a} Type your answer here\n  ┃\n  ┃  [1/2] ↑/↓ navigate · ←/→ question        Enter:next\n  ┃\n\n  Tab:next answer  │  Shift+x:dismiss"));
+        let q = at("[ ]", "[x]");
+        assert_eq!((q.ask.as_str(), q.about.len(), words(&q)), ("Which fruits shall go into the basket?", 0, vec!["Apple", "Pear", "Type your answer here"]));
+        assert_eq!((q.list[0].note.as_str(), q.list[0].ticked, q.list[1].ticked, q.marked), ("A red one", Some(false), Some(true), None));
+        assert_eq!((q.pick(2), q.on(), q.leave()), (vec![text("2")], vec![Named("enter")], text("X")));
+        assert_eq!(q.say("a plum").unwrap(), [text("z"), text("a plum"), Named("enter")]);
+        let q = at("(○)", "(●)");
+        assert_eq!((q.many(), q.marked, q.own().map(|c| c.n)), (false, Some(2), Some(3)));
     }
 
     #[test]

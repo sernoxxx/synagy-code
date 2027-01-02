@@ -37,6 +37,8 @@ pub struct Screen {
     pub cursor: (usize, usize),
     pub cursor_on: bool,
     pub links: Vec<String>,
+    /// The colour that a program fills the whole screen with, instead of leaving it to the window.
+    pub ground: Option<u32>,
 }
 
 fn indexed(i: u32) -> u32 {
@@ -72,6 +74,26 @@ impl Screen {
     }
     pub fn line(&self, r: usize) -> String {
         self.row(r).iter().filter(|c| c.at & TAIL == 0).map(|c| c.c).collect::<String>().trim_end().to_string()
+    }
+
+    /// A dark colour behind more than half of the screen. Once found it stays while much of it is left, so that nothing
+    /// blinks when something large opens. On a light one the writing is dark, and that needs it.
+    fn find_ground(&self) -> Option<u32> {
+        let wide = (0..self.rows).filter_map(|r| self.row(r).iter().rposition(|c| c.bg != DEFAULT || c.c != ' ')).max()? + 1;
+        let all = || (0..self.rows).flat_map(|r| &self.row(r)[..wide]).map(|c| c.bg);
+        let share = |bg: u32| all().filter(|&b| b == bg).count() as f32 / (wide * self.rows) as f32;
+        if let Some(bg) = self.ground.filter(|&bg| share(bg) > 0.2) {
+            return Some(bg);
+        }
+        let (mut most, mut n) = (DEFAULT, 0);
+        for bg in all() {
+            if n == 0 {
+                most = bg;
+            }
+            n += if bg == most { 1 } else { -1 };
+        }
+        let dark = most < crate::theme::NAMED && most.to_be_bytes().iter().all(|&v| v < 0x48);
+        Some(most).filter(|&bg| dark && share(bg) > 0.5)
     }
 
     /// Reads text with colours. With `flow` a new line starts at every "\n" and the screen grows downwards.
@@ -191,6 +213,7 @@ impl Screen {
             }
         }
         self.cursor = (x, y);
+        self.ground = self.find_ground();
     }
 
     /// Compares with the screen before: how many rows the text moved up, and which words are new.
@@ -257,8 +280,19 @@ impl Screen {
         if fresh { 0 } else { shift }
     }
 
+    /// What stands beside the list of sessions that Grok has at the left of a wide screen, if that is open.
+    pub fn beside(&self) -> Option<Screen> {
+        let top = (0..self.rows.min(4)).find(|&r| self.first(r) == Some('+') && self.line(r).trim_start().starts_with("+ New Agent"))?;
+        let x = self.row(top).iter().position(|c| c.c == '│')? + 1;
+        let cells = (0..self.rows).flat_map(|r| self.row(r)[x..].to_vec()).collect();
+        Some(Screen { cols: self.cols - x, cells, cursor: (self.cursor.0.saturating_sub(x), self.cursor.1), ..self.clone() })
+    }
+
     /// The agent's own input box, if it is there.
     pub fn input_box(&self) -> Option<Input> {
+        if let Some(s) = self.beside() {
+            return s.input_box();
+        }
         let last = (0..self.rows).rev().find(|&r| !self.blank(r))?;
         // A line that starts with a prompt, with a status line below.
         let bare = || {
@@ -413,6 +447,11 @@ impl Screen {
                 let w = l.split("Shift+Tab to").next()?.trim().trim_start_matches("auto-").to_string();
                 if w.is_empty() { "manual".into() } else { w }
             }
+            // "╰──── Grok 4.7 (high) · Fast · plan ─╯", and no word for it where it asks before it acts.
+            "grok" => {
+                let l = (b.from..b.low).rev().map(|r| self.line(r)).find(|l| crate::models::edge(l).is_some())?;
+                crate::models::edge(&l)?.skip(1).filter(|w| *w != "Fast").last().unwrap_or("agent").to_string()
+            }
             // "Build · Claude Sonnet 5.5 Anthropic · low"
             "opencode" | "kilo" => {
                 let r = (b.from..b.to).find(|&r| self.first(r) == Some('╹'))?;
@@ -481,7 +520,10 @@ fn rule(r: &[Cell]) -> bool {
 /// The upper or lower edge of an input box: a rule, or half blocks.
 fn edge(r: &[Cell], half: char) -> bool {
     let n = r.iter().filter(|c| c.c == half).count();
-    rule(r) || n > 20 && n * 10 > r.iter().filter(|c| c.c != ' ').count() * 9
+    // Grok writes its model and its mode into the lower edge, and in a narrow session they take most of it.
+    let mut own = r.iter().filter(|c| c.c != ' ');
+    let round = own.next().is_some_and(|c| c.c == '╰') && own.next_back().is_some_and(|c| c.c == '╯') && r.iter().filter(|c| c.c == '─').count() >= 8;
+    rule(r) || round || n > 20 && n * 10 > r.iter().filter(|c| c.c != ' ').count() * 9
 }
 
 /// The column from which a line is new: after the part it shares with the line that stood there before.
@@ -693,6 +735,31 @@ mod tests {
     }
 
     #[test]
+    fn a_colour_behind_everything_is_the_ground() {
+        let paint = |bg: &str, rows: usize| format!("\x1b[{bg}m{}\x1b[0m", vec![" ".repeat(40); rows].join("\n"));
+        let grok = paint("48;2;20;20;20", 10);
+        assert_eq!(screen(200, &grok).ground, Some(0x141414));
+        // A field of its own colour is none, and neither is a light one, one of the sixteen, or nothing.
+        assert_eq!(screen(200, &format!("{}\n{}", vec!["word ".repeat(8); 10].join("\n"), paint("48;2;40;40;40", 3))).ground, None);
+        assert_eq!(screen(200, &paint("48;2;250;250;250", 10)).ground, None);
+        assert_eq!(screen(200, &paint("44", 10)).ground, None);
+        assert_eq!(screen(200, "").ground, None);
+        // It stays while something large lies over it, and goes with the program.
+        let mut s = Screen::new(40, 10);
+        s.feed(grok.as_bytes(), false);
+        for r in 0..10 {
+            s.feed(format!("\x1b[{};1H{}", r + 1, paint("48;2;20;20;20", 1)).as_bytes(), false);
+        }
+        assert_eq!(s.ground, Some(0x141414));
+        for r in 0..7 {
+            s.feed(format!("\x1b[{};1H{}", r + 1, paint("48;2;40;60;40", 1)).as_bytes(), false);
+        }
+        assert_eq!(s.ground, Some(0x141414));
+        s.feed(b"\x1b[0m\x1b[2J", false);
+        assert_eq!(s.ground, None);
+    }
+
+    #[test]
     fn moved_text_keeps_its_age_and_new_words_are_born() {
         let old = screen(12, "one two\nthree four\nfive\nsix seven");
         let mut new = screen(12, "three four\nfive\nsix seven\nnew words");
@@ -794,6 +861,27 @@ mod tests {
         // Something said before, or an answer to choose.
         assert_eq!(with("› said before", None), None);
         assert_eq!(with("› 1. Yes", Some((0, 4))), None);
+    }
+
+    #[test]
+    fn the_box_of_grok_has_its_model_and_its_mode_in_the_edge() {
+        let at = |typed: &str, edge: &str| {
+            let (bar, room) = ("─".repeat(76 - edge.chars().count()), " ".repeat(74 - typed.chars().count()));
+            let s = screen(90, &format!("  Done.\n\n  ╭{}╮\n  │ ❯ {typed}{room} │\n  ╰{bar} {edge} ─╯\n\n  Shift+Tab:mode  │  Ctrl+x:shortcuts", "─".repeat(79)));
+            let b = s.input_box().unwrap();
+            (b.from, b.low, b.text.clone(), s.mode("grok", &b).unwrap())
+        };
+        assert_eq!(at("", "Grok 4.7 (high)"), (2, 5, "".into(), "Agent".into()));
+        assert_eq!(at("", "Grok 4.7 (high) · Fast"), (2, 5, "".into(), "Agent".into()));
+        assert_eq!(at("/mod", "Grok 4.7 (high) · Fast · always-approve"), (2, 5, "/mod".into(), "Always approve".into()));
+        assert_eq!(at("", "Auto · plan").3, "Plan");
+        // On a wide screen its list of sessions stands at the left.
+        let row = |l: &str, r: &str| format!(" {l:<20}│  {r}\n");
+        let bar = "─".repeat(30);
+        let s = screen(70, &[row("+ New Agent  [Hide]", "~/app     27k / 256k"), row("Sessions", ""), row("> Fix it - 1", &format!("╭{bar}──╮")), row("  Other ❯ one", &format!("│ ❯ {:<29}│", "hi")), row("", &format!("╰{bar} Auto · plan ─╯")), row("Search", "Shift+Tab:mode")].concat());
+        let b = s.input_box().unwrap();
+        assert_eq!((b.from, b.low, b.text.as_str(), s.mode("grok", &b).as_deref()), (2, 5, "hi", Some("Plan")));
+        assert_eq!((s.beside().unwrap().line(1).as_str(), s.beside().unwrap().beside().is_none()), ("", true));
     }
 
     #[test]
